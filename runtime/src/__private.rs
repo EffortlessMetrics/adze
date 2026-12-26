@@ -252,13 +252,18 @@ fn extract_field_with<'tree, T, E>(
     cursor_opt: &mut Option<tree_sitter::TreeCursor<'tree>>,
     last_idx: &mut usize,
     field_name: &str,
+    generated_c: bool,
     convert: impl FnOnce(Option<tree_sitter::Node<'tree>>, usize) -> Result<T, E>,
 ) -> Result<T, E> {
     if let Some(cursor) = cursor_opt.as_mut() {
         loop {
             let n = cursor.node();
             let name = cursor.field_name();
-            if name == Some(field_name) || (name.is_none() && n.kind() == field_name) {
+            // Extras have no slot in a generated constructor, even if their
+            // type name happens to equal an explicit field label.
+            if generated_c && n.is_extra() {
+                *last_idx = n.end_byte();
+            } else if name == Some(field_name) || (name.is_none() && n.kind() == field_name) {
                 let out = convert(Some(n), *last_idx)?;
                 if !cursor.goto_next_sibling() {
                     *cursor_opt = None;
@@ -288,7 +293,20 @@ pub fn extract_field_try<LT: Extract<T>, T>(
     field_name: &str,
     closure_ref: Option<&LT::LeafFn>,
 ) -> core::result::Result<T, crate::errors::ParseError> {
-    extract_field_with(cursor_opt, last_idx, field_name, |node, at| {
+    extract_field_c_try::<LT, T>(cursor_opt, source, last_idx, field_name, closure_ref, false)
+}
+
+/// Apply the C grammar provider's field and extra policy to a direct leaf.
+#[cfg(not(feature = "pure-rust"))]
+pub fn extract_field_c_try<LT: Extract<T>, T>(
+    cursor_opt: &mut Option<tree_sitter::TreeCursor>,
+    source: &[u8],
+    last_idx: &mut usize,
+    field_name: &str,
+    closure_ref: Option<&LT::LeafFn>,
+    generated_c: bool,
+) -> core::result::Result<T, crate::errors::ParseError> {
+    extract_field_with(cursor_opt, last_idx, field_name, generated_c, |node, at| {
         LT::try_extract(node, source, at, closure_ref)
     })
 }
@@ -303,7 +321,7 @@ pub fn extract_field<LT: Extract<T>, T>(
     closure_ref: Option<&LT::LeafFn>,
 ) -> T {
     let Ok(value): Result<_, core::convert::Infallible> =
-        extract_field_with(cursor_opt, last_idx, field_name, |node, at| {
+        extract_field_with(cursor_opt, last_idx, field_name, false, |node, at| {
             Ok(LT::extract(node, source, at, closure_ref))
         });
     value
@@ -314,6 +332,25 @@ pub fn extract_field<LT: Extract<T>, T>(
 pub fn parse<T: Extract<T>>(
     input: &str,
     language: impl Fn() -> tree_sitter::Language,
+) -> core::result::Result<T, Vec<crate::errors::ParseError>> {
+    parse_tree_sitter(input, language, None)
+}
+
+/// Parse a generated C grammar with the declared Rust entry rule.
+#[cfg(not(feature = "pure-rust"))]
+pub fn parse_generated<T: Extract<T>>(
+    input: &str,
+    language: impl Fn() -> tree_sitter::Language,
+    root_name: &'static str,
+) -> core::result::Result<T, Vec<crate::errors::ParseError>> {
+    parse_tree_sitter(input, language, Some(root_name))
+}
+
+#[cfg(not(feature = "pure-rust"))]
+fn parse_tree_sitter<T: Extract<T>>(
+    input: &str,
+    language: impl Fn() -> tree_sitter::Language,
+    root_name: Option<&str>,
 ) -> core::result::Result<T, Vec<crate::errors::ParseError>> {
     let mut parser = crate::tree_sitter::Parser::new();
     let language = language();
@@ -349,9 +386,83 @@ pub fn parse<T: Extract<T>>(
 
         Err(errors)
     } else {
-        <T as crate::Extract<_>>::try_extract(Some(root_node), input.as_bytes(), 0, None)
+        let entry = match root_name {
+            Some(name) => generated_entry(root_node, name)?,
+            None => root_node,
+        };
+        <T as crate::Extract<_>>::try_extract(Some(entry), input.as_bytes(), 0, None)
             .map_err(|error| vec![error])
     }
+}
+
+/// Adze wraps the declared type in a single source_file rule. Named
+/// extras may surround its semantic child. The generated macro selects
+/// this path only for a grammar marked by the Adze C builder. Independent
+/// providers use `parse` directly, including native source_file roots.
+#[cfg(not(feature = "pure-rust"))]
+fn generated_entry<'tree>(
+    root: tree_sitter::Node<'tree>,
+    expected: &str,
+) -> Result<tree_sitter::Node<'tree>, Vec<crate::errors::ParseError>> {
+    if root.kind() == expected {
+        return Ok(root);
+    }
+    if root.kind() != "source_file" {
+        return Err(vec![crate::errors::ParseError {
+            reason: crate::errors::ParseErrorReason::UnexpectedToken(format!(
+                "generated Tree-sitter grammar expected a source_file wrapper for `{expected}`"
+            )),
+            start: root.start_byte(),
+            end: root.end_byte(),
+            expected: vec!["source_file".to_string()],
+        }]);
+    }
+    // Tree-sitter inlines hidden rules into their parent. Keep the
+    // parent's fields if all consumed bytes are still visible. A
+    // hidden lexical rule can instead disappear completely. Treating
+    // its bytes as epsilon would invoke a converter on empty text.
+    if expected.starts_with('_') {
+        let mut cursor = root.walk();
+        let mut at = root.start_byte();
+        for child in root.children(&mut cursor) {
+            if child.start_byte() > at {
+                return Err(hidden_entry_gap(expected, at, child.start_byte()));
+            }
+            at = child.end_byte();
+        }
+        if at < root.end_byte() {
+            return Err(hidden_entry_gap(expected, at, root.end_byte()));
+        }
+        return Ok(root);
+    }
+    let mut cursor = root.walk();
+    let mut children = root.children(&mut cursor).filter(|node| !node.is_extra());
+    if let Some(child) = children.next()
+        && child.kind() == expected
+        && children.next().is_none()
+    {
+        return Ok(child);
+    }
+    Err(vec![crate::errors::ParseError {
+        reason: crate::errors::ParseErrorReason::UnexpectedToken(format!(
+            "generated Tree-sitter grammar expected one `{expected}` root"
+        )),
+        start: root.start_byte(),
+        end: root.end_byte(),
+        expected: vec![expected.to_owned()],
+    }])
+}
+
+#[cfg(not(feature = "pure-rust"))]
+fn hidden_entry_gap(name: &str, start: usize, end: usize) -> Vec<crate::errors::ParseError> {
+    vec![crate::errors::ParseError {
+        reason: crate::errors::ParseErrorReason::UnexpectedToken(format!(
+            "hidden Tree-sitter root `{name}` omits input needed for extraction. Use a visible root"
+        )),
+        start,
+        end,
+        expected: vec![],
+    }]
 }
 
 /// Legacy raw-language compatibility helper.
