@@ -114,6 +114,8 @@ for publication and install verification.
   Clippy on the seven core crates. The default command still checks the
   workspace with all features. Both modes return an error if Clippy fails
   or cannot start (#1594).
+- Build scripts generate parsers for large grammars in about half the time.
+  The generated source is the same (#876).
 - Generated typed extraction now accepts up to 256 levels below the root.
   Deeper values return `ParseErrorReason::RecursionLimit` from `parse`,
   `try_extract` and document projections (#1474, #1480). Use the existing
