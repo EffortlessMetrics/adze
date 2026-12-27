@@ -139,6 +139,35 @@ pub fn inline_children<'tree>(
         .filter(move |child| paired && !child.is_extra)
 }
 
+/// Whether the children of `node` are the parts of one inline variant, in order.
+/// Each part has its field label, its node kind, and `false` when it may be
+/// absent. The kinds keep variants apart that share labels.
+#[cfg(not(feature = "pure-rust"))]
+pub fn has_shape(node: Node<'_>, name: &str, parts: &[(&str, &str, bool)]) -> bool {
+    if node.kind() != name {
+        return false;
+    }
+    let mut parts = parts.iter();
+    let mut cursor = node.walk();
+    let mut more = cursor.goto_first_child();
+    while more {
+        if !cursor.node().is_extra() {
+            let part = (cursor.field_name(), cursor.node().kind());
+            let is_next = |(label, kind, _): &&(&str, &str, bool)| (Some(*label), *kind) == part;
+            // Absent parts may be passed over, required ones may not.
+            let Some(_) = parts
+                .by_ref()
+                .find(|next| next.2 || is_next(next))
+                .filter(is_next)
+            else {
+                return false;
+            };
+        }
+        more = cursor.goto_next_sibling();
+    }
+    parts.all(|(_, _, required)| !required)
+}
+
 /// Strip syntax-only wrappers without recursion or per-level allocation.
 #[inline]
 pub fn variant_node<'tree>(mut node: Node<'tree>, name: &str) -> (Node<'tree>, &'tree str, usize) {
