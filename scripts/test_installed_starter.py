@@ -11,6 +11,102 @@ proof = runpy.run_path(str(Path(__file__).with_name("check-installed-starter.py"
 
 
 class StarterTests(unittest.TestCase):
+    def test_starter_manifest_binds_package_features_and_all_dependencies(self):
+        check = proof["starter_manifest"]
+        original = b'''[package]
+name = "calc"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+adze = { version = "0.10.0" }
+[build-dependencies]
+adze-tool = { version = "0.10.0" }
+[features]
+default = ["pure-rust"]
+pure-rust = ["adze/pure-rust"]
+[workspace]
+'''
+        digest = check(original, "0.10.0")
+        self.assertEqual(digest, hashlib.sha256(original).hexdigest())
+        self.assertNotEqual(digest, check(original + b"\n", "0.10.0"))
+        with self.assertRaisesRegex(ValueError, "calc manifest"):
+            check(original, "0.10.1")
+        for changed in (
+            original[original.index(b"[dependencies]"):],
+            original.replace(b'"calc"', b'"other"'),
+            original.replace(b'0.1.0', b'0.1.1'),
+            original.replace(b'2024', b'2021'),
+            original.replace(b'default = ["pure-rust"]', b'default = []'),
+            original.replace(b'[dependencies]', b'[dependencies]\nextra = "1"'),
+            original.replace(b'[build-dependencies]', b'[build-dependencies]\nother = "1"'),
+            original + b'[patch.crates-io]\nadze = { path = "../local" }\n',
+            original + b'[target.\'cfg(unix)\'.dependencies]\nother = "1"\n',
+        ):
+            self.assertNotEqual(original, changed)
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "calc manifest"):
+                check(changed, "0.10.0")
+
+    def test_calc_resolution_must_match_the_child_manifest(self):
+        def dep(name, kind):
+            return {"name": name, "kind": kind, "req": "^0.10.0",
+                    "features": [], "uses_default_features": True, "source": proof["CRATES_IO"],
+                    "optional": False, "rename": None, "target": None, "registry": None}
+
+        runtime = dep("adze", None)
+        tool = dep("adze-tool", "build")
+        package = {"id": "calc", "name": "calc", "version": "0.1.0", "edition": "2024",
+                   "features": {"default": ["pure-rust"], "pure-rust": ["adze/pure-rust"]},
+                   "dependencies": [tool, runtime]}
+
+        def verify(**updates):
+            metadata = {"resolve": {"root": "calc"}, "packages": [dict(package, **updates)]}
+            proof["check_starter_metadata"](metadata, "0.10.0")
+
+        verify()
+        for updates in ({"name": "different"}, {"id": "different"}, {"features": {}},
+                        {"version": "0.1.1"}, {"edition": "2021"}, {"dependencies": [tool]}):
+            with self.subTest(updates=updates), self.assertRaises(ValueError):
+                verify(**updates)
+        for key, value in (("kind", "build"), ("req", "^0.9"), ("target", "cfg(unix)"),
+                           ("source", None), ("path", "/wrong"), ("optional", True),
+                           ("features", ["glr"]), ("uses_default_features", False),
+                           ("rename", "other"), ("registry", "other")):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                verify(dependencies=[tool, dict(runtime, **{key: value})])
+
+    def test_upload_retains_both_manifests_and_the_child_lock(self):
+        name = proof["STARTER_PARENT"]
+        self.assertEqual(name, "starter λ's")
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/local-release-receipt.yml"
+        paths = [line.strip() for line in workflow.read_text("utf-8").splitlines()]
+        for suffix in ("Cargo.toml", "calc/Cargo.toml", "calc/Cargo.lock"):
+            path = "${{ steps.starter.outputs.parent }}/check/" + name + "/" + suffix
+            self.assertEqual(paths.count(path), 1, path)
+
+    def test_outer_workspace_survives_each_command(self):
+        with tempfile.TemporaryDirectory() as temp:
+            outer = Path(temp) / "starter λ's"
+            outer.mkdir()
+            workspace = outer / "Cargo.toml"
+            original = b'[workspace]\nmembers = []\nresolver = "3"\n'
+            workspace.write_bytes(original)
+            verify = proof["check_parent"]
+            verify(outer)
+            (outer / "calc").mkdir()
+            verify(outer)
+            workspace.write_bytes(original + b"# edited\n")
+            with self.assertRaisesRegex(ValueError, "parent workspace"):
+                verify(outer)
+            workspace.write_bytes(original)
+            for extra in ("Cargo.lock", "target"):
+                with self.subTest(extra=extra):
+                    changed = outer / extra
+                    changed.touch()
+                    with self.assertRaisesRegex(ValueError, "parent workspace"):
+                        verify(outer)
+                    changed.unlink()
+            verify(outer)
+
     def test_installed_cli_checks_the_repaired_token_and_both_diagnostics(self):
         def point(column):
             return {"row": 0, "column": column}
@@ -184,10 +280,13 @@ class StarterTests(unittest.TestCase):
             dep = {"name": "adze", "id": "runtime", "source": proof["CRATES_IO"],
                    "manifest_path": str(runtime / "Cargo.toml")}
             metadata = {"resolve": {"root": "project"}, "workspace_members": ["project"],
+                        "workspace_root": str(root),
                         "packages": [{"id": "project", "source": None,
                                       "manifest_path": str(root / "Cargo.toml")}, dep]}
             check = proof["check_lock"]
             check(root, metadata, vendor, selected)
+            with self.assertRaisesRegex(ValueError, "workspace root"):
+                check(root, {**metadata, "workspace_root": str(root.parent)}, vendor, selected)
             for changed in [
                 {**dep, "source": None},
                 {**dep, "source": "registry+unexpected"},
