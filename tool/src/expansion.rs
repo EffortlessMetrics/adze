@@ -11,6 +11,8 @@ use unicode_normalization::UnicodeNormalization;
 use crate::error::{Result as ToolResult, ToolError};
 use crate::grammar_js::hidden_pattern_token_name;
 
+mod checks;
+
 // Expansion can refuse a leaf before a JSON grammar exists. Keep its
 // original validation error alongside the span used to locate the field.
 #[derive(Default)]
@@ -523,8 +525,12 @@ fn gen_field(
                     if let Some(error) = missing_matcher_error(&leaf_attrs) {
                         return Err(error);
                     }
-                    // Unit type () - generate a synthetic name
-                    format!("{path}_unit")
+                    // The unit type says nothing about the text to read.
+                    return Err(syn::Error::new_spanned(
+                        t,
+                        "a `()` field needs the text it stands for. Write `#[adze::leaf(text = \"...\")]` before it",
+                    )
+                    .into());
                 }
                 _ => {
                     return Err(ToolError::ExpectedPathType {
@@ -729,6 +735,16 @@ fn gen_field(
                         reason: format!("Expected an object for vector rule '{contents_ident}'"),
                     })?;
             contents.insert("adze_vector".to_owned(), origin);
+        }
+        // A list directly in a list gets the same rule name, so its rule would
+        // contain itself and never end.
+        let itself = json!({ "type": "SYMBOL", "name": contents_ident });
+        if field_json == itself || field_json.pointer("/members/1") == Some(&itself) {
+            return Err(syn::Error::new_spanned(
+                &leaf_type,
+                "a list cannot hold another list directly. Give the inner list of a `Vec<Vec<...>>` its own struct",
+            )
+            .into());
         }
         insert_rule(out, contents_ident.clone(), vec_contents)?;
 
@@ -1420,7 +1436,12 @@ fn gen_struct_or_variant(
             // If all children are optional, we need at least one to be present
             // to avoid the EmptyString error
             if children.is_empty() {
-                return Err(ToolError::StructHasNoFields { name: path });
+                lexical.validation = Some(ToolError::StructHasNoFields { name: path });
+                return Err(syn::Error::new(
+                    fields.span(),
+                    "a grammar rule needs at least one field to read from the input",
+                )
+                .into());
             } else if children.len() == 1 {
                 // Single field - use it directly
                 children.into_iter().next().unwrap()
@@ -1682,7 +1703,7 @@ fn expand_module(
                     lit: Lit::Str(s),
                 })) = grammar_name_expr
                 {
-                    Some(Ok(s.value()))
+                    Some(checks::grammar_name(&s).map(|()| s.value()))
                 } else {
                     Some(Err(syn::Error::new_spanned(
                         a,
@@ -1693,7 +1714,16 @@ fn expand_module(
                 None
             }
         })
-        .transpose()?
+        .transpose()
+        .map_err(|error| {
+            declaration_error(
+                error.into(),
+                root_file,
+                module.span(),
+                &Fields::Unit,
+                format_args!("grammar module `{}`", module.ident),
+            )
+        })?
         .ok_or_else(|| {
             syn::Error::new_spanned(
                 module,
@@ -1710,6 +1740,8 @@ fn expand_module(
     let mut contents = contents.clone();
     name_variants(&mut contents)?;
     let contents = &contents;
+
+    checks::declarations(contents, &grammar_name, root_file)?;
 
     lexical.declared_types = Some(
         contents
@@ -1757,10 +1789,21 @@ fn expand_module(
             root = Some(ident);
         }
     }
-    let root_type = root.ok_or_else(|| syn::Error::new_spanned(
-        module,
-        "Each parser must have the root type annotated with `#[adze::language]`; add `#[adze::language]` to the enum or struct that is the parse entry point",
-    ))?.to_string();
+    let root_type = root
+        .ok_or_else(|| {
+            declaration_error(
+                syn::Error::new(
+                    module.ident.span(),
+                    "Each parser must have the root type annotated with `#[adze::language]`; add `#[adze::language]` to the enum or struct that is the parse entry point",
+                )
+                .into(),
+                root_file,
+                module.span(),
+                &Fields::Unit,
+                format_args!("grammar `{grammar_name}`"),
+            )
+        })?
+        .to_string();
 
     // Insert source_file rule that references the root type
     rules_map.insert(
@@ -1954,6 +1997,8 @@ fn expand_module(
             }));
         }
     }
+
+    checks::root_can_finish(&rules_map, &root_type, contents, &grammar_name, root_file)?;
 
     // A third arm may refer to a terminal type declared after the enum.
     // Resolve every choice against the complete, unmodified matcher map
