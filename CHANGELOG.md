@@ -144,6 +144,9 @@ for publication and install verification.
 - **CLI project handling**: `adze init` refuses a non-empty destination and validates the project name; `adze test` uses the requested project path (#997, #1023, #1024, #1073, #1092)
 
 ### Fixed
+- An enum variant holding one literal, such as `Comma(#[adze::leaf(text = ",")] ())`,
+  can share that literal with a list separator or a struct field. Such input
+  used to fail with "Could not determine enum variant from tree structure".
 - Precedence attributes now apply to rules whose operator is not their last
   token, such as `a[i]`, `f(x)` and `a ? b : c`. Regenerated parsers can
   group these differently. Check grammars that worked around the old
