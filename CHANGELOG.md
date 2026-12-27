@@ -147,6 +147,12 @@ for publication and install verification.
   nest at most 128 levels, match any number of siblings, and no longer double
   in size for each nested field. `parse_sexpr` and the JSON tree serializers accept
   1,024 levels and return an error for deeper input.
+- Conflicted grammars parse much longer ambiguous input. The streaming GLR
+  driver kept a separate stack for every parse and refused at 1,024, so a sum
+  of nine operands without precedence failed. Equal stacks are now shared, and
+  that sum parses up to about 180 operands. A document lists at most 1,024
+  alternatives. Direct users of `Forest` can see fewer roots; see
+  [API stability](./docs/status/API_STABILITY.md) (#858).
 - `adze init` accounts for `--output` in its next steps and handles
   mixed-case and hyphenated project names. [`adze doctor`](./cli/README.md#inspecting-a-project)
   explains what to do when a new project has no lockfile (#1532, #1544).
