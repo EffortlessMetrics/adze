@@ -51,6 +51,10 @@ cc = "1"
                 {"type":"SYMBOL","name":"Value_Number"},
                 {"type":"SYMBOL","name":"Words"},
                 {"type":"SEQ","members":[
+                    {"type":"SYMBOL","name":"source_file_Number"},
+                    {"type":"STRING","value":";"}
+                ]},
+                {"type":"SEQ","members":[
                     {"type":"FIELD","name":"0","content":{"type":"STRING","value":"x"}},
                     {"type":"FIELD","name":"1","content":{"type":"STRING","value":"y"}}
                 ]}
@@ -58,6 +62,10 @@ cc = "1"
             "comment": {"type":"PATTERN","value":"[#][a-z]+"},
             "Value_Number": {"type":"SEQ","members":[
                 {"type":"STRING","value":"@"},
+                {"type":"FIELD","name":"value","content":{"type":"SYMBOL","name":"Word"}}
+            ]},
+            "source_file_Number": {"type":"SEQ","members":[
+                {"type":"STRING","value":"%"},
                 {"type":"FIELD","name":"value","content":{"type":"SYMBOL","name":"Word"}}
             ]},
             "Words": {"type":"SEQ","members":[
@@ -83,6 +91,8 @@ cc = "1"
             include_str!("fixtures/tree_sitter_transforms/lib.rs"),
             "\n",
             include_str!("fixtures/field_label_cases.rs"),
+            "\n",
+            include_str!("fixtures/source_file_root_cases.rs"),
             "\ninclude!(\"native.rs\");\n"
         ),
     )?;
@@ -128,7 +138,7 @@ cc = "1"
         assert!(output.status.success(), "{backend}: {stdout}\n{stderr}");
         assert!(
             stdout.contains(
-                "test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
+                "test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
             ),
             "{backend}: {stdout}"
         );
@@ -149,6 +159,7 @@ cc = "1"
             "container_newtype",
             "transformed_reference",
             "native_source_file",
+            "native_source_file_around_an_enum_of_that_name",
             "native_numeric_tuple",
             "native_named_extra",
             "native_regex_enum",
@@ -172,6 +183,13 @@ cc = "1"
                 "absent_optional_does_not_convert_the_later_field",
             ]
             .map(|case| format!("label_tests::{case}")),
+        )
+        .chain(
+            [
+                "a_struct_named_source_file_keeps_its_value",
+                "an_enum_named_source_file_keeps_its_variant",
+            ]
+            .map(|case| format!("source_file_tests::{case}")),
         ) {
             let line = format!("test {case} ... ok");
             assert_eq!(
