@@ -89,6 +89,10 @@ for publication and install verification.
 - **CLI project handling**: `adze init` refuses a non-empty destination and validates the project name; `adze test` uses the requested project path (#997, #1023, #1024, #1073, #1092)
 
 ### Fixed
+- Precedence attributes now apply to rules whose operator is not their last
+  token, such as `a[i]`, `f(x)` and `a ? b : c`. Regenerated parsers can
+  group these differently. Check grammars that worked around the old
+  grouping (#876).
 - Long lines no longer exhaust memory, time or the call stack. Reparsing with
   a previous tree stopped copying the subtree of every node, tree walkers for
   the pure-Rust runtime no longer recurse, and documents with many errors relate them to nodes in one
