@@ -50,6 +50,11 @@ cc = {{ version = "1", optional = true }}
     )
     .unwrap();
     std::fs::write(
+        path.join("src/declared_extras.rs"),
+        include_str!("fixtures/native_start_identity/declared_extras.rs"),
+    )
+    .unwrap();
+    std::fs::write(
         path.join("reference.rs"),
         include_str!("fixtures/native_start_identity/reference.rs"),
     )
@@ -63,7 +68,7 @@ cc = {{ version = "1", optional = true }}
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| repository.join("target"))
         .join("native-start-identity-consumer");
-    for (features, expected_count) in [(None, 18), (Some("glr"), 26), (Some("selected-trees"), 30)]
+    for (features, expected_count) in [(None, 18), (Some("glr"), 34), (Some("selected-trees"), 38)]
     {
         let mut command = std::process::Command::new(env!("CARGO"));
         command
@@ -116,6 +121,14 @@ cc = {{ version = "1", optional = true }}
             "rule_identity::test_streaming_document_uses_selected_rule",
             "rule_identity::test_legacy_documents_keep_the_alias_from_their_own_reduction",
             "candidate_fault::test_other_mode_cannot_hide_an_early_eof",
+            "candidate_fault::test_declared_extras_do_not_occupy_parse_stack_slots",
+            "candidate_fault::test_declared_trailing_extras_require_contiguous_token_coverage",
+            "candidate_fault::test_only_declared_extras_can_disappear",
+            "candidate_fault::test_nullable_tail_uses_physical_eof_after_skipped_whitespace",
+            "candidate_fault::test_required_token_ending_in_semicolon_is_not_a_separator",
+            "candidate_fault::test_completeness_precedes_ranking_and_ambiguity",
+            "candidate_fault::test_complete_prefix_preserves_trailing_separator_diagnostic",
+            "candidate_fault::test_shifted_newline_prevents_trailing_separator_rewrite",
         ] {
             let expected = format!("test {name} ... ok");
             assert_eq!(

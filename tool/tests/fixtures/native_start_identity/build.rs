@@ -238,6 +238,76 @@ fn main() {
         .build();
     adze_tool::build_parser(modes, adze_tool::BuildOptions::default()).unwrap();
 
+    for (name, required, accepts_prefix, width) in [
+        ("fork_gaps", "aa;", false, 1),
+        ("fork_separator", ";", false, 1),
+        ("fork_list", ";", true, 1),
+        ("fork_wrapped", "mustWhitespace", true, 1),
+        ("fork_line", ";", true, 1),
+        ("fork_pair", ";", false, 2),
+        ("fork_list_pair", ";", true, 2),
+        ("fork_list_triple", ";", true, 3),
+    ] {
+        let tail = |branch, token| {
+            let mut parts = vec![branch, required];
+            if name == "fork_line" {
+                parts.push("nl");
+            }
+            parts.extend(std::iter::repeat_n(token, width));
+            parts.push("pad");
+            parts
+        };
+        let gaps = adze_ir::builder::GrammarBuilder::new(name)
+            .token("x", "x")
+            .token(required, required)
+            .token("qq", "qq")
+            .token("rr", "rr")
+            .token("t", "t");
+        let gaps = if matches!(name, "fork_list" | "fork_wrapped") {
+            gaps.token("notwhitespace", "notwhitespace")
+                .token("ordinary_space", r"/\s/")
+                .token("mustWhitespace", "mustWhitespace")
+        } else {
+            gaps
+        };
+        let gaps = if name == "fork_wrapped" {
+            gaps.rule("trivia", vec!["t"]).extra("trivia")
+        } else {
+            gaps.extra("t")
+        };
+        let gaps = if name == "fork_line" {
+            gaps.token("nl", "\n")
+        } else {
+            gaps
+        };
+        let gaps = gaps
+            .rule("source_file", tail("left", "qq"))
+            .rule("source_file", tail("right", "rr"))
+            .rule("left", vec!["x"])
+            .rule("right", vec!["x"])
+            .rule("pad", vec![]);
+        let gaps = if accepts_prefix {
+            gaps.rule("source_file", vec!["left"])
+        } else {
+            gaps
+        };
+        let gaps = gaps.start("source_file").build();
+        adze_tool::build_parser(gaps, adze_tool::BuildOptions::default()).unwrap();
+    }
+
+    let prefix = adze_ir::builder::GrammarBuilder::new("fork_prefix")
+        .token("x", "x")
+        .token("t", "t")
+        .extra("t")
+        .rule("source_file", vec!["left"])
+        .rule("source_file", vec!["right", "pad"])
+        .rule("left", vec!["x"])
+        .rule("right", vec!["x"])
+        .rule("pad", vec![])
+        .start("source_file")
+        .build();
+    adze_tool::build_parser(prefix, adze_tool::BuildOptions::default()).unwrap();
+
     for (name, reverse) in [("branch_xy", false), ("branch_yx", true)] {
         build_branch(name, reverse);
     }
