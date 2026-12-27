@@ -91,6 +91,13 @@ for publication and install verification.
 - **Friendly ABI aliases** for TS-prefixed runtime types and node-types field cardinality derived from grammar structure (#871, #1055, #1032)
 
 ### Changed
+- **Experimental:** `pure_incremental::IncrementalParser` and the
+  `parse_*_with_tree` methods now keep unchanged nodes from the previous
+  tree, and `IncrementalGLRParser` resumes from before the first changed
+  token. Both used to parse the whole input again after an ordinary edit.
+  `full_reparse_fallback` is now true only when nothing was kept. Regenerate
+  the parser to also keep nodes before the edit. See
+  [incremental parsing](./docs/how-to/incremental-parsing.md#performance).
 - `adze::Spanned<T>` now has its own `PartialEq`, `Eq` and `Hash`, so
   method calls that used to reach the value through `Deref` change.
   `spanned.eq(&value)` and `spanned.ne(&value)` no longer compile.
