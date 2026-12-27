@@ -1171,6 +1171,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "each regex takes minutes to compile under Miri, and query code has no unsafe"
+    )]
     fn abandoned_branches_leave_no_captures() {
         let mut grammar = Grammar::new("groups".to_string());
         for (id, name) in [(1, "pair"), (2, "grp"), (3, "word"), (4, "sep")] {
@@ -1212,6 +1216,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "each regex takes minutes to compile under Miri, and query code has no unsafe"
+    )]
     fn predicates_compare_captured_source_text() {
         let holds = |predicate: &str, source: &str| {
             let (grammar, root) = word_pair(source);
@@ -1257,6 +1265,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "each regex takes minutes to compile under Miri, and query code has no unsafe"
+    )]
     fn repeated_capture_must_satisfy_a_predicate_every_time() {
         let count_for = |predicate: &str, source: &str| {
             let (grammar, root) = word_pair(source);

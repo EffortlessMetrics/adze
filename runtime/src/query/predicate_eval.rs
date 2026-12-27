@@ -306,6 +306,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "same regex code as test_match_regex, which takes minutes under Miri"
+    )]
     fn test_not_match_regex() {
         let source = "variable_123";
         let ctx = PredicateContext::new(source);
@@ -521,6 +525,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "each regex takes minutes to compile under Miri, and query code has no unsafe"
+    )]
     fn match_searches_the_captured_text() {
         // (text, pattern, expected Match result); NotMatch must be its inverse.
         let cases: &[(&str, &str, bool)] = &[
