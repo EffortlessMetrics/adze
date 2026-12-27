@@ -42,6 +42,13 @@ for publication and install verification.
   `PatternChild::Field` in `children`, which holds the complete pattern.
 
 ### Added
+- The [JavaScript example grammar](./grammars/javascript/README.md) parses
+  everyday code: member assignment, arrow functions, classes, templates,
+  regular expressions, modules and comments. It still needs a semicolon between
+  statements. Its typed nodes changed shape, for example
+  `Program.statements` is now `Program.body`.
+- Parser tables with more than 65,535 action or goto entries are reduced by
+  merging compatible states before the build reports them as too large.
 - On Linux and macOS, `adze parse` keeps its compiled dependencies between
   runs. It still rebuilds the parser from the current grammar each time. See
   [static runner builds](./cli/README.md#static-runner-builds-and-cache-admission)
