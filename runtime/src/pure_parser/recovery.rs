@@ -5,10 +5,10 @@
 //! accepted when the parser can then read the next few tokens or finish. The
 //! real stack changes only after a repair is chosen.
 
-use super::helpers::advance_point;
-use super::{Action, Parser, Point, StackEntry, Subtree, TSLanguage, TSStateId, TSSymbol, Token};
 #[cfg(feature = "glr")]
-use super::{Lexer, helpers::append_sentinel};
+use super::Lexer;
+use super::helpers::{advance_point, append_sentinel};
+use super::{Action, Parser, Point, StackEntry, Subtree, TSLanguage, TSStateId, TSSymbol, Token};
 use crate::lex::native_callback::Adjacency;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -216,9 +216,36 @@ impl Parser {
             .map_or(0, crate::lex::native_callback::recovery_width)
     }
 
-    /// The longest token any state reads here, extras included. This runs
-    /// even after the step allowance is spent, because an error must name
-    /// whole tokens. Only [`SCANNED_BYTES`] stops it.
+    /// Whether `token` is free text, which no delimiter ends: the text inside
+    /// a quotation or a template, or what follows a `}` inside one. Elsewhere
+    /// such a token matches the rest of the input and would hide everything
+    /// after a mistake. It shows by reading a [`free_text_sample`] to the end.
+    fn is_free_text(
+        &mut self,
+        language: &TSLanguage,
+        state: TSStateId,
+        position: usize,
+        token: Token,
+    ) -> bool {
+        let Some(lexer) = self.lexer.as_mut() else {
+            return false;
+        };
+        let text = lexer.input.get(position..position + token.length);
+        let sample = free_text_sample(text.unwrap_or_default());
+        let length = sample.len();
+        let input = std::mem::replace(&mut lexer.input, append_sentinel(&sample));
+        let mut steps = usize::MAX;
+        // A broken result here says nothing about the real input.
+        let read = self.try_lex(language, state, 0, &mut steps);
+        if let Some(lexer) = self.lexer.as_mut() {
+            lexer.input = input;
+        }
+        matches!(read, Ok(Some(read)) if read.symbol == token.symbol && read.length == length)
+    }
+
+    /// The longest token any state reads here, extras included and free text
+    /// left out. This runs even after the step allowance is spent, because
+    /// an error must name whole tokens. Only [`SCANNED_BYTES`] stops it.
     fn longest_token(
         &mut self,
         language: &TSLanguage,
@@ -241,7 +268,8 @@ impl Parser {
             recovery.scanned += (1 + steps) * BYTES_PER_STEP;
             match (found, &best) {
                 (Ok(Some(found)), Ok(longest))
-                    if longest.is_none_or(|longest| found.length > longest.length) =>
+                    if longest.is_none_or(|longest| found.length > longest.length)
+                        && !self.is_free_text(language, state, position, found) =>
                 {
                     best = Ok(Some(found));
                 }
@@ -802,7 +830,9 @@ impl Parser {
                 }
                 Step::Refused => break,
                 Step::Shifted => {
-                    read.tokens += 1;
+                    // A token without text, such as an automatic semicolon,
+                    // fits anywhere and proves nothing about the input.
+                    read.tokens += usize::from(length > 0);
                     let end = read.position + length;
                     read.point = self.point_after(read.point, read.position, end);
                     read.position = end;
@@ -992,6 +1022,26 @@ pub(super) fn error_node(
         promoted_from: None,
         reuse: None,
     }
+}
+
+/// Text that starts like `token` and that only a token without an end of its
+/// own reads to the last byte. After a closing bracket, or without any
+/// punctuation in front, two words are enough. After other punctuation the
+/// words are on two lines, so a directive or comment that takes the rest of
+/// its line still counts as one whole token.
+fn free_text_sample(token: &[u8]) -> Vec<u8> {
+    let opening = token
+        .iter()
+        .take(8)
+        .take_while(|byte| byte.is_ascii_punctuation())
+        .count();
+    let mut sample = token.get(..opening).unwrap_or_default().to_vec();
+    let space = match sample.first() {
+        None | Some(b')' | b']' | b'}' | b'>') => b' ',
+        Some(_) => b'\n',
+    };
+    sample.extend([b'x', space, b'x']);
+    sample
 }
 
 /// One state for every distinct lexer mode.
