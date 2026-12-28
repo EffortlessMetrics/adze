@@ -463,6 +463,33 @@ fn a_scanner_token_does_not_decide_for_other_readings() {
     }
 }
 
+/// Comments keep their place whoever reads them, also after an empty token.
+#[test]
+fn comments_around_scanner_tokens_stay_in_the_tree() {
+    let language = unsafe { LanguageFn::from_raw(tree_sitter_readings) };
+    same!(
+        readings,
+        language,
+        "/* only */",
+        "/**/ a: /b;",
+        "a: /;",
+        "/* first */ a /* two */;",
+        "a<b /* one */> c;/* last */\n",
+        "a - /* two *//* three */ b\n",
+        "@a /* one */ b;",
+        "@a # one\n # two\n b /* three */;",
+        "@a # one\n;",
+        // Two readings go on past comments of both kinds.
+        "a<b /* one */ # two\n",
+        "a /* one */ -b /* two */ # three\n",
+        "# one\n@a;/* two */@b c;",
+    );
+    for bad in ["a /* open", "/*/", "a /b;"] {
+        let document = readings::parse_document(bad).unwrap();
+        assert!(!document.diagnostics().is_empty(), "{bad:?} must fail");
+    }
+}
+
 /// Insert each of `typed` everywhere in `old` and delete each character of it.
 /// Reusing the old tree must give the same result as a new parse, which
 /// `check` receives.
