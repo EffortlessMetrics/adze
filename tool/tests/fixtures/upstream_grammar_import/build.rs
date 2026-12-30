@@ -63,6 +63,7 @@ fn main() {
         ("trivia", "trivia.js"),
         ("helpers", "helpers.js"),
         ("scanned", "scanned.js"),
+        ("wrapped", "wrapped.js"),
         ("readings", "readings/grammar.js"),
     ] {
         let source = read(path);
