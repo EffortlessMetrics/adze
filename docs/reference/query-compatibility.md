@@ -198,7 +198,8 @@ The matcher uses the earliest nonempty run that satisfies the remaining
 pattern. It does not go on to later runs, and neither does Tree-sitter. The
 run gives back its last children when the next pattern can take them, and
 each such choice is a match. For `*`, it tries an empty run at the original position only after
-the nonempty choices fail. Extras do not interrupt a run. An intervening
+the nonempty choices fail. Extras do not interrupt a run, unless a pattern
+beside it names them. An intervening
 non-extra child that does not match ends the run, even if it is punctuation.
 For example, on a two-entry JSON-like object, `(Object entries: (Entry @e)*)`
 captures the first entry after the opening brace. The comma ends the run.

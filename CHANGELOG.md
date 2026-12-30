@@ -2,26 +2,6 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
-
-- **General regex tokens**: a leaf pattern with no specialized matcher, such
-  as `-?\d+`, `[a-z]+(-[a-z]+)*` or `(?s)/\*.*?\*/`, now compiles to a byte
-  automaton in the generated lexer and matches what the `regex` crate
-  matches at the cursor. Zero-width patterns, anchors, word boundaries and
-  automata over 4,096 states are still refused during generation.
-- `\d`, `\w` and `\s` in a token pattern match ASCII only, as in Tree-sitter.
-  Before, `\d+` was ASCII but `-?\d+` also accepted digits such as `٣`, and
-  `\s+` stopped at a vertical tab. Write `\p{Nd}` or `\p{L}` for Unicode
-  (#876).
-- A named pattern rule accepts named groups such as `(?P<id>a)`, as an inline
-  pattern already did (#876).
-- Checked queries on imported grammars no longer miss matches when a field
-  stands beside a one-element list, inside a hidden rule with other parts, or
-  names an aliased supertype. `_` and quoted text no longer match tokens that
-  Tree-sitter leaves out of the tree (#876).
-- A query can name a comment inside a node, as in `(array (comment) @c)`. It
-  was refused, and below a wildcard or an alias it matched nothing (#876).
-
 ## [0.10.0] - In development
 
 Changes for 0.10.0 include streaming GLR parsing, fallible token conversion,
@@ -73,11 +53,26 @@ for publication and install verification.
   `adze::glr_parser` and `ValidationWarning` in `adze-ir` are now
   `#[non_exhaustive]`, and `LexicalSelectionReason` in `adze-glr-core` has a new
   variant, `EarlierStart`. Add an arm for each (#871, #897, #1743).
+- **Breaking change for direct users of `parser_v4::Tree`.** `root_node` and
+  `get_node` return nodes that borrow the tree. Keep the tree in a variable
+  while you use them. See
+  [API stability](./docs/status/API_STABILITY.md#0100-migration-for-arena-nodes)
+  (#1629).
 - **Breaking change for direct users of `ForestNode`.**
   `adze::glr_incremental::ForestNode` implements `Drop`, so its fields can't be
   moved out of an owned node. Clone the field or use `std::mem::take` (#1787).
 
 ### Added
+- **General regex tokens**: a leaf pattern with no specialized matcher, such
+  as `-?\d+`, `[a-z]+(-[a-z]+)*` or `(?s)/\*.*?\*/`, now compiles to a byte
+  automaton in the generated lexer and matches what the `regex` crate
+  matches at the cursor, except that `\d`, `\w` and `\s` match ASCII only.
+  Zero-width patterns, anchors, word boundaries and
+  automata over 4,096 states are still refused during generation (#876).
+- `adze_tool::try_build_parsers` returns a build failure as an error, so a
+  build script can end with `?`. `build_parsers` still panics (#985).
+- `ts_compat::Language::from_generated` gives the Tree-sitter-shaped view the
+  same checked document that `parse_document` returns (#878).
 - **Experimental:** `AdzeDocument::reparse` takes the new source and a list of
   `adze::document::SourceEdit`, and returns the next document. It parses the
   whole source for now and records that in the metadata. Documents from parsers
@@ -182,6 +177,19 @@ for publication and install verification.
   terms. The caller provides the stack. The default stays 1,024 levels (#879).
 
 ### Changed
+- `\d`, `\w` and `\s` in a token pattern match ASCII only, as in Tree-sitter.
+  Before, `\d+` was ASCII but `-?\d+` also accepted digits such as `٣`, and
+  `\s+` stopped at a vertical tab. Write `\p{Nd}` or `\p{L}` for Unicode.
+  Under `(?i)`, a bracketed `[\w]` still matches `ſ` and the Kelvin sign (#876).
+- A parser built from a Tree-sitter `grammar.js` or `grammar.json` breaks ties
+  between equally ranked readings as Tree-sitter does, so `(a)(b)` in C is a
+  call. Very ambiguous input can take longer to parse there. After error recovery,
+  or past 4,096 steps for one token, Adze's own order decides. Grammars written
+  in Rust keep their order. See
+  [Ties in an imported grammar](./docs/reference/tree-sitter-compatibility.md#ties-in-an-imported-grammar)
+  (#876).
+- `adze parse` prints the outcome and each diagnostic with its position to
+  standard error beside the default tree. Standard output is unchanged (#875).
 - The label of a field such as `r#type` is `type` in trees, queries, node types
   and accessors. It was `r#type` (#864).
 - **Experimental:** `pure_incremental::IncrementalParser` and the
@@ -292,6 +300,47 @@ for publication and install verification.
   8,000 chained references take 9 s instead of 39 s (#876).
 
 ### Fixed
+- `parse` returns an error when other text follows a complete value. It could
+  drop that text and return the value, so `1 2` gave `1`. See the
+  [upgrade guide](./docs/how-to/upgrade-a-parser.md#text-after-a-complete-value).
+- A grammar name that can't be an identifier, such as `retry-policy`, is reported
+  at the name. The macro used to panic, and only the build named the cause (#879).
+- **Experimental:** `IncrementalGLRParser` no longer overflows on an edit that
+  shifts the text by an extreme amount (#879).
+- Precedence levels apply where a rule has an optional or repeated part. With an
+  optional `not` before `in`, `a | b in c` was read as `(a | b) in c` even though
+  `in` had the higher level (#876).
+- With `glr`, `#[adze::prec_right]` keeps an optional or repeated ending with the
+  inner rule, so the `else` in `if a then if b then c else d` belongs to the
+  second `if` (#876).
+- A keyword written as a pattern no longer matches the start of a longer word:
+  `INSERT` is not read as `IN` followed by `SERT`. In Rust grammars with
+  `#[adze::word]` this covers patterns for any letter case, such as `(?i)in`. In
+  imported grammars it covers the patterns that Tree-sitter takes as keywords
+  (#876).
+- `#[adze::word]` on the field of a tuple variant or tuple struct, or on such a
+  variant, takes effect. It was ignored, so a keyword could match the start of a
+  longer name: `1 orb` parsed as `1 or b` (#876).
+- A named pattern rule accepts named groups such as `(?P<id>a)`, as an inline
+  pattern already did (#876).
+- A field whose type is not a struct or enum of the grammar module is reported at
+  that type, and so is a second `#[adze::language]` at the attribute (#876, #1128).
+- An anchor or a repeated capture in a document query no longer stops at
+  punctuation or a comment (#1191).
+- Checked queries on imported grammars no longer miss matches when a field
+  stands beside a one-element list, inside a hidden rule with other parts, or
+  names an aliased supertype. `_` and quoted text no longer match tokens that
+  Tree-sitter leaves out of the tree (#876).
+- A query can name a comment inside a node, as in `(array (comment) @c)`. It
+  was refused, and below a wildcard or an alias it matched nothing (#876).
+- In imported grammars, a rule with one token no longer shares the reduction of an
+  empty rule, which put the wrong number of parts into a node (#876).
+- In imported grammars without conflicts, a field on a hidden rule no longer
+  replaces the field of that rule's only child (#876).
+- `adze doctor` checks the toolchain that the project selects. It used to report
+  the one it inherited from `cargo run` or rustup (#1131).
+- Parsers run on `wasm32-unknown-unknown` without a timeout. They used to trap
+  because they read a clock that doesn't exist there (#1634).
 - One syntax mistake now gives one error in grammars without conflicts. The
   parser used to report each character of an unexpected word and often lost
   the text after it. It now reports the whole word, keeps the statements
@@ -324,6 +373,9 @@ for publication and install verification.
 - **Experimental:** a generated syntax handle can be cast on a node whose only
   part is optional, such as `struct Head { word: Option<String> }`, and on the
   nodes that hold it. `cast` used to return `None` for every input (#1061).
+- **Experimental:** a generated syntax handle can be cast on a node whose only
+  part can be absent, such as `Head { word: Option<String> }`, and on the nodes
+  that hold it. `cast` used to return `None` (#1061).
 - `parse_document` accepts grammars with a `non_empty` list in an `Option`
   (#864).
 - An absent `Option<Vec<T>>` no longer makes the other fields of its node
@@ -344,6 +396,17 @@ for publication and install verification.
   are exiting (#1066).
 - Enum variants with a one-token struct or an optional token no longer refuse
   valid input when a sibling of the same length has that token (#864).
+- A tuple struct or tuple variant whose only field is a list or optional field of
+  tokens, such as `Words(Vec<String>)`, reads all of its tokens. It used to accept
+  one token and give an empty list, and an absent `Option` was refused. Such a
+  variant now has its own node in the tree (#864).
+- An enum variant whose only field is a named list with a separator type of its own
+  or an optional separator, such as
+  `Digits { #[adze::delimited(Comma)] digits: Vec<Digit> }`, can be read. Every
+  input used to fail with "Could not determine enum variant from tree structure".
+  The Tree-sitter C backends failed with any separator (#864).
+- `document.ast()` no longer counts the space after a one-element list in the span
+  of a value that ends with the list (#864).
 - An enum variant that holds only a `Vec` or `Option` no longer stops the build
   (#864).
 - An enum variant whose only field is named and optional, such as
@@ -556,6 +619,10 @@ for publication and install verification.
   as `,1`. Later elements can be absent.
 - A `Vec` without a separator refuses its input when its elements can be empty, as
   in `Vec<Option<T>>`.
+- Valid input can be refused when two leaves with the same pattern can both come
+  next and the later one is declared first. See
+  [the stable surface](./docs/reference/known-limitations.md#stable-product-surface)
+  (#876).
 - Check the [Linux and Windows installation results](https://github.com/EffortlessMetrics/adze-swarm/issues/880)
   for the exact candidate. A local registry rehearsal only covers the tested revision.
 - Installation of the 0.10.0 packages from crates.io is not verified.
