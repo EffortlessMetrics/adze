@@ -23,7 +23,8 @@ Other artifacts own:
 - why the work exists: `../docs/proposals/`;
 - behavior contracts: `../docs/specs/`;
 - durable decisions: `../docs/adr/`;
-- current machine-readable execution state: `../.adze/goals/active.toml`;
+- live coordination and current work selection: GitHub issues and PRs;
+- PR-local scope and seam ownership: `../.allow/spec-system/slices/`;
 - public claim proof: `../docs/status/SUPPORT_TIERS.md`;
 - exception receipts: `../policy/*.toml`.
 
@@ -38,13 +39,35 @@ plans/<lane>/
   closeout.md
 ```
 
-Existing lanes include:
+## Reading earlier plans
+
+Start with [#853](https://github.com/EffortlessMetrics/adze-swarm/issues/853)
+for 0.10.0 and the [candidate receipt plan](../docs/release/candidate-receipt-plan-0.10.0.md)
+for its verification steps. In older plans and closeouts, references to
+`active.toml`, the former goal checker and standby decisions describe the
+[retired process](../docs/reference/SPEC_SYSTEM.md#retired-active-goal-model).
+Use the [operating model](../docs/reference/adze-swarm-operating-model.md)
+to coordinate changes with current owners.
+
+Earlier plans include the following campaigns.
 
 - [`0.9.0/`](./0.9.0/README.md) for contract convergence and API foundation work.
 - [`glr-toolkit/`](./glr-toolkit/productization-plan.md) for the GLR toolkit productization campaign.
 - [`toolkit-excellence/`](./toolkit-excellence/implementation-plan.md) for the completed toolkit excellence and adoption campaign.
-- [`release-promotion/`](./release-promotion/implementation-plan.md) for the completed public promotion readiness campaign, prepared public-promotion decision plan, and active promotion execution plan.
+- [`release-promotion/`](./release-promotion/implementation-plan.md) for the completed readiness campaign and its [execution plan](./release-promotion/promotion-execution-plan.md). Public promotion still requires a [maintainer decision](https://github.com/EffortlessMetrics/adze-swarm/issues/325).
 - [`product-gap-burn-down/`](./product-gap-burn-down/implementation-plan.md) for the completed product-objective blocker burn-down lane.
+- [`user-experience-hardening/`](./user-experience-hardening/closeout.md) for the completed non-release adoption polish lane.
+- [`external-scanner-recovery/`](./external-scanner-recovery/closeout.md) for the completed non-release parser-generated external-token recovery proof lane.
+- [`product-proof-result-readiness/`](./product-proof-result-readiness/closeout.md) for the completed Product Proof result-readiness lane.
+- [`product-proof-required-gate/`](./product-proof-required-gate/implementation-plan.md) for the completed Product Proof required-gate burn-in and promotion lane.
+- [`ci-lane-policy-hygiene/`](./ci-lane-policy-hygiene/implementation-plan.md) for the completed routed CI lane map cleanup.
+- [`parser-runtime-maintainability/`](./parser-runtime-maintainability/implementation-plan.md) for the completed non-release parser/runtime maintainability lane.
+- [`cli-parse-surface/`](./cli-parse-surface/closeout.md) for the completed non-release CLI parse-surface hardening lane.
+- [`cli-static-sexp/`](./cli-static-sexp/closeout.md) for the completed non-release CLI static S-expression output lane.
+- [`cli-static-json-dot/`](./cli-static-json-dot/closeout.md) for the completed non-release CLI static JSON and DOT output lane.
+- [`cli-dynamic-parse/`](./cli-dynamic-parse/closeout.md) for the completed non-release CLI dynamic parse boundary-hardening lane.
+- [`incremental-document-lifecycle/`](./incremental-document-lifecycle/closeout.md) for the completed non-release incremental document lifecycle hardening lane.
+- [`release-candidate-bundle/`](./release-candidate-bundle/closeout.md) for the completed non-publish release-candidate bundle lane.
 
 ## Plan header
 
@@ -59,7 +82,7 @@ Created:
 Linked proposal:
 Linked specs:
 Linked ADRs:
-Active goal:
+Owning issue:
 Support-tier impact:
 Policy impact:
 ```

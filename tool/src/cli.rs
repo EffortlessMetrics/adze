@@ -12,10 +12,12 @@ mod test;
 #[command(name = "adze")]
 #[command(about = "A pure-Rust implementation of Tree-sitter", long_about = None)]
 pub struct Cli {
+    /// Build-tool operation selected on the command line.
     #[command(subcommand)]
     pub command: Commands,
 }
 
+/// Commands accepted by the separate `adze-gen` build tool.
 #[derive(Subcommand)]
 pub enum Commands {
     /// Generate a parser from a grammar.js file
@@ -75,7 +77,7 @@ pub enum Commands {
         update: bool,
     },
 
-    /// Initialize a new grammar project
+    /// Retired: use the canonical `adze init` command instead
     Init {
         /// Name of the language
         name: String,
@@ -87,7 +89,7 @@ pub enum Commands {
 
     /// Show information about a grammar
     Info {
-        /// Path to grammar.js or compiled parser
+        /// Path to grammar.js
         #[arg(default_value = "grammar.js")]
         path: PathBuf,
 
@@ -104,12 +106,20 @@ pub enum Commands {
 /// Output format for parse result display.
 #[derive(clap::ValueEnum, Clone, Debug)]
 pub enum OutputFormat {
+    /// Tree display, mapped to the S-expression format.
     Tree,
+    /// Parenthesized S-expression.
     Sexp,
+    /// JSON representation of the tree.
     Json,
+    /// Graphviz DOT graph.
     Dot,
 }
 
+/// Generate a pure Rust parser from a `grammar.js` file.
+///
+/// Set `pure_rust` to `true` and supply a UTF-8 output path. Debug mode
+/// requests additional artifacts and disables table compression.
 pub fn run_generate(
     grammar: &PathBuf,
     output: &PathBuf,
@@ -126,8 +136,12 @@ pub fn run_generate(
         );
     }
 
+    let Some(out_dir) = output.to_str() else {
+        anyhow::bail!("--output path is not valid UTF-8: {}", output.display());
+    };
+
     let options = BuildOptions {
-        out_dir: output.to_str().unwrap().to_string(),
+        out_dir: out_dir.to_string(),
         emit_artifacts: debug,
         compress_tables: !debug,
     };
@@ -143,6 +157,10 @@ pub fn run_generate(
     Ok(())
 }
 
+/// Print guidance for the unavailable `adze-gen parse` operation.
+///
+/// This CLI handler can exit the process with status 64 after reading the
+/// input. Use a generated grammar's `parse` function in library code.
 pub fn run_parse(
     file: &Path,
     parser: &Option<PathBuf>,
@@ -161,115 +179,40 @@ pub fn run_parse(
     parse::parse_file(file, parser.as_deref(), parse_format, fields, stats)
 }
 
+/// Inspect corpus files without running a parser or updating expectations.
+///
+/// This CLI handler can exit the process with status 1 for a missing corpus
+/// or 64 when parser execution is unavailable. Use integration tests to
+/// check parse results.
 pub fn run_test(path: &Path, filter: &Option<String>, update: bool) -> Result<()> {
     test::run_tests(Some(path), None, filter.as_deref(), update, true)
 }
 
-pub fn run_init(name: &str, in_place: bool) -> Result<()> {
-    use std::fs;
-
-    println!("Initializing grammar for '{}'", name);
-
-    let dir = if in_place {
-        PathBuf::from(".")
-    } else {
-        PathBuf::from(format!("tree-sitter-{}", name.to_lowercase()))
-    };
-
-    if !in_place {
-        fs::create_dir_all(&dir)?;
-    }
-
-    // Create grammar.js
-    let grammar_content = format!(
-        r#"module.exports = grammar({{
-  name: '{}',
-
-  rules: {{
-    // TODO: add the actual grammar rules
-    source_file: $ => repeat($._definition),
-
-    _definition: $ => choice(
-      // TODO: add choices here
-    ),
-
-    // TODO: add other rules
-  }}
-}});
-"#,
-        name
-    );
-
-    fs::write(dir.join("grammar.js"), grammar_content)?;
-
-    // Create basic Cargo.toml
-    let cargo_content = format!(
-        r#"[package]
-name = "tree-sitter-{}"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-adze = "0.5.0-beta"
-
-[build-dependencies]
-adze-tool = "0.5.0-beta"
-"#,
-        name.to_lowercase()
-    );
-
-    fs::write(dir.join("Cargo.toml"), cargo_content)?;
-
-    // Create build.rs
-    let build_content = r#"fn main() {
-    adze_tool::build_parsers();
-}
-"#;
-
-    fs::write(dir.join("build.rs"), build_content)?;
-
-    // Create src/lib.rs
-    fs::create_dir_all(dir.join("src"))?;
-    let lib_content = format!(
-        r#"use adze::Grammar;
-
-#[adze::grammar("{}")]
-pub struct {};
-
-#[cfg(test)]
-mod tests {{
-    use super::*;
-    
-    #[test]
-    fn test_can_load_grammar() {{
-        let _ = {}::LANGUAGE;
-    }}
-}}
-"#,
-        name.to_lowercase(),
-        name,
-        name
-    );
-
-    fs::write(dir.join("src/lib.rs"), lib_content)?;
-
-    println!("✓ Created grammar project in {:?}", dir);
-    println!("  Next steps:");
-    println!("    1. cd {:?}", dir);
-    println!("    2. Edit grammar.js");
-    println!("    3. cargo build");
-
-    Ok(())
+/// Retired initializer (#1080).
+///
+/// The former implementation unconditionally overwrote `grammar.js`,
+/// `Cargo.toml`, `build.rs`, and `src/lib.rs`, interpolated the name into a
+/// filesystem path, and emitted a stale starter. It is disabled before any
+/// filesystem effect; the canonical initializer is `adze init`.
+pub fn run_init(_name: &str, _in_place: bool) -> Result<()> {
+    anyhow::bail!(
+        "adze-gen init is retired and no files were created or modified; \
+         use the canonical `adze init` command from the adze CLI instead"
+    )
 }
 
+/// Print the grammar name, rule count and optionally rule names from a `.js` file.
+///
+/// The `node_types` flag also prints the JSON that `generate --debug` writes
+/// to `NODE_TYPES.json`. It runs the generator but writes no files.
+/// This command rejects compiled parser inputs.
 pub fn run_info(path: &PathBuf, node_types: bool, rules: bool) -> Result<()> {
-    use crate::grammar_js::parse_grammar_js_v2;
     use std::fs;
 
     if path.extension().is_some_and(|ext| ext == "js") {
         // Parse grammar.js
         let content = fs::read_to_string(path)?;
-        let grammar = parse_grammar_js_v2(&content)?;
+        let grammar = crate::grammar_js::read_grammar_js(&content, path)?;
 
         println!("Grammar: {}", grammar.name);
         println!("Rules: {}", grammar.rules.len());
@@ -282,11 +225,111 @@ pub fn run_info(path: &PathBuf, node_types: bool, rules: bool) -> Result<()> {
         }
 
         if node_types {
-            println!("\nNode types information requires a compiled parser.");
+            let json = crate::pure_rust_builder::node_types_from_grammar_js(path)?;
+            println!("\nNode types:\n{json}");
         }
     } else {
-        anyhow::bail!("Info command for compiled parsers not yet implemented.");
+        anyhow::bail!(
+            "adze-gen info reads grammar.js files, and {} is not one. \
+             Use `adze stats` for a Rust grammar.",
+            path.display()
+        );
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(any(unix, windows))]
+    fn non_utf8_path(parent: &Path) -> PathBuf {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            parent.join(std::ffi::OsString::from_vec(vec![
+                0xff, 0xfe, b'o', b'u', b't',
+            ]))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            parent.join(std::ffi::OsString::from_wide(&[0xD800]))
+        }
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn test_run_generate_non_utf8_output_returns_exact_path_error_without_writing() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let output = non_utf8_path(directory.path());
+        assert!(output.to_str().is_none());
+        let grammar = directory.path().join("missing grammar.js");
+        let result = std::panic::catch_unwind(|| run_generate(&grammar, &output, false, true));
+        assert!(
+            matches!(&result, Ok(Err(_))),
+            "must return a structured error without unwinding: {result:?}"
+        );
+        if let Ok(Err(error)) = result {
+            assert_eq!(
+                error.to_string(),
+                format!("--output path is not valid UTF-8: {}", output.display())
+            );
+        }
+        assert!(!output.exists());
+        assert_eq!(directory.path().read_dir()?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn test_run_generate_disabled_pure_rust_precedes_output_validation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let output = non_utf8_path(directory.path());
+        assert!(output.to_str().is_none());
+        let result = run_generate(
+            &directory.path().join("missing grammar.js"),
+            &output,
+            false,
+            false,
+        );
+        assert!(result.is_err());
+        if let Err(error) = result {
+            assert_eq!(
+                error.to_string(),
+                "Only pure-rust implementation is currently supported. Remove --no-pure-rust flag."
+            );
+        }
+        assert_eq!(directory.path().read_dir()?.count(), 0);
+        Ok(())
+    }
+
+    // Creating an invalid-byte filename requires filesystem support. This
+    // positive fixture is qualified on Linux; the rejection controls above
+    // only construct paths and remain available on Unix and Windows.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_run_generate_native_non_utf8_input_with_utf8_output_succeeds() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let grammar = non_utf8_path(directory.path());
+        assert!(grammar.to_str().is_none());
+        std::fs::write(
+            &grammar,
+            "module.exports = grammar({ name: 'cli_native_path', rules: { source_file: $ => 'x' } });",
+        )?;
+        let output = directory.path().join("generated é with spaces");
+        assert!(output.to_str().is_some());
+        run_generate(&grammar, &output, false, true)?;
+        let parser = output.join("grammar_cli_native_path/parser_cli_native_path.rs");
+        assert!(
+            parser.is_file(),
+            "expected generated parser at {}",
+            parser.display()
+        );
+        let source = std::fs::read_to_string(parser)?;
+        assert!(source.contains("static LANGUAGE"));
+        assert!(source.contains("cli_native_path"));
+        Ok(())
+    }
 }

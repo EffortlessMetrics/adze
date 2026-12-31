@@ -32,6 +32,14 @@ fn generated_typed_parser_bad_token_reports_source_span() {
 
     let rendered = first.display_with_source(source).to_string();
     assert!(
+        rendered.contains("unexpected token \"@\""),
+        "rendered diagnostic should name the offending source byte: {rendered}"
+    );
+    assert!(
+        !rendered.contains("unexpected token \"end\""),
+        "non-EOF bad-token diagnostic should not present the invalid byte as EOF: {rendered}"
+    );
+    assert!(
         rendered.contains("bytes 4..5"),
         "rendered diagnostic should include byte span: {rendered}"
     );
@@ -68,9 +76,19 @@ fn generated_typed_parser_multibyte_bad_token_reports_utf8_byte_span() {
     assert_eq!(span.end.column, 7);
 
     let rendered = first.display_with_source(source).to_string();
+    // λ spans two UTF-8 bytes but occupies one terminal cell.
+    assert_eq!(rendered.lines().last(), Some("    ^"), "{rendered}");
     assert!(
         rendered.contains("bytes 4..6"),
         "rendered diagnostic should include full UTF-8 byte span: {rendered}"
+    );
+    assert!(
+        rendered.contains("unexpected token \"λ\""),
+        "rendered diagnostic should name the invalid UTF-8 scalar: {rendered}"
+    );
+    assert!(
+        !rendered.contains("unexpected token \"end\""),
+        "rendered diagnostic should not present a non-EOF UTF-8 scalar as EOF: {rendered}"
     );
 }
 
@@ -97,6 +115,14 @@ fn generated_typed_parser_unexpected_eof_reports_zero_width_source_span() {
     assert_eq!(span.end.column, source.len() + 1);
 
     let rendered = first.display_with_source(source).to_string();
+    assert!(
+        rendered.contains("unexpected end of input"),
+        "true EOF diagnostic should name end of input, not a token: {rendered}"
+    );
+    assert!(
+        !rendered.contains("unexpected token \"end\""),
+        "true EOF diagnostic should not leak the internal EOF symbol name as a token: {rendered}"
+    );
     assert!(
         rendered.contains("bytes 3..3"),
         "rendered diagnostic should include zero-width byte span: {rendered}"
@@ -146,19 +172,23 @@ fn generated_typed_parser_unexpected_eof_lists_expected_tokens() {
         .first()
         .expect("generated parser should return at least one parse error");
 
-    let ParseErrorReason::UnexpectedToken(message) = &first.reason else {
-        panic!(
-            "truncated generated-parser input should report an unexpected token: {:?}",
-            first.reason
-        );
-    };
+    assert!(
+        matches!(first.reason, ParseErrorReason::UnexpectedEof),
+        "truncated generated-parser input should report the explicit EOF reason, got: {:?}",
+        first.reason
+    );
 
+    let message = first.to_string();
+    assert!(
+        message.contains("unexpected end of input"),
+        "EOF diagnostic should name end of input: {message}"
+    );
     assert!(
         message.contains("expected one of:"),
         "unexpected-token detail should include normalized expected tokens: {message}"
     );
     assert!(
-        message.contains(r"/\d+/"),
+        message.contains("number"),
         "expected-token detail should use generated token names, not raw ids: {message}"
     );
     assert!(
@@ -172,8 +202,85 @@ fn generated_typed_parser_unexpected_eof_lists_expected_tokens() {
         "rendered diagnostic should include expected-token context: {rendered}"
     );
     assert!(
-        rendered.contains(r"/\d+/"),
+        rendered.contains("number"),
         "rendered diagnostic should include the expected token name: {rendered}"
+    );
+}
+
+/// #875: rendered diagnostics are user-visible output, so lock them with
+/// snapshots on both surfaces (`ParseError` from `parse()` and
+/// `ParseDiagnostic` from `parse_document()`). The two renderings use
+/// different reason text today; the snapshots pin each surface, and the
+/// assertions below pin agreement on the shared facts: byte span and
+/// caret placement.
+#[test]
+fn rendered_diagnostic_snapshots_agree_on_span_and_caret() {
+    let cases: [(&str, &str); 4] = [
+        ("bad_token", "1 + @"),
+        ("eof", "1 +"),
+        ("utf8_bad_token", "1 + λ"),
+        ("multiline_bad_token", "1 +\n@"),
+    ];
+
+    for (name, source) in cases {
+        let errors = adze_example::typed_ast_contract::grammar::parse(source)
+            .expect_err("invalid input must fail through the generated typed parser");
+        let first = errors
+            .first()
+            .expect("generated parser should return at least one parse error");
+        let rendered_error = first.display_with_source(source).to_string();
+        insta::assert_snapshot!(
+            format!("rendered_diagnostic_{name}_parse_error"),
+            rendered_error
+        );
+
+        let document = adze_example::typed_ast_contract::grammar::parse_document(source)
+            .expect("document parse should return partial parse facts");
+        let diagnostic = document
+            .diagnostics()
+            .first()
+            .expect("document should carry at least one diagnostic");
+        let rendered_diagnostic = diagnostic.display_with_source(source).to_string();
+        insta::assert_snapshot!(
+            format!("rendered_diagnostic_{name}_document"),
+            rendered_diagnostic
+        );
+
+        assert_eq!(
+            first.byte_span(),
+            diagnostic.byte_span(),
+            "{name}: parse() and parse_document() should agree on the byte span"
+        );
+        let caret_line = |rendered: &str| {
+            rendered
+                .lines()
+                .find(|line| line.trim_start().starts_with('^'))
+                .unwrap_or_else(|| panic!("{name}: rendered diagnostic needs a caret line"))
+                .to_string()
+        };
+        assert_eq!(
+            caret_line(&rendered_error),
+            caret_line(&rendered_diagnostic),
+            "{name}: both surfaces should place the caret identically"
+        );
+    }
+}
+
+#[test]
+fn test_document_ast_extraction_when_truncated_input_reports_unexpected_eof() {
+    let source = "if";
+    let document = adze_example::words::grammar::parse_document(source)
+        .expect("document parse should return partial parse facts");
+    let errors = document
+        .ast::<adze_example::words::grammar::Words>()
+        .expect_err("typed AST extraction should reject diagnostic documents");
+    let first = errors
+        .first()
+        .expect("extraction should return at least one parse error");
+    assert!(
+        matches!(first.reason, ParseErrorReason::UnexpectedEof),
+        "document extraction for truncated input should report the explicit EOF reason, got: {:?}",
+        first.reason
     );
 }
 
@@ -205,6 +312,14 @@ fn generated_typed_parser_multiline_bad_token_reports_line_column_and_excerpt() 
         "rendered diagnostic should include second-line location and byte span: {rendered}"
     );
     assert!(
+        rendered.contains("unexpected token \"@\""),
+        "rendered diagnostic should name the invalid token on the second line: {rendered}"
+    );
+    assert!(
+        !rendered.contains("unexpected token \"end\""),
+        "rendered diagnostic should not present a non-EOF second-line token as EOF: {rendered}"
+    );
+    assert!(
         rendered.contains("@\n^"),
         "rendered diagnostic should include the second source line and caret: {rendered}"
     );
@@ -227,6 +342,8 @@ fn generated_typed_parser_error_contract_is_feature_stable() {
         start_column: usize,
         end_line: usize,
         end_column: usize,
+        rendered_token: &'static str,
+        rendered_end_allowed: bool,
     }
 
     let cases = [
@@ -238,6 +355,8 @@ fn generated_typed_parser_error_contract_is_feature_stable() {
             start_column: 4,
             end_line: 1,
             end_column: 4,
+            rendered_token: "end of input",
+            rendered_end_allowed: true,
         },
         Case {
             label: "invalid ASCII token",
@@ -247,6 +366,8 @@ fn generated_typed_parser_error_contract_is_feature_stable() {
             start_column: 5,
             end_line: 1,
             end_column: 6,
+            rendered_token: "@",
+            rendered_end_allowed: false,
         },
         Case {
             label: "invalid UTF-8 scalar",
@@ -256,6 +377,8 @@ fn generated_typed_parser_error_contract_is_feature_stable() {
             start_column: 5,
             end_line: 1,
             end_column: 7,
+            rendered_token: "λ",
+            rendered_end_allowed: false,
         },
     ];
 
@@ -288,7 +411,7 @@ fn generated_typed_parser_error_contract_is_feature_stable() {
             case.label
         );
         assert!(
-            first.expected.iter().any(|token| token == r"/\d+/"),
+            first.expected.iter().any(|token| token == "number"),
             "{} should keep the arithmetic digit token in expected names: {:?}",
             case.label,
             first.expected
@@ -308,6 +431,21 @@ fn generated_typed_parser_error_contract_is_feature_stable() {
         assert!(
             rendered.contains(&expected_byte_range),
             "{} should render byte range {expected_byte_range}: {rendered}",
+            case.label
+        );
+        let expected_token = if case.rendered_end_allowed {
+            format!("unexpected {}", case.rendered_token)
+        } else {
+            format!("unexpected token {:?}", case.rendered_token)
+        };
+        assert!(
+            rendered.contains(&expected_token),
+            "{} should render the structured offending token {expected_token}: {rendered}",
+            case.label
+        );
+        assert!(
+            case.rendered_end_allowed || !rendered.contains("unexpected token \"end\""),
+            "{} should not render non-EOF input as EOF: {rendered}",
             case.label
         );
     }
@@ -391,7 +529,7 @@ fn generated_precedence_arithmetic_parser_error_contract_is_feature_stable() {
             case.label
         );
         assert!(
-            first.expected.iter().any(|token| token == r"/\d+/"),
+            first.expected.iter().any(|token| token == "number"),
             "{} should keep the arithmetic digit token in expected names: {:?}",
             case.label,
             first.expected
@@ -450,7 +588,7 @@ fn generated_fielded_precedence_parser_error_contract_is_feature_stable() {
             start_column: 3,
             end_line: 1,
             end_column: 3,
-            expected: &[r"/\d+/"],
+            expected: &["number"],
         },
         Case {
             label: "invalid ASCII token after fielded add operator",
@@ -460,7 +598,7 @@ fn generated_fielded_precedence_parser_error_contract_is_feature_stable() {
             start_column: 3,
             end_line: 1,
             end_column: 4,
-            expected: &[r"/\d+/"],
+            expected: &["number"],
         },
         Case {
             label: "invalid UTF-8 scalar after fielded multiply operator",
@@ -470,7 +608,7 @@ fn generated_fielded_precedence_parser_error_contract_is_feature_stable() {
             start_column: 3,
             end_line: 1,
             end_column: 5,
-            expected: &[r"/\d+/"],
+            expected: &["number"],
         },
         Case {
             label: "multiline invalid token after fielded add operator",
@@ -480,7 +618,7 @@ fn generated_fielded_precedence_parser_error_contract_is_feature_stable() {
             start_column: 1,
             end_line: 2,
             end_column: 2,
-            expected: &[r"/\d+/"],
+            expected: &["number"],
         },
     ];
 
@@ -633,7 +771,7 @@ fn generated_typed_parser_bad_token_expected_field_is_populated() {
 }
 
 #[test]
-fn generated_typed_parser_expected_field_contains_digit_pattern() {
+fn test_expected_field_when_eof_contains_number_name() {
     let source = "1 +";
     let errors = adze_example::typed_ast_contract::grammar::parse(source)
         .expect_err("truncated expression must fail through the generated typed parser");
@@ -644,7 +782,7 @@ fn generated_typed_parser_expected_field_contains_digit_pattern() {
 
     // For the arithmetic grammar, EOF at this position should expect a number.
     assert!(
-        first.expected.iter().any(|t| t == r"/\d+/"),
+        first.expected.iter().any(|t| t == "number"),
         "expected tokens should include a digit pattern for arithmetic expression: {:?}",
         first.expected
     );
@@ -689,15 +827,16 @@ fn generated_parser_multi_error_diagnostics_are_ordered() {
     let cases = [
         Case {
             label: "typed AST contract repeated bad tokens",
-            source: "1 + @ @",
+            source: "@ + @",
             parse: |source| {
                 adze_example::typed_ast_contract::grammar::parse(source)
                     .map(|_: adze_example::typed_ast_contract::grammar::Expr| ())
             },
         },
         Case {
-            label: "fielded precedence repeated bad tokens",
-            source: "1+@+@",
+            // A garbled tail such as `+@+@` is one mistake; these are two.
+            label: "fielded precedence separate bad tokens",
+            source: "1+@2+@3",
             parse: |source| {
                 adze_example::fielded_precedence_typed_cst_contract::grammar::parse(source)
                     .map(|_: adze_example::fielded_precedence_typed_cst_contract::grammar::Expr| ())
@@ -739,60 +878,127 @@ fn generated_parser_multi_error_diagnostics_are_ordered() {
     }
 }
 
+// SPEC0005 permits different diagnostic richness across engines. Preserve
+// repeated deterministic recovery and exact streaming hard-failure facts without
+// borrowing another engine's diagnostics (#1030/#1238).
 #[test]
 fn generated_parser_multi_error_diagnostics_are_not_duplicated() {
+    use adze::__private::EngineDispatch;
+    use adze::document::{AdzeDocument, ParseOutcome};
+
     struct Case {
         label: &'static str,
         source: &'static str,
+        clean_source: &'static str,
         parse: fn(&str) -> Result<(), Vec<adze::errors::ParseError>>,
+        document: fn(&str) -> Result<AdzeDocument, Vec<adze::errors::ParseError>>,
+        language: fn() -> &'static adze::pure_parser::TSLanguage,
+        route: EngineDispatch,
+        first_span: Range<usize>,
+        first_found: &'static str,
+        first_expected: &'static str,
     }
 
     let cases = [
         Case {
             label: "typed AST contract repeated bad tokens",
             source: "@ + @",
+            clean_source: "1 + 2",
             parse: |source| {
                 adze_example::typed_ast_contract::grammar::parse(source)
                     .map(|_: adze_example::typed_ast_contract::grammar::Expr| ())
             },
+            document: adze_example::typed_ast_contract::grammar::parse_document,
+            language: adze_example::typed_ast_contract::grammar::language,
+            route: EngineDispatch::DeterministicLr,
+            first_span: 0..1,
+            first_found: "@",
+            first_expected: "number",
         },
         Case {
             label: "CSV repeated delimiter errors",
             source: ", ,",
+            clean_source: "alpha, beta",
             parse: |source| {
                 adze_example::csv_list::grammar::parse(source)
                     .map(|_: adze_example::csv_list::grammar::CsvList| ())
             },
+            document: adze_example::csv_list::grammar::parse_document,
+            language: adze_example::csv_list::grammar::language,
+            route: EngineDispatch::DeterministicLr,
+            first_span: 0..1,
+            first_found: ",",
+            first_expected: "identifier",
+        },
+        #[cfg(feature = "glr")]
+        Case {
+            label: "ambiguous CSV row stops at the first separator",
+            source: ", ,",
+            clean_source: "alpha, beta",
+            parse: |source| adze_example::csv_list::streaming::parse(source).map(|_| ()),
+            document: adze_example::csv_list::streaming::parse_document,
+            language: adze_example::csv_list::streaming::language,
+            route: EngineDispatch::StreamingGlr,
+            first_span: 0..1,
+            first_found: ",",
+            first_expected: "identifier",
         },
         Case {
             label: "object-like repeated structural errors",
-            source: "{ name 1 bad }",
+            // Tokens in a row that cannot be used are one mistake. Here a name
+            // was read between the two.
+            source: "{ 5 name: other }",
+            clean_source: "{ name: 1 }",
             parse: |source| {
                 adze_example::object_like_contract::grammar::parse(source)
                     .map(|_: adze_example::object_like_contract::grammar::Object| ())
             },
+            document: adze_example::object_like_contract::grammar::parse_document,
+            language: adze_example::object_like_contract::grammar::language,
+            route: EngineDispatch::DeterministicLr,
+            first_span: 2..3,
+            first_found: "5",
+            first_expected: "identifier",
         },
     ];
 
     for case in cases {
+        let route = adze::__private::engine_dispatch_for_language((case.language)());
+        assert_eq!(route, case.route, "{} selected route", case.label);
         let errors = match (case.parse)(case.source) {
             Ok(()) => panic!("{} should fail", case.label),
             Err(errors) => errors,
         };
-        assert!(
-            errors.len() > 1,
-            "{} should exercise a multi-error diagnostic vector, got {:?}",
-            case.label,
-            errors
-        );
+        match route {
+            EngineDispatch::DeterministicLr => assert!(
+                errors.len() > 1,
+                "{} should exercise a multi-error diagnostic vector, got {:?}",
+                case.label,
+                errors
+            ),
+            EngineDispatch::StreamingGlr => assert_eq!(
+                errors.len(),
+                1,
+                "{} stops at the first native lexer stall",
+                case.label
+            ),
+            other => panic!("{} unexpected route {other:?}", case.label),
+        }
+        let first = &errors[0];
+        assert_eq!(first.byte_span(), case.first_span, "{}", case.label);
+        assert!(matches!(first.reason, ParseErrorReason::UnexpectedToken(_)));
+        assert_eq!(first.expected, [case.first_expected], "{}", case.label);
 
         let mut seen = HashSet::new();
-        for error in errors {
+        for error in &errors {
+            assert!(error.start <= error.end && error.end <= case.source.len());
+            assert!(case.source.is_char_boundary(error.start));
+            assert!(case.source.is_char_boundary(error.end));
             let key = (
                 error.start,
                 error.end,
                 format!("{:?}", error.reason),
-                error.expected,
+                error.expected.clone(),
             );
             assert!(
                 seen.insert(key),
@@ -800,6 +1006,108 @@ fn generated_parser_multi_error_diagnostics_are_not_duplicated() {
                 case.label
             );
         }
+
+        let document = (case.document)(case.source).expect("bad syntax yields a document");
+        // The deterministic parser keeps what it read between the mistakes.
+        let outcome = match route {
+            EngineDispatch::DeterministicLr => ParseOutcome::Recovered,
+            _ => ParseOutcome::Failed,
+        };
+        assert_eq!(document.outcome(), outcome, "{}", case.label);
+        assert_eq!(document.diagnostics().len(), errors.len(), "{}", case.label);
+        // Check the exact initial cause. Later delimiter/EOF presentation
+        // equivalence is a separate #875 requirement, not proved by this test.
+        assert_eq!(
+            document.diagnostics()[0].byte_span(),
+            case.first_span,
+            "{}",
+            case.label
+        );
+        assert_eq!(
+            document.diagnostics()[0].expected,
+            [case.first_expected],
+            "{}",
+            case.label
+        );
+        assert_eq!(
+            document.diagnostics()[0].found.as_deref(),
+            Some(case.first_found),
+            "{}",
+            case.label
+        );
+
+        (case.parse)(case.clean_source).expect("clean typed parse after failure");
+        let clean = (case.document)(case.clean_source).expect("clean document after failure");
+        assert_eq!(clean.outcome(), ParseOutcome::Complete, "{}", case.label);
+        assert!(clean.diagnostics().is_empty(), "{}", case.label);
+    }
+}
+
+/// #1030/#875: the streaming GLR driver repairs one failure frontier by
+/// inserting every terminal the surviving stack tops accept there. Each
+/// inserted terminal becomes an error node at that byte, so a byte-keyed
+/// projection used to publish the same span/class/expected diagnostic once
+/// per insertion. One frontier must be reported once, in both the typed and
+/// the document view, while distinct facts stay reported.
+#[cfg(feature = "glr")]
+#[test]
+fn streaming_recovery_reports_one_failure_per_frontier() {
+    use adze::__private::EngineDispatch;
+    use adze::document::ParseOutcome;
+    use adze_example::streaming_lex_modes::grammar;
+    use adze_example::streaming_lex_modes::grammar::Document;
+
+    assert_eq!(
+        adze::__private::engine_dispatch_for_language(grammar::language()),
+        EngineDispatch::StreamingGlr,
+        "fixture must stay on the streaming GLR route"
+    );
+    grammar::parse("1+2\n").expect("clean control parses");
+    assert_eq!(
+        grammar::parse_document("1+2\n")
+            .expect("clean control document")
+            .outcome(),
+        ParseOutcome::Complete,
+        "clean control must stay Complete"
+    );
+
+    // `Document -> Expr "\n"` needs two recovery terminals at the bare EOF
+    // (a number to finish `Expr`, then the separator). Both are inserted at
+    // the same byte, which is one native failure frontier.
+    for (label, source, span) in [
+        ("empty input", "", 0..0usize),
+        ("truncated operand", "1+", 2..2),
+    ] {
+        let errors = grammar::parse(source).expect_err("truncated input must fail");
+        assert_eq!(errors.len(), 1, "{label}: one frontier, one typed error");
+        assert_eq!(errors[0].byte_span(), span, "{label}: byte span");
+        assert_eq!(errors[0].expected, ["number"], "{label}: expected names");
+
+        let document = grammar::parse_document(source).expect("recovered document");
+        assert_ne!(
+            document.outcome(),
+            ParseOutcome::Complete,
+            "{label}: recovery is not success"
+        );
+        assert_eq!(
+            document.diagnostics().len(),
+            errors.len(),
+            "{label}: document repeats nothing the typed path does not"
+        );
+        assert_eq!(
+            document.diagnostics()[0].byte_span(),
+            span,
+            "{label}: document byte span"
+        );
+        assert_eq!(
+            document.diagnostics()[0].expected,
+            ["number"],
+            "{label}: document expected names"
+        );
+        assert!(
+            document.ast::<Document>().is_err(),
+            "{label}: recovered syntax must reject typed extraction"
+        );
     }
 }
 
@@ -831,11 +1139,11 @@ fn expected_token_sets_are_reported() {
         );
     }
 
-    // For the arithmetic grammar, at least one expected token must reference
-    // the digit pattern — the only terminal that can start an expression.
+    // For the arithmetic grammar, at least one expected token must name the
+    // number token — the only terminal that can start an expression.
     assert!(
-        first.expected.iter().any(|t| t.contains("d")),
-        "expected tokens should include the digit pattern for the arithmetic grammar: {:?}",
+        first.expected.iter().any(|t| t == "number"),
+        "expected tokens should include the number token for the arithmetic grammar: {:?}",
         first.expected
     );
 }
@@ -873,11 +1181,11 @@ fn generated_words_parser_error_contract_is_feature_stable() {
         Case {
             label: "invalid ASCII token before keyword",
             source: "123",
-            byte_span: 0..1,
+            byte_span: 0..3,
             start_line: 1,
             start_column: 1,
             end_line: 1,
-            end_column: 2,
+            end_column: 4,
             expected: &["if"],
         },
         Case {
@@ -893,12 +1201,12 @@ fn generated_words_parser_error_contract_is_feature_stable() {
         Case {
             label: "invalid uppercase word continuation",
             source: "if HELLO",
-            byte_span: 3..4,
+            byte_span: 3..8,
             start_line: 1,
             start_column: 4,
             end_line: 1,
-            end_column: 5,
-            expected: &[r"/[a-z_]+/"],
+            end_column: 9,
+            expected: &["identifier"],
         },
     ];
 
@@ -968,7 +1276,7 @@ fn generated_words_parser_error_contract_is_feature_stable() {
 /// `pure-rust,glr`.
 #[test]
 fn generated_csv_list_parser_error_contract_is_feature_stable() {
-    const IDENT_PATTERN: &str = r"/[a-zA-Z_][a-zA-Z0-9_]*/";
+    const IDENT_NAME: &str = "identifier";
 
     struct Case {
         label: &'static str,
@@ -990,7 +1298,7 @@ fn generated_csv_list_parser_error_contract_is_feature_stable() {
             start_column: 1,
             end_line: 1,
             end_column: 1,
-            expected: &[IDENT_PATTERN],
+            expected: &[IDENT_NAME],
         },
         Case {
             label: "leading delimiter before first list item",
@@ -1000,17 +1308,17 @@ fn generated_csv_list_parser_error_contract_is_feature_stable() {
             start_column: 1,
             end_line: 1,
             end_column: 2,
-            expected: &[IDENT_PATTERN],
+            expected: &[IDENT_NAME],
         },
         Case {
             label: "invalid ASCII token before first list item",
             source: "123",
-            byte_span: 0..1,
+            byte_span: 0..3,
             start_line: 1,
             start_column: 1,
             end_line: 1,
-            end_column: 2,
-            expected: &[IDENT_PATTERN],
+            end_column: 4,
+            expected: &[IDENT_NAME],
         },
         Case {
             label: "trailing delimiter after complete list",
@@ -1020,7 +1328,7 @@ fn generated_csv_list_parser_error_contract_is_feature_stable() {
             start_column: 6,
             end_line: 1,
             end_column: 7,
-            expected: &["end"],
+            expected: &["end of input"],
         },
     ];
 
@@ -1118,11 +1426,11 @@ fn generated_object_like_parser_error_contract_is_feature_stable() {
         Case {
             label: "missing object opener before entry",
             source: "name: 1",
-            byte_span: 0..1,
+            byte_span: 0..4,
             start_line: 1,
             start_column: 1,
             end_line: 1,
-            end_column: 2,
+            end_column: 5,
             expected: &["{"],
         },
         Case {
@@ -1168,22 +1476,22 @@ fn generated_object_like_parser_error_contract_is_feature_stable() {
         Case {
             label: "invalid value after colon",
             source: "{ name: nope }",
-            byte_span: 8..9,
+            byte_span: 8..12,
             start_line: 1,
             start_column: 9,
             end_line: 1,
-            end_column: 10,
-            expected: &[r"/\d+/"],
+            end_column: 13,
+            expected: &["number"],
         },
         Case {
             label: "multiline invalid value after colon",
             source: "{\n name: nope\n}",
-            byte_span: 9..10,
+            byte_span: 9..13,
             start_line: 2,
             start_column: 8,
             end_line: 2,
-            end_column: 9,
-            expected: &[r"/\d+/"],
+            end_column: 12,
+            expected: &["number"],
         },
         Case {
             label: "multiline unexpected EOF after entry",
@@ -1282,7 +1590,7 @@ fn generated_object_like_parser_counts_mixed_ascii_multibyte_lines() {
         "rendered diagnostic should count ASCII and multibyte columns on the second line: {rendered}"
     );
     assert!(
-        rendered.contains(" namé: 1 }\n    ^^"),
+        rendered.ends_with(" namé: 1 }\n    ^"),
         "rendered diagnostic should mark the multibyte scalar on the second line: {rendered}"
     );
 }

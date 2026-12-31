@@ -1,20 +1,53 @@
-# Quickstart: First Parser In 10 Minutes
+# Build your first parser
 
-This is the shortest currently proven path from a repo checkout to a working
-Adze parser project. The intended published install command is
-`cargo install adze-cli`, but the current repo proof uses the CLI built from
-this checkout until `adze-cli` is published as a crates.io install surface.
+Use the CLI from the [adze-swarm checkout](https://github.com/EffortlessMetrics/adze-swarm)
+to generate an arithmetic parser. Run the commands from the checkout root, which
+pins Rust 1.95.0. Rust also needs a native linker, such as the one that comes
+with GCC, Xcode's command line tools or the Visual Studio C++ build tools. If
+`calc` already exists, choose an unused project name.
 
-## Create The Project
-
-Build the CLI from this checkout and generate the starter parser:
+## Create the project
 
 ```bash
 cargo run -p adze-cli -- init calc
-cd calc
+cd ./calc
 cargo test
-cargo run --example parse -- "1 + 2 * 3"
+cargo run --quiet --example parse -- "1 + 2 * 3"
 ```
+
+The example prints the parsed expression as a Rust value. The multiplication is
+inside the addition because `*` has higher precedence.
+
+```text
+Add(Number(1), (), Mul(Number(2), (), Number(3)))
+```
+
+The generated project depends on the local checkout. This walkthrough does not
+require a published CLI or published Adze crates.
+
+### Put the project outside the checkout
+
+To create `calc` next to the checkout, start at the checkout root and use
+this sequence instead. Make sure `../calc` is unused. The
+[`--output` option](../../cli/README.md#common-commands) names the parent,
+so passing `..` creates `../calc`.
+
+```sh
+cargo run --locked -p adze-cli -- init calc --output ..
+cd ../calc
+cargo +1.95.0 test
+cargo +1.95.0 run --quiet --example parse -- "1 + 2 * 3"
+```
+
+The sibling directory does not inherit the checkout's toolchain file.
+With rustup, use `cargo +1.95.0` there, including in the diagnostic example
+below. You can omit `+1.95.0` if Cargo already uses Rust 1.95.0 or newer.
+Keep the checkout in place. The new project still depends on its runtime
+and build tool. `--output` also accepts an absolute parent directory. The
+generated `Cargo.toml` then records absolute paths to the checkout, so
+regenerate or edit those two paths if you move the checkout.
+
+### Check the files
 
 The generated project contains:
 
@@ -28,16 +61,11 @@ tests/parse.rs
 README.md
 ```
 
-The starter grammar parses arithmetic expressions into typed Rust values.
-The repository keeps the same user-shaped proof in `testing/downstream-starter`,
-which builds through a normal `build.rs`, tests the generated parser API, and
-runs the parse example from outside the main workspace. That proof covers the
-starter-project shape and downstream wiring; it does not prove crates.io
-installation until the CLI is published.
+## Read the grammar
 
-## The Core Idea
-
-Adze grammars are Rust types:
+Open `src/grammar.rs`. The enum defines the Rust values the parser returns;
+the attributes define the tokens and operator precedence. The grammar module
+looks like this:
 
 ```rust
 #[adze::grammar("calc")]
@@ -46,7 +74,7 @@ pub mod grammar {
     #[derive(Debug, PartialEq)]
     pub enum Expr {
         Number(
-            #[adze::leaf(pattern = r"\d+", transform = |v| v.parse().unwrap())]
+            #[adze::leaf(pattern = r"\d+", try_transform = |v| v.parse::<i32>())]
             i32,
         ),
 
@@ -66,21 +94,34 @@ pub mod grammar {
 }
 ```
 
-Then parse into those types:
+From code in the generated project, call the parser like this:
 
 ```rust
-let expr = calc::grammar::parse("1 + 2 * 3")?;
+let expr = calc::grammar::parse("1 + 2 * 3").expect("valid arithmetic");
 ```
 
-For the generated starter, that expression parses as:
+A `Number` contains an `i32`. The `try_transform` runs the conversion after the
+token matches; it can report a conversion error if the number is out of range.
+
+## Read a diagnostic
+
+Try a token the grammar doesn't accept:
+
+```bash
+cargo run --quiet --example parse -- "1 + @"
+```
+
+The example exits with status 1 and prints one diagnostic on standard error.
+It points to `@` at bytes `4..5`. The parser treats `@` as standing where a
+number belongs, so it doesn't report the missing number separately.
 
 ```text
-Add(Number(1), (), Mul(Number(2), (), Number(3)))
+unexpected token "@", expected one of: number at 1:5 (bytes 4..5)
+1 + @
+    ^
 ```
 
-## Diagnostics
-
-The generated tests also show the diagnostic path:
+The generated tests check the first span using the typed parser:
 
 ```rust
 let source = "1 + @";
@@ -90,18 +131,20 @@ let first = errors.first().expect("expected at least one error");
 assert_eq!(first.byte_span(), 4..5);
 ```
 
-For tooling or editor integration, use the document path:
+For tooling that needs syntax nodes or diagnostics, the generated tests also
+show `parse_document`. The document API is **Stabilizing**:
 
 ```rust
-let document = calc::grammar::parse_document("1 +")?;
+let document = calc::grammar::parse_document("1 +").expect("document parses recoverably");
 assert!(document.tree().has_errors());
 assert!(!document.diagnostics().is_empty());
 ```
 
-## What To Read Next
+## Next steps
 
-- [Mental Model](../explanations/mental-model.md) explains how Rust types,
-  generated parsers, `parse()`, and `parse_document()` fit together.
-- [GLR Quickstart](./glr-quickstart.md) introduces ambiguous grammars.
-- [Support Tiers](../status/SUPPORT_TIERS.md) shows which surfaces are stable,
-  stabilizing, experimental, or advisory.
+- [Getting started](./getting-started.md) covers wiring up a crate and writing
+  grammar rules.
+- [Which API should I use?](../reference/which-api-should-i-use.md) helps you
+  choose between typed values and a document.
+- [Support tiers](../status/SUPPORT_TIERS.md) lists the supported surfaces and
+  what is still developing.

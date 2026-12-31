@@ -18,10 +18,9 @@
 //! 10. LEX_MODES present in output
 //! 11. PARSE_TABLE present in output
 //! 12. Grammar name embedded in tree_sitter_{name} function
-//! 13. FIELD_NAMES present when grammar has fields
+//! 13. FIELD_NAME_PTRS present when grammar has fields
 //! 14. Symbol count grows with tokens
 //! 15. State count reflected in lex modes
-//! 16. Determinism with identical parse tables
 //! 17. External token count embedded
 //! 18. Grammar with externals produces valid code
 //! 19. Grammar with multiple rules generates valid code
@@ -30,12 +29,11 @@
 //! 22. PRIMARY_STATE_IDS present
 //! 23. generate_symbol_metadata_public length matches symbol count
 //! 24. count_production_ids_public ≥ 1 when rules exist
-//! 25. Multiple conflicts in same state
-//! 26. Accept action in parse table
-//! 27. Reduce actions encoded in output
 //! 28. Large token count still generates
-//! 29. Grammar with fields generates FIELD_NAMES entries
+//! 29. Grammar with fields generates FIELD_NAME_PTRS entries
 //! 30. Different grammar names produce different output
+
+mod support;
 
 use adze_glr_core::{Action, GotoIndexing, LexMode, ParseTable};
 use adze_ir::{FieldId, Grammar, StateId, SymbolId, builder::GrammarBuilder};
@@ -47,95 +45,61 @@ use std::collections::BTreeMap;
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Build a ParseTable compatible with LanguageGenerator from a grammar.
-fn make_parse_table(
-    grammar: &Grammar,
-    state_count: usize,
-    actions: Vec<Vec<Vec<Action>>>,
-) -> ParseTable {
-    let symbol_count = actions.first().map(|r| r.len()).unwrap_or(1).max(1);
-    let mut symbol_to_index = BTreeMap::new();
-    for i in 0..symbol_count {
-        symbol_to_index.insert(SymbolId(i as u16), i);
-    }
-    let index_to_symbol: Vec<SymbolId> = (0..symbol_count).map(|i| SymbolId(i as u16)).collect();
-    let goto_table = vec![vec![StateId(u16::MAX); symbol_count]; state_count];
-    let lex_modes = vec![
-        LexMode {
-            lex_state: 0,
-            external_lex_state: 0,
-        };
-        state_count
-    ];
-    let eof_symbol = SymbolId(symbol_count.saturating_sub(1) as u16);
-
-    ParseTable {
-        action_table: actions,
-        goto_table,
-        rules: vec![],
-        state_count,
-        symbol_count,
-        symbol_to_index,
-        index_to_symbol,
-        nonterminal_to_index: BTreeMap::new(),
-        symbol_metadata: vec![],
-        token_count: symbol_count.saturating_sub(1),
-        external_token_count: grammar.externals.len(),
-        eof_symbol,
-        start_symbol: SymbolId(0),
-        initial_state: StateId(0),
-        lex_modes,
-        extras: vec![],
-        external_scanner_states: vec![],
-        dynamic_prec_by_rule: vec![],
-        rule_assoc_by_rule: vec![],
-        alias_sequences: vec![],
-        field_names: vec![],
-        field_map: BTreeMap::new(),
-        grammar: grammar.clone(),
-        goto_indexing: GotoIndexing::NonterminalMap,
-    }
-}
-
-/// Shorthand: grammar with N tokens and a default parse table with given state count.
-fn gen_with_tokens(name: &str, n_tokens: usize, n_states: usize) -> (Grammar, ParseTable) {
+fn token_grammar(name: &str, n_tokens: usize) -> Grammar {
     let n = n_tokens.max(1);
     let mut builder = GrammarBuilder::new(name);
     for i in 0..n {
         builder = builder.token(&format!("tok{i}"), &format!("t{i}"));
     }
-    builder = builder.rule("root", vec!["tok0"]).start("root");
-    let grammar = builder.build();
-    // symbol_count = 1 (EOF) + n tokens + 1 rule ("root") at minimum 3
-    let sym_count = (1 + n + 1).max(3);
-    let actions = vec![vec![vec![]; sym_count]; n_states.max(1)];
-    let pt = make_parse_table(&grammar, n_states.max(1), actions);
-    (grammar, pt)
+    builder.rule("root", vec!["tok0"]).start("root").build()
 }
 
-/// Build a grammar + parse table with shift/reduce conflicts at given states.
-fn gen_with_conflicts(n_states: usize, conflict_states: &[usize]) -> (Grammar, ParseTable) {
-    let grammar = GrammarBuilder::new("conflict_grammar")
-        .token("a", "a")
-        .token("b", "b")
-        .rule("root", vec!["a"])
-        .rule("root", vec!["a", "b"])
+/// Native ABI tests need distinct EOF and root identities.
+fn gen_abi_with_tokens(name: &str, n: usize) -> (Grammar, ParseTable) {
+    let grammar = token_grammar(name, n);
+    let sets = adze_glr_core::FirstFollowSets::compute(&grammar).expect("FIRST/FOLLOW");
+    let table = adze_glr_core::build_lr1_automaton(&grammar, &sets).expect("LR(1) table");
+    assert_ne!(table.eof_symbol, table.start_symbol);
+    (grammar, table)
+}
+
+/// N tokens and a rule of `rule_length` tokens, so longer rules need more states.
+fn gen_with_tokens(name: &str, n_tokens: usize, rule_length: usize) -> (Grammar, ParseTable) {
+    let mut builder = GrammarBuilder::new(name);
+    for i in 0..n_tokens.max(1) {
+        builder = builder.token(&format!("tok{i}"), &format!("t{i}"));
+    }
+    let grammar = builder
+        .rule("root", vec!["tok0"; rule_length.max(1)])
         .start("root")
         .build();
-    let sym_count = 5; // EOF + a + b + root + extra
-    let states = n_states.max(1);
-    let mut actions = vec![vec![vec![]; sym_count]; states];
-    for &s in conflict_states {
-        if s < states && 1 < sym_count {
-            // Shift/Reduce conflict on symbol index 1
-            actions[s][1] = vec![
-                Action::Shift(StateId(1)),
-                Action::Reduce(adze_ir::RuleId(0)),
-            ];
-        }
+    let table = support::table_for(&grammar);
+    (grammar, table)
+}
+
+/// An ambiguous grammar with `operators` binary operators, whose table keeps
+/// shift/reduce conflicts.
+fn gen_with_conflicts(operators: usize) -> (Grammar, ParseTable) {
+    let names: Vec<String> = (0..operators).map(|i| format!("op{i}")).collect();
+    let mut builder = GrammarBuilder::new("conflict_grammar")
+        .token("a", "a")
+        .rule("root", vec!["a"]);
+    for (i, name) in names.iter().enumerate() {
+        builder = builder
+            .token(name, &format!("o{i}"))
+            .rule("root", vec!["root", name, "root"]);
     }
-    let pt = make_parse_table(&grammar, states, actions);
-    (grammar, pt)
+    let grammar = builder.start("root").build();
+    let table = support::table_for(&grammar);
+    assert!(
+        table
+            .action_table
+            .iter()
+            .flatten()
+            .any(|cell| matches!(cell.as_slice(), [Action::Fork(_)] | [_, _, ..])),
+        "the fixture must have a conflict"
+    );
+    (grammar, table)
 }
 
 /// Build a ParseTable compatible with AbiLanguageBuilder's stricter requirements.
@@ -212,6 +176,22 @@ fn make_abi_parse_table(grammar: &Grammar, state_count: usize) -> ParseTable {
         grammar: grammar.clone(),
         goto_indexing: GotoIndexing::NonterminalMap,
     }
+}
+
+#[test]
+fn native_abi_refuses_a_rule_on_the_eof_symbol() {
+    let (grammar, mut table) = gen_with_tokens("eof_collision", 1, 2);
+    let root = table.start_symbol;
+    assert_eq!(table.symbol_to_index[&root], 2);
+    table.eof_symbol = root;
+    let result = adze_tablegen::AbiLanguageBuilder::new(&grammar, &table).try_generate_for_module();
+    let Err(adze_tablegen::TableGenError::InvalidTable(message)) = result else {
+        panic!("a table whose EOF is the root cannot describe a native rule on EOF");
+    };
+    assert!(
+        message.contains("EOF column zero") && message.contains("symbol 2"),
+        "{message}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -296,12 +276,10 @@ proptest! {
 
     // 7. Shift/reduce conflict
     #[test]
-    fn conflict_grammar_generates(states in 2usize..10) {
-        let conflicts: Vec<usize> = (0..states.min(3)).collect();
-        let (grammar, pt) = gen_with_conflicts(states, &conflicts);
-        let generator = LanguageGenerator::new(&grammar, &pt);
-        let out = generator.generate().to_string();
-        prop_assert!(out.contains("LANGUAGE"), "conflict grammar must still produce LANGUAGE");
+    fn conflict_grammar_generates(operators in 1usize..5) {
+        let (grammar, pt) = gen_with_conflicts(operators);
+        let out = LanguageGenerator::new(&grammar, &pt).generate().to_string();
+        prop_assert!(out.contains("static LANGUAGE"), "{}", out);
     }
 
     // 8. Symbol names start with "end"
@@ -310,7 +288,7 @@ proptest! {
         let (grammar, pt) = gen_with_tokens("endchk", n, 2);
         let generator = LanguageGenerator::new(&grammar, &pt);
         let out = generator.generate().to_string();
-        prop_assert!(out.contains("\"end\""), "first symbol name must be end (EOF)");
+        prop_assert!(support::has_name(&out, "end"), "first symbol name must be end (EOF)");
     }
 
     // 9. SYMBOL_METADATA present
@@ -353,7 +331,7 @@ proptest! {
         );
     }
 
-    // 13. FIELD_NAMES present when grammar has fields
+    // 13. FIELD_NAME_PTRS present when grammar has fields
     #[test]
     fn field_names_present_with_fields(
         fields in prop::collection::vec(field_name_strategy(), 1..4),
@@ -366,12 +344,10 @@ proptest! {
         for (i, name) in fields.iter().enumerate() {
             grammar.fields.insert(FieldId(i as u16), name.clone());
         }
-        let sym_count = 3;
-        let actions = vec![vec![vec![]; sym_count]; 2];
-        let pt = make_parse_table(&grammar, 2, actions);
+        let pt = support::table_for(&grammar);
         let generator = LanguageGenerator::new(&grammar, &pt);
         let out = generator.generate().to_string();
-        prop_assert!(out.contains("FIELD_NAMES"));
+        prop_assert!(out.contains("FIELD_NAME_PTRS"));
     }
 
     // 14. Symbol count grows with tokens
@@ -394,26 +370,6 @@ proptest! {
         prop_assert!(out.contains("LEX_MODES"));
     }
 
-    // 16. Determinism with identical parse tables that have actions
-    #[test]
-    fn determinism_with_actions(states in 2usize..6) {
-        let grammar = GrammarBuilder::new("det_act")
-            .token("a", "a")
-            .rule("root", vec!["a"])
-            .start("root")
-            .build();
-        let sym_count = 4;
-        let mut actions = vec![vec![vec![]; sym_count]; states];
-        if states > 0 {
-            actions[0][1] = vec![Action::Shift(StateId(1))];
-        }
-        let pt1 = make_parse_table(&grammar, states, actions.clone());
-        let pt2 = make_parse_table(&grammar, states, actions);
-        let out1 = LanguageGenerator::new(&grammar, &pt1).generate().to_string();
-        let out2 = LanguageGenerator::new(&grammar, &pt2).generate().to_string();
-        prop_assert_eq!(&out1, &out2);
-    }
-
     // 17. External token count embedded
     #[test]
     fn external_token_count_embedded(ext_count in 0usize..4) {
@@ -424,12 +380,13 @@ proptest! {
         }
         builder = builder.rule("root", vec!["tok0"]).start("root");
         let grammar = builder.build();
-        let sym_count = 4;
-        let actions = vec![vec![vec![]; sym_count]; 2];
-        let pt = make_parse_table(&grammar, 2, actions);
+        let pt = support::table_for(&grammar);
         let generator = LanguageGenerator::new(&grammar, &pt);
         let out = generator.generate().to_string();
-        prop_assert!(out.contains("EXTERNAL_TOKEN_COUNT"));
+        prop_assert!(
+            out.contains(&format!("external_token_count : {ext_count}u32")),
+            "{}", out
+        );
     }
 
     // 18. Grammar with externals produces valid code
@@ -442,9 +399,7 @@ proptest! {
         }
         builder = builder.rule("root", vec!["tok0"]).start("root");
         let grammar = builder.build();
-        let sym_count = 4 + ext_count;
-        let actions = vec![vec![vec![]; sym_count]; 2];
-        let pt = make_parse_table(&grammar, 2, actions);
+        let pt = support::table_for(&grammar);
         let generator = LanguageGenerator::new(&grammar, &pt);
         let out = generator.generate();
         prop_assert!(!out.is_empty());
@@ -463,9 +418,7 @@ proptest! {
         }
         builder = builder.start("root");
         let grammar = builder.build();
-        let sym_count = 1 + n + 1;
-        let actions = vec![vec![vec![]; sym_count]; 2];
-        let pt = make_parse_table(&grammar, 2, actions);
+        let pt = support::table_for(&grammar);
         let generator = LanguageGenerator::new(&grammar, &pt);
         let out = generator.generate();
         prop_assert!(!out.is_empty());
@@ -482,9 +435,7 @@ proptest! {
         builder = builder.extra("ws");
         builder = builder.rule("root", vec!["tok0"]).start("root");
         let grammar = builder.build();
-        let sym_count = 1 + n + 1 + 1; // EOF + n tokens + ws + root
-        let actions = vec![vec![vec![]; sym_count]; 2];
-        let pt = make_parse_table(&grammar, 2, actions);
+        let pt = support::table_for(&grammar);
         let generator = LanguageGenerator::new(&grammar, &pt);
         let out = generator.generate().to_string();
         prop_assert!(out.contains("LANGUAGE"));
@@ -529,67 +480,6 @@ proptest! {
         prop_assert!(count >= 1, "production id count must be >= 1 when rules exist");
     }
 
-    // 25. Multiple conflicts in same state
-    #[test]
-    fn multiple_conflicts_same_state(n_extra in 0usize..3) {
-        let grammar = GrammarBuilder::new("multi_conflict")
-            .token("a", "a")
-            .token("b", "b")
-            .token("c", "c")
-            .rule("root", vec!["a"])
-            .rule("root", vec!["a", "b"])
-            .rule("root", vec!["a", "c"])
-            .start("root")
-            .build();
-        let sym_count = 6;
-        let states = 3 + n_extra;
-        let mut actions = vec![vec![vec![]; sym_count]; states];
-        // Conflicts on symbols 1 and 2 in state 0
-        actions[0][1] = vec![Action::Shift(StateId(1)), Action::Reduce(adze_ir::RuleId(0))];
-        actions[0][2] = vec![Action::Shift(StateId(2)), Action::Reduce(adze_ir::RuleId(1))];
-        let pt = make_parse_table(&grammar, states, actions);
-        let generator = LanguageGenerator::new(&grammar, &pt);
-        let out = generator.generate().to_string();
-        prop_assert!(out.contains("LANGUAGE"));
-    }
-
-    // 26. Accept action in parse table
-    #[test]
-    fn accept_action_generates(states in 2usize..6) {
-        let grammar = GrammarBuilder::new("accept_test")
-            .token("a", "a")
-            .rule("root", vec!["a"])
-            .start("root")
-            .build();
-        let sym_count = 4;
-        let mut actions = vec![vec![vec![]; sym_count]; states];
-        // Accept on EOF column
-        let eof_col = sym_count - 1;
-        actions[1][eof_col] = vec![Action::Accept];
-        let pt = make_parse_table(&grammar, states, actions);
-        let generator = LanguageGenerator::new(&grammar, &pt);
-        let out = generator.generate().to_string();
-        prop_assert!(out.contains("LANGUAGE"));
-        prop_assert!(out.contains("PARSE_TABLE"));
-    }
-
-    // 27. Reduce actions encoded in output
-    #[test]
-    fn reduce_actions_in_table(states in 2usize..6) {
-        let grammar = GrammarBuilder::new("reduce_test")
-            .token("a", "a")
-            .rule("root", vec!["a"])
-            .start("root")
-            .build();
-        let sym_count = 4;
-        let mut actions = vec![vec![vec![]; sym_count]; states];
-        actions[1][1] = vec![Action::Reduce(adze_ir::RuleId(0))];
-        let pt = make_parse_table(&grammar, states, actions);
-        let generator = LanguageGenerator::new(&grammar, &pt);
-        let out = generator.generate().to_string();
-        prop_assert!(out.contains("PARSE_TABLE"));
-    }
-
     // 28. Large token count still generates
     #[test]
     fn large_token_count_generates(n in 10usize..25) {
@@ -599,7 +489,7 @@ proptest! {
         prop_assert!(!out.is_empty());
     }
 
-    // 29. Grammar with fields generates FIELD_NAMES entries
+    // 29. Grammar with fields generates FIELD_NAME_PTRS entries
     #[test]
     fn fields_appear_in_output(
         fields in prop::collection::vec(field_name_strategy(), 1..5),
@@ -612,13 +502,11 @@ proptest! {
         for (i, f) in fields.iter().enumerate() {
             grammar.fields.insert(FieldId(i as u16), f.clone());
         }
-        let sym_count = 3;
-        let actions = vec![vec![vec![]; sym_count]; 2];
-        let pt = make_parse_table(&grammar, 2, actions);
+        let pt = support::table_for(&grammar);
         let generator = LanguageGenerator::new(&grammar, &pt);
         let out = generator.generate().to_string();
         for f in &fields {
-            prop_assert!(out.contains(f), "field name '{}' should appear in output", f);
+            prop_assert!(support::has_name(&out, f), "field name '{}' should appear in output", f);
         }
     }
 
@@ -666,9 +554,7 @@ proptest! {
         for (i, name) in fields.iter().enumerate() {
             grammar.fields.insert(FieldId(i as u16), name.clone());
         }
-        let sym_count = 3;
-        let actions = vec![vec![vec![]; sym_count]; 2];
-        let pt = make_parse_table(&grammar, 2, actions);
+        let pt = support::table_for(&grammar);
         let generator = LanguageGenerator::new(&grammar, &pt);
         let out = generator.generate().to_string();
         let expected = fields.len();
@@ -682,15 +568,13 @@ proptest! {
 
     // 33. state_count in generated LANGUAGE equals parse_table.state_count
     #[test]
-    fn state_count_matches_parse_table(states in 1usize..20) {
-        let (grammar, pt) = gen_with_tokens("stcnt", 2, states);
-        let generator = LanguageGenerator::new(&grammar, &pt);
-        let out = generator.generate().to_string();
-        let needle = format!("state_count : {states}");
-        let alt = format!("state_count: {states}");
+    fn state_count_matches_parse_table(rule_length in 1usize..20) {
+        let (grammar, pt) = gen_with_tokens("stcnt", 2, rule_length);
+        prop_assert!(pt.state_count > rule_length);
+        let out = LanguageGenerator::new(&grammar, &pt).generate().to_string();
         prop_assert!(
-            out.contains(&needle) || out.contains(&alt),
-            "state_count must be {} in output", states
+            out.contains(&format!("state_count : {}u32", pt.state_count)),
+            "state_count must be {} in output", pt.state_count
         );
     }
 
@@ -702,7 +586,7 @@ proptest! {
         let out = generator.generate().to_string();
         for (_id, token) in &grammar.tokens {
             prop_assert!(
-                out.contains(&token.name),
+                support::has_name(&out, &token.name),
                 "token name '{}' must appear in generated output", token.name
             );
         }
@@ -716,7 +600,7 @@ proptest! {
         let out = generator.generate().to_string();
         for (_id, rule_name) in &grammar.rule_names {
             prop_assert!(
-                out.contains(rule_name),
+                support::has_name(&out, rule_name),
                 "rule name '{}' must appear in generated output", rule_name
             );
         }
@@ -735,13 +619,11 @@ proptest! {
         for (i, name) in fields.iter().enumerate() {
             grammar.fields.insert(FieldId(i as u16), name.clone());
         }
-        let sym_count = 3;
-        let actions = vec![vec![vec![]; sym_count]; 2];
-        let pt = make_parse_table(&grammar, 2, actions);
+        let pt = support::table_for(&grammar);
         let out = LanguageGenerator::new(&grammar, &pt).generate().to_string();
         for f in &fields {
             prop_assert!(
-                out.contains(f),
+                support::has_name(&out, f),
                 "field name '{}' must appear in generated code", f
             );
         }
@@ -777,9 +659,7 @@ proptest! {
         }
         builder = builder.rule("root", vec!["tok0"]).start("root");
         let grammar = builder.build();
-        let sym_count = 4 + ext;
-        let actions = vec![vec![vec![]; sym_count]; 2];
-        let pt = make_parse_table(&grammar, 2, actions);
+        let pt = support::table_for(&grammar);
         let out = LanguageGenerator::new(&grammar, &pt).generate().to_string();
         let needle = format!("EXTERNAL_TOKEN_COUNT : u32 = {ext}");
         let alt = format!("EXTERNAL_TOKEN_COUNT: u32 = {ext}");
@@ -801,14 +681,12 @@ proptest! {
         }
         builder = builder.rule("root", vec!["tok0"]).start("root");
         let grammar = builder.build();
-        let sym_count = 4 + ext;
-        let actions = vec![vec![vec![]; sym_count]; 2];
-        let pt = make_parse_table(&grammar, 2, actions);
+        let pt = support::table_for(&grammar);
         let out = LanguageGenerator::new(&grammar, &pt).generate().to_string();
         // External token names should appear as symbol names
         for ext_tok in &grammar.externals {
             prop_assert!(
-                out.contains(&ext_tok.name),
+                support::has_name(&out, &ext_tok.name),
                 "external token '{}' must appear in output", ext_tok.name
             );
         }
@@ -877,11 +755,9 @@ proptest! {
         }
         builder = builder.rule("root", vec!["tok0"]).start("root");
         let grammar = builder.build();
-        let sym_count = 4 + ext;
-        let actions = vec![vec![vec![]; sym_count]; 2];
-        let pt = make_parse_table(&grammar, 2, actions);
+        let pt = support::table_for(&grammar);
         let out = LanguageGenerator::new(&grammar, &pt).generate().to_string();
-        prop_assert!(out.contains("\"end\""), "first symbol must always be 'end'");
+        prop_assert!(support::has_name(&out, "end"), "first symbol must always be 'end'");
     }
 
     // 46. PRIMARY_STATE_IDS present even with single state
@@ -905,9 +781,7 @@ proptest! {
         }
         builder = builder.start("root");
         let grammar = builder.build();
-        let sym_count = 1 + n + 1;
-        let actions = vec![vec![vec![]; sym_count]; 2];
-        let pt = make_parse_table(&grammar, 2, actions);
+        let pt = support::table_for(&grammar);
         let count = LanguageGenerator::new(&grammar, &pt).count_production_ids_public();
         prop_assert!(count >= 1, "production_id_count must be >= 1 with rules");
     }
@@ -925,11 +799,9 @@ proptest! {
         for i in 0..fld {
             grammar.fields.insert(FieldId(i as u16), format!("field{i}"));
         }
-        let sym_count = 4 + ext;
-        let actions = vec![vec![vec![]; sym_count]; 2];
-        let pt = make_parse_table(&grammar, 2, actions);
+        let pt = support::table_for(&grammar);
         let out = LanguageGenerator::new(&grammar, &pt).generate().to_string();
-        prop_assert!(out.contains("FIELD_NAMES"), "FIELD_NAMES required with fields");
+        prop_assert!(out.contains("FIELD_NAME_PTRS"), "FIELD_NAME_PTRS required with fields");
         prop_assert!(out.contains("EXTERNAL_TOKEN_COUNT"), "EXTERNAL_TOKEN_COUNT required with externals");
     }
 
@@ -965,7 +837,7 @@ proptest! {
     // 51. AbiLanguageBuilder generates non-empty output
     #[test]
     fn abi_builder_nonempty(n in 1usize..6) {
-        let (grammar, pt) = gen_with_tokens("abine", n, 2);
+        let (grammar, pt) = gen_abi_with_tokens("abine", n);
         let builder = adze_tablegen::AbiLanguageBuilder::new(&grammar, &pt);
         let out = builder.generate();
         prop_assert!(!out.is_empty(), "AbiLanguageBuilder output must not be empty");
@@ -974,7 +846,7 @@ proptest! {
     // 52. AbiLanguageBuilder output contains LANGUAGE struct
     #[test]
     fn abi_builder_contains_language(n in 1usize..6) {
-        let (grammar, pt) = gen_with_tokens("abils", n, 2);
+        let (grammar, pt) = gen_abi_with_tokens("abils", n);
         let builder = adze_tablegen::AbiLanguageBuilder::new(&grammar, &pt);
         let out = builder.generate().to_string();
         prop_assert!(out.contains("LANGUAGE"), "AbiLanguageBuilder must produce LANGUAGE");
@@ -983,8 +855,8 @@ proptest! {
     // 53. AbiLanguageBuilder output is deterministic
     #[test]
     fn abi_builder_deterministic(n in 1usize..5) {
-        let (g1, t1) = gen_with_tokens("abidet", n, 2);
-        let (g2, t2) = gen_with_tokens("abidet", n, 2);
+        let (g1, t1) = gen_abi_with_tokens("abidet", n);
+        let (g2, t2) = gen_abi_with_tokens("abidet", n);
         let out1 = adze_tablegen::AbiLanguageBuilder::new(&g1, &t1).generate().to_string();
         let out2 = adze_tablegen::AbiLanguageBuilder::new(&g2, &t2).generate().to_string();
         prop_assert_eq!(&out1, &out2, "AbiLanguageBuilder must be deterministic");

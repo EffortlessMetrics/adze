@@ -1,13 +1,12 @@
 [package]
 name = "adze-tool"
-version = "0.8.0-dev"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.95.0"
 authors = ["Steven Zimmerman, CPA"]
 description = "Build-time code generation tool for Adze grammar definitions"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/effortlessmetrics/adze"
-homepage = "https://github.com/effortlessmetrics/adze"
 documentation = "https://docs.rs/adze-tool"
 readme = "README.md"
 publish = true
@@ -19,49 +18,58 @@ include = ["Cargo.toml", "LICENSE*", "README*", "src/**"]
 all-features = true
 
 [features]
-default = ["build_parsers"]
+default = ["build_parsers", "cli"]
+# Everything `build_parsers` and `try_build_parsers` can do, including C parsers.
 build_parsers = [
-    "dep:tempfile",
+    "pure_rust_parsers",
     "dep:tree-sitter",
     "dep:tree-sitter-generate",
     "dep:cc",
 ]
+# The same functions limited to Rust parsers, without the C generator, the C
+# compiler driver or the Tree-sitter C library.
+pure_rust_parsers = ["dep:tempfile", "dep:toml"]
+cli = ["dep:clap"] # The `adze-gen` command and the `cli` module
 no_opt = []   # compile without the optimizer for debugging
 optimize = ["adze-ir/optimize"]
 strict_docs = [] # Enable strict documentation requirements
 serialization = ["adze-tablegen/serialization"] # Enable serialization support
 
 [dependencies]
-syn = { version = "2", features = ["full", "extra-traits"] }
+syn = { workspace = true, features = ["visit"] }
 syn-inline-mod = "0.6"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
-adze-common = { version = "0.8.0-dev", path = "../common" }
-adze-ir = { version = "0.8.0-dev", path = "../ir" }
-adze-glr-core = { version = "0.8.0-dev", path = "../glr-core" }
-adze-tablegen = { version = "0.8.0-dev", path = "../tablegen" }
-regex = "1.10"
-anyhow = "1.0"
-thiserror = "2"
-indexmap = "2.0"
-clap = { version = "4.5", features = ["derive"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+adze-common = { version = "0.10.0", path = "../common" }
+adze-ir = { version = "0.10.0", path = "../ir" }
+adze-glr-core = { version = "0.10.0", path = "../glr-core" }
+adze-tablegen = { version = "0.10.0", path = "../tablegen" }
+regex = { workspace = true }
+regex-syntax = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+unicode-normalization.workspace = true
+indexmap = { workspace = true }
+clap = { workspace = true, optional = true }
 glob = "0.3"
 prettyplease = "0.2"
-proc-macro2 = "1"
-quote = "1"
+proc-macro2 = { workspace = true }
+quote = { workspace = true }
 
-tempfile = { version = "3", optional = true }
+tempfile = { workspace = true, optional = true }
 tree-sitter = { version = "0.25.2", optional = true }
 tree-sitter-generate = { version = "0.25.1", optional = true }
 cc = { version = "1", optional = true }
+toml = { workspace = true, optional = true }
 
 [[bin]]
 name = "adze-gen"
 path = "src/bin/adze.rs"
+required-features = ["cli"]
 
 [dev-dependencies]
-insta = "1.39"
-proptest = "1.4"
-tempfile = "3"
-proc-macro2 = "1"
-syn = { version = "2", features = ["full", "extra-traits"] }
+insta = { workspace = true }
+proptest = { workspace = true }
+tempfile = { workspace = true }
+proc-macro2 = { workspace = true }
+syn = { workspace = true }

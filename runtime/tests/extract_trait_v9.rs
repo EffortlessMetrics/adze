@@ -456,6 +456,7 @@ fn test_parse_error_fields_accessible() {
 #[test]
 fn test_pure_parse_error_debug() {
     let err = adze::pure_parser::ParseError {
+        work_limit: None,
         position: 5,
         point: pt(0, 5),
         expected: vec![1, 2],
@@ -469,6 +470,7 @@ fn test_pure_parse_error_debug() {
 #[test]
 fn test_pure_parse_error_clone() {
     let err = adze::pure_parser::ParseError {
+        work_limit: None,
         position: 0,
         point: pt(0, 0),
         expected: vec![1],
@@ -635,10 +637,23 @@ fn test_child_walker_empty() {
 // ===========================================================================
 
 #[test]
-fn test_extract_sealed_blanket_impl() {
+fn test_extract_is_open_to_downstream_types() {
+    // A type declared outside `adze` satisfies `Extract` with no marker impl.
     struct Dummy;
-    fn assert_sealed<T: adze::sealed::Sealed>() {}
-    assert_sealed::<Dummy>();
+    impl Extract<u32> for Dummy {
+        type LeafFn = ();
+
+        fn extract(
+            _node: Option<&ParsedNode>,
+            _source: &[u8],
+            _last_idx: usize,
+            _leaf_fn: Option<&Self::LeafFn>,
+        ) -> u32 {
+            0
+        }
+    }
+    fn assert_extract<T: Extract<u32>>() {}
+    assert_extract::<Dummy>();
 }
 
 #[test]
@@ -673,8 +688,8 @@ fn test_extract_string_leaf_fn_is_unit() {
 }
 
 #[test]
-fn test_extract_requires_sealed() {
-    fn _check<T: adze::sealed::Sealed + Extract<U>, U>() {}
+fn test_extract_has_no_sealing_supertrait() {
+    fn _check<T: Extract<U>, U>() {}
 }
 
 // ===========================================================================

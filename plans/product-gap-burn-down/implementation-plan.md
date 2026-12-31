@@ -1,5 +1,6 @@
 # Product Gap Burn-Down Plan
 
+Artifact ID: `plans/product-gap-burn-down/implementation-plan.md`
 Status: paused
 Owner: runtime/product
 Created: 2026-05-19
@@ -42,6 +43,64 @@ the post-publish crates.io install receipt.
   policy records that promotion.
 - Do not promote GLR, Tree-sitter, query, CLI, or document API surfaces without
   support-tier rows and proof commands.
+
+## Work Item: release-boundary-active-state-refresh
+
+Status: complete
+Linked proposal: ../../docs/proposals/ADZE-PROP-0005-release-promotion-readiness.md
+Linked spec: ../../docs/specs/ADZE-SPEC-0011-product-proof-and-support-tiers.md
+Linked ADR: ../../docs/adr/ADZE-ADR-0001-adze-document-one-parse-truth.md
+Blocks: n/a
+Blocked by: n/a
+PR: `adze-swarm#395`
+
+### Goal
+
+Restore the active manifest to the paused release-boundary state after the
+completed CI lane policy hygiene work. Agents should see the true current
+state: routine non-release product proof is complete, release/publish remains
+unauthorized, and the crates.io install receipt cannot close until after an
+authorized publish.
+
+### Production Delta
+
+- Replace the completed CI hygiene active manifest with the paused residual
+  product-trust manifest.
+- Carry completed Product Proof required-gate and CI lane hygiene work forward
+  as completed work items.
+- Keep the blocked release/publish and crates.io install receipt work items
+  visible in `.adze/goals/active.toml`.
+- Refresh plan index wording so completed lanes are not described as active.
+
+### Non-Goals
+
+- No release, tag, publish, signing, Cargo-token, or crates.io install work.
+- No public `adze` work.
+- No branch-protection or workflow change.
+- No support-tier promotion.
+
+### Acceptance
+
+- `active.toml` is paused and includes blocked release/publish and
+  crates.io-install receipt items.
+- Issue #325 remains the authorization tracker and is not treated as
+  authorization.
+- Source-of-truth checks pass.
+
+### Proof Commands
+
+```bash
+cargo info --registry crates-io adze-cli
+cargo run -q -p xtask -- verify-crates-io-install adze-cli --bin adze --version X.Y.Z --locked --dry-run
+cargo run -q -p xtask -- check-active-goal --mode blocking
+cargo run -q -p xtask -- check-doc-artifacts --mode blocking
+git diff --check
+```
+
+### Rollback
+
+Restore the prior completed CI Lane Policy Hygiene active manifest. Do not
+change release or publish workflows as rollback for this source-of-truth PR.
 
 ## Work Item: product-gap-burn-down-source-of-truth
 
@@ -327,8 +386,8 @@ Blocked by: n/a
 
 Keep the external-scanner product boundary honest by proving focused
 parser-v4 dispatch behavior and a generated external-token diagnostic-document
-canary while leaving full parser-generated external-scanner recovery as future
-work until it has broader canaries.
+matrix while leaving broader parser-generated external-scanner recovery as
+future work until it has wider grammar coverage.
 
 ### Receipt
 
@@ -339,7 +398,14 @@ state. PR #300 added a follow-up parser-v4 canary proving bad input in a direct
 external-scanner grammar shape returns a diagnostic document with error facts.
 PR #309 added a generated external-token grammar canary proving generated
 `parse_document()` returns a diagnostic document with bounded byte spans and
-matching point ranges for malformed input.
+matching point ranges for malformed input. PR #316 expanded that generated
+external-token proof across malformed root, keyword, missing-colon, and
+trailing-token inputs while keeping the surface Experimental. PR #343 added
+multibyte expression, invalid body, and newline-boundary body inputs and proves
+generated `parse()` errors agree with `parse_document()` diagnostics on spans
+and expected-token names. PR #345 registered those focused external-scanner
+commands in the advisory product canary lane while keeping the lane non-required
+and the surface Experimental.
 
 ### Production Delta
 
@@ -349,8 +415,13 @@ matching point ranges for malformed input.
   position instead of the scanner-advanced position.
 - Direct parser-v4 `parse_document()` returns a diagnostic document for bad
   input in an external-scanner grammar shape.
-- Generated external-token grammar `parse_document()` returns a diagnostic
-  document for malformed input.
+- Generated external-token grammar `parse_document()` returns diagnostic
+  documents for malformed root, keyword, missing-colon, trailing-token,
+  multibyte expression, invalid body, and newline-boundary body inputs, and
+  agrees with generated `parse()` on diagnostic spans and expected-token names.
+- `scripts/ci-product.sh` carries the focused external-scanner commands in the
+  broad advisory product lane, and edits to that script route through Product
+  Proof.
 - `SUPPORT_TIERS.md` records focused external-scanner canaries while keeping
   the surface Experimental.
 
@@ -367,7 +438,8 @@ matching point ranges for malformed input.
 cargo test -p adze --features "pure-rust,external_scanners" parser_v4::tests::test_parser_with_external_scanner -- --exact --nocapture
 cargo test -p adze --features "pure-rust,external_scanners" parser_v4::tests::test_external_scanner_rejects_token_not_in_valid_symbols -- --exact --nocapture
 cargo test -p adze --features "pure-rust,external_scanners" parser_v4::tests::test_external_scanner_parse_document_bad_input_returns_diagnostic_document -- --exact --nocapture
-cargo test --manifest-path example/Cargo.toml external_word_example::tests::generated_external_grammar_bad_input_returns_diagnostic_document --features pure-rust -- --exact --nocapture
+cargo test --manifest-path example/Cargo.toml external_word_example::tests::generated_external_grammar_bad_input_matrix_returns_diagnostic_document --features pure-rust -- --exact --nocapture
+scripts/ci-product.sh --dry-run
 cargo test -p adze --features "pure-rust,external_scanners" parser_v4::tests -- --nocapture
 cargo test -p adze --features external_scanners
 git diff --check
@@ -380,7 +452,9 @@ receipt updates. Revert PR #309 to remove the generated external-token
 diagnostic-document canary and receipt updates. Revert PR #298 only if the
 scanner span behavior itself needs to be rolled back. Keep external scanners
 Experimental and keep full parser-generated recovery coverage listed as future
-work.
+work. Revert PR #345 only to remove advisory-lane routing of these commands; do
+not treat that rollback as a behavior rollback for the underlying scanner
+receipts.
 
 ## Work Item: product-objective-audit-refresh
 
@@ -444,7 +518,8 @@ claim-boundary failure.
 
 On 2026-05-20 from `adze-swarm/main` at commit `390ab76f`:
 
-- `cargo info adze-cli` reported that `adze-cli` is not present in crates.io.
+- `cargo info --registry crates-io adze-cli` reported that `adze-cli` is not
+  present in crates.io.
 - `just package-local adze-cli` packaged and verified `adze-cli v0.8.0-dev`
   with local co-release patches.
 - `cargo run -q -p xtask -- verify-crates-io-install adze-cli --bin adze
@@ -457,6 +532,17 @@ On 2026-05-20 from `adze-swarm/main` at commit `390ab76f`:
 This is a release decision preflight receipt, not a publish, tag, or install
 receipt.
 
+Follow-up PRs #319-#320 hardened the verifier on `adze-swarm/main` through
+commit `df4be63a`: the metadata check now runs
+`cargo info --registry crates-io adze-cli`, and the dry-run now prints the
+fully qualified install command:
+
+```text
+cargo install --registry crates-io adze-cli --root <temp-root> --version X.Y.Z --locked
+```
+
+The dry-run remains command-shape evidence only.
+
 ### Non-Goals
 
 - No crate publish.
@@ -467,7 +553,7 @@ receipt.
 ### Proof Commands
 
 ```bash
-cargo info adze-cli
+cargo info --registry crates-io adze-cli
 just package-local adze-cli
 cargo run -q -p xtask -- verify-crates-io-install adze-cli --bin adze --version X.Y.Z --locked --dry-run
 just check-publishable
@@ -523,7 +609,7 @@ claim-boundary checks.
 
 ### Current Receipt
 
-On 2026-05-20, `cargo info adze-cli` was run outside the workspace and reported:
+On 2026-05-20, `cargo info --registry crates-io adze-cli` reported:
 
 ```text
 error: could not find `adze-cli` in registry `https://github.com/rust-lang/crates.io-index`
@@ -549,7 +635,7 @@ Source-of-truth status only until an explicit release/publish workflow runs.
 Pre-publish boundary:
 
 ```bash
-cargo info adze-cli
+cargo info --registry crates-io adze-cli
 just package-local adze-cli
 cargo run -q -p xtask -- verify-crates-io-install adze-cli --bin adze --version X.Y.Z --locked --dry-run
 ```

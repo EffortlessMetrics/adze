@@ -9,13 +9,29 @@ The current durable base lane is:
 - `EM CI Routed Rust`
 - final check: `Rust Small Result`
 
-This lane routes to the CX43 self-hosted runner when idle and falls back to GitHub-hosted when the runner is busy.
+This lane routes to self-hosted Rust Small capacity when idle. The route job's
+own runner is diagnostics-only and excluded from idle counts, so a busy runner
+that is currently running the router cannot select itself as immediate
+selected-lane capacity.
+
+If no trusted self-hosted runner is idle, ordinary same-repo PRs get an
+explicit non-required `Runner Capacity / Fallback Policy` failure instead of
+silently falling back to GitHub-hosted compute. The required aggregate
+`Rust Small Result` also fails in this case (per ADZE-SPEC-0015 B2), so
+capacity exhaustion blocks merge rather than silently passing.
 
 Runner-class policy is defined in [`runner-classes.md`](./runner-classes.md).
-The short version is: CX43 owns the current `rust-small` base gate,
-GitHub-hosted is scoped fallback plus Windows/macOS/public-fork/release
-surface, and CX53 is the planned `rust-large` capacity tier once it is
-registered and burned in.
+The short version is: CPX42/CX43 own the preferred `rust-small` base gate,
+CX33 is a small backfill lane, and GitHub-hosted is reserved for explicit
+exceptions plus Windows/macOS/public-fork/release surface. CX53 is reserved for
+future `rust-large` work and is quarantined from the required Rust Small route
+while `adze-swarm#598` remains blocked. A future `rust-large` lane still needs
+burn-in before promotion. The manual `CX53 Rust Large Diagnostic` workflow is
+the first non-required burn-in path: it probes CX53 `rust-large` candidate
+visibility and runs a selected host-smoke job only when idle capacity exists.
+The Rust Small router still logs both quarantined CX53 `rust-small` candidates
+and planned CX53 `rust-large` candidate matches with label/group diagnostics
+to support that investigation.
 
 The inherited public `ci.yml` full-CI workflow is retained for scheduled and
 manual verification only. It does not run on ordinary swarm PRs or every merge
@@ -75,7 +91,9 @@ The following are real CI lanes, but are staged pending routing or policy decisi
 - performance
 - fuzz
 
-They should be restored deliberately once their runner class, trigger policy, and cost profile are clear.
+They are not registered in the current `adze-swarm` lane whitelist because the
+corresponding workflow files are absent here. Restore them deliberately once
+their workflow file, runner class, trigger policy, and cost profile are clear.
 
 ## Operating rule
 

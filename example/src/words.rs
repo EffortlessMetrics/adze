@@ -10,10 +10,87 @@ pub mod grammar {
         _word: String,
     }
 
+    impl Words {
+        pub fn word(&self) -> &str {
+            &self._word
+        }
+    }
+
     #[adze::extra]
-    struct Whitespace {
+    pub struct Whitespace {
         #[adze::leaf(pattern = r"\s")]
         _whitespace: (),
+    }
+}
+
+/// A word can carry its original byte range alongside the extracted name.
+/// In `let letter = 7`, the first `let` is a keyword and `letter` spans 4..10.
+#[adze::grammar("word_binding")]
+pub mod binding {
+    use adze::Spanned;
+
+    #[adze::language]
+    #[derive(Debug)]
+    pub struct Binding {
+        #[adze::leaf(text = "let")]
+        _keyword: (),
+        #[adze::word]
+        #[adze::leaf(pattern = r"[a-z_]+", transform = |text| text.to_owned())]
+        pub name: Spanned<String>,
+        #[adze::leaf(text = "=")]
+        _equals: (),
+        #[adze::leaf(pattern = r"[0-9]+", try_transform = |text| text.parse::<u16>())]
+        pub value: u16,
+    }
+
+    #[adze::extra]
+    #[allow(dead_code)]
+    struct Whitespace {
+        #[adze::leaf(pattern = r"\s+")]
+        _space: (),
+    }
+
+    #[adze::extra]
+    #[allow(dead_code)]
+    struct Comment {
+        #[adze::leaf(pattern = r"#[^\r\n]*")]
+        _text: (),
+    }
+}
+
+/// Keywords in any letter case, as in SQL. `select x INSERT` is refused, since
+/// `IN` does not match the start of a longer word.
+#[adze::grammar("any_case_keywords")]
+pub mod any_case {
+    #[adze::language]
+    #[derive(Debug, PartialEq)]
+    pub struct Query {
+        #[adze::leaf(pattern = "(?i)select")]
+        pub select: (),
+        pub column: Name,
+        pub source: Option<Source>,
+    }
+
+    #[derive(Debug, PartialEq)]
+    pub struct Source {
+        #[adze::leaf(pattern = "[Ii][Nn]")]
+        pub in_: (),
+        pub table: Name,
+    }
+
+    // Declared after the keywords, which therefore win a tie.
+    #[derive(Debug, PartialEq)]
+    #[adze::word]
+    pub struct Name {
+        #[adze::leaf(pattern = "[a-zA-Z_]+")]
+        pub text: String,
+    }
+
+    #[adze::extra]
+    #[allow(dead_code)]
+    struct Whitespace {
+        #[adze::leaf(pattern = r"\s+")]
+        _space: (),
     }
 }
 
@@ -31,15 +108,10 @@ mod tests {
 
     #[test]
     fn words_keyword_boundary() {
-        // "if" prefix that isn't the keyword
-        let r1 = grammar::parse("if iffy");
-        assert!(r1.is_ok() || r1.is_err());
-        // Word with underscores
-        let r2 = grammar::parse("if hello_world");
-        assert!(r2.is_ok() || r2.is_err());
-        // All underscores
-        let r3 = grammar::parse("if ___");
-        assert!(r3.is_ok() || r3.is_err());
+        for word in ["iffy", "hello_world", "___"] {
+            assert_eq!(grammar::parse(&format!("if {word}")).unwrap().word(), word);
+        }
+        assert!(grammar::parse("ifhello").is_err());
     }
 
     #[test]
@@ -56,14 +128,9 @@ mod tests {
 
     #[test]
     fn words_special_inputs() {
-        // Just "if" keyword, no word - may parse or error
-        let r1 = grammar::parse("hello");
-        assert!(r1.is_ok() || r1.is_err());
-        // Long word
-        let r2 = grammar::parse("if abcdefghijklmnop");
-        assert!(r2.is_ok() || r2.is_err());
-        // Single char word
-        let r3 = grammar::parse("if a");
-        assert!(r3.is_ok() || r3.is_err());
+        assert!(grammar::parse("hello").is_err());
+        for word in ["abcdefghijklmnop", "a"] {
+            assert_eq!(grammar::parse(&format!("if {word}")).unwrap().word(), word);
+        }
     }
 }

@@ -1,0 +1,105 @@
+id = "first-use-starter-workspace-hardening"
+title = "First-Use Starter Workspace Hardening"
+status = "superseded"
+owner = "cli/product"
+created = "2026-06-05"
+archived = "2026-07-19"
+
+objective = """
+Close the #680 diagnostic wording polish slice selected after #682/#683
+completed starter workspace robustness. The lane made bad-input first-use
+diagnostics less misleading by changing non-EOF invalid source bytes so a
+byte-span over the offending byte does not render as `end`, while preserving
+true EOF wording, expected-token text, byte/point spans, and support-tier
+boundaries. It did not touch release, publish, signing, Cargo-token, public
+adze, workflow, router, starter manifest, or support-tier surfaces.
+"""
+
+handoff = """
+Superseded by #853 and the `adze-0.10-core-product-completion` active goal reset
+in #883. The selected implementation items `starter-workspace-escape` (#682) and
+`diagnostic-wording-polish` (#686) remain merged proof. Use #617 for research
+board context and `.adze/goals/adze-0.10-core-product-completion.toml` for the
+current one-work-item queue.
+"""
+
+end_state = [
+  "adze-swarm remains the operating repo for non-release implementation, proof, source-of-truth, CI, examples, docs-proof, runtime, tablegen, query, diagnostics, and performance work.",
+  "public adze remains the release, public-intake, promotion, tag, publish, signing, Cargo-token, and crates.io receipt surface.",
+  "#680 starter workspace robustness was selected from the current research board and merged by #682.",
+  "Generated starter manifests include an empty [workspace] table so nested first-use projects build without parent workspace edits.",
+  "The merged implementation diff was limited to cli/src/main.rs and one focused CLI test in cli/tests/cli_test.rs.",
+  "#680 diagnostic wording polish was selected from the current research board and merged by #686.",
+  "Non-EOF invalid source bytes are not presented as EOF/end while true EOF diagnostics keep EOF/end wording.",
+  "Expected-token text, byte spans, point ranges, UTF-8/multiline behavior, and document diagnostic range agreement remain preserved.",
+  "No runtime/parser/API/workflow/router/release/public-adze/support-tier/publish/signing/Cargo-token/crates.io install claim is authorized.",
+  "Required PR proof passed through Rust Small Result, Product Proof Result, PR Gate Success, and focused diagnostic commands named by #680.",
+  "Release and install authorization remains blocked on #325 until a separate explicit human decision selects the public adze release path.",
+]
+
+[[work_item]]
+id = "first-use-starter-source-of-truth"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0006-user-experience-hardening.md"
+spec = "docs/specs/ADZE-SPEC-0012-glr-toolkit-product-contract.md"
+adr = "docs/adr/ADZE-ADR-0001-adze-document-one-parse-truth.md"
+plan = "plans/first-use-starter-workspace/implementation-plan.md"
+issues = [617, 680]
+commands = [
+  "python -c \"import tomllib; tomllib.load(open('.adze/goals/active.toml', 'rb')); tomllib.load(open('.adze/goals/first-use-starter-workspace-hardening.toml', 'rb')); tomllib.load(open('policy/doc-artifacts.toml', 'rb'))\"",
+  "cargo run -q -p xtask -- check-active-goal --mode blocking",
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "git diff --check",
+  "gh pr list --repo EffortlessMetrics/adze-swarm --state open --json number,title,isDraft,headRefName,mergeStateStatus,url",
+  "gh pr list --repo EffortlessMetrics/adze --state open --json number,title,isDraft,headRefName,mergeStateStatus,url",
+]
+
+[[work_item]]
+id = "starter-workspace-escape"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0006-user-experience-hardening.md"
+spec = "docs/specs/ADZE-SPEC-0012-glr-toolkit-product-contract.md"
+adr = ""
+plan = "plans/first-use-starter-workspace/implementation-plan.md"
+blocked_by = ["first-use-starter-source-of-truth"]
+issues = [617, 680]
+prs = [682]
+commands = [
+  "cargo test -p adze-cli test_init_generated_cargo_toml_is_valid -- --exact --nocapture",
+  "cargo test -p adze-cli test_init_default_cwd_generates_buildable_project -- --exact --nocapture",
+  "cargo test -p adze-cli test_init_generates_buildable_project -- --exact --nocapture",
+  "cargo test -p adze-cli test_init_generated_project_under_parent_workspace_passes -- --exact --nocapture",
+  "cargo test -p adze-cli getting_started_quickstart_builds_parses_and_reports_diagnostics -- --exact --nocapture",
+  "git diff --check",
+]
+
+[[work_item]]
+id = "diagnostic-wording-polish"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0006-user-experience-hardening.md"
+spec = "docs/specs/ADZE-SPEC-0012-glr-toolkit-product-contract.md"
+adr = "docs/adr/ADZE-ADR-0001-adze-document-one-parse-truth.md"
+plan = "plans/first-use-starter-workspace/implementation-plan.md"
+issues = [617, 680]
+prs = [686]
+commands = [
+  "cargo test -p adze --features pure-rust --test generated_parse_errors generated_typed_parser_bad_token_reports_source_span -- --exact --nocapture",
+  "cargo test -p adze --features pure-rust --test generated_parse_errors generated_typed_parser_error_contract_is_feature_stable -- --exact --nocapture",
+  "cargo test -p adze --features pure-rust --test typed_cst_generated_document generated_parse_document_diagnostics_byte_and_point_ranges_agree -- --exact --nocapture",
+  "cargo test -p adze-cli getting_started_quickstart_builds_parses_and_reports_diagnostics -- --exact --nocapture",
+  "git diff --check",
+]
+
+[[work_item]]
+id = "release-publish-authorization"
+status = "blocked"
+proposal = "docs/proposals/ADZE-PROP-0005-release-promotion-readiness.md"
+spec = "ADZE-SPEC-0011"
+adr = "ADZE-ADR-0001"
+plan = "plans/release-promotion/implementation-plan.md"
+issues = [325]
+commands = [
+  "cargo info --registry crates-io adze-cli",
+  "just check-publishable",
+  "cargo run -q -p xtask -- verify-crates-io-install adze-cli --bin adze --version <authorized-version> --locked",
+]

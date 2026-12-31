@@ -1,8 +1,8 @@
 name: PR Gate
 
+# Optional planning, docs-only formatting, and per-run cost telemetry (#1027).
+# Rust Small Result and Product Proof Result own integration qualification.
 on:
-  pull_request:
-    branches: [main]
   merge_group:
   workflow_dispatch:
 
@@ -11,37 +11,46 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: pr-gate-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
+  group: pr-gate-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'merge_group' }}
 
 jobs:
   plan:
     name: PR Plan
-    if: github.event_name != 'merge_group'
     uses: ./.github/workflows/pr-plan.yml
 
-  supported:
-    name: Supported Rust Gate
-    needs: plan
-    if: |
-      always() &&
-      (needs.plan.result == 'skipped' || needs.plan.outputs.docs_only != 'true')
+  # #1026: observation only. Rust Small Result and Product Proof Result stay
+  # the required checks, so a refusal here is visible and blocks nothing.
+  queue-admission:
+    name: Queue Admission (observed)
+    if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
     steps:
+      # The checker comes from main, never from the candidate being checked.
+      # Full commit history finds the merge base. File contents load on demand.
       - uses: actions/checkout@v6.0.2
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+          ref: main
+          fetch-depth: 0
+          filter: blob:none
+      - name: Compare the merge group with the live pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ ! -f scripts/observe_queue_admission.py ]; then
+            echo "::notice::main does not have the checker yet. Nothing was observed."
+            exit 0
+          fi
+          python3 -B scripts/observe_queue_admission.py --out target/queue-admission | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload the observation
+        if: always()
+        uses: actions/upload-artifact@v7.0.0
         with:
-          shared-key: adze-supported-${{ hashFiles('Cargo.lock') }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install just
-        run: cargo install just --locked || true
-      - name: Run supported lane
-        timeout-minutes: 25
-        run: just ci-supported
+          name: queue-admission
+          path: target/queue-admission
+          if-no-files-found: warn
 
   docs-gate:
     name: Docs Gate
@@ -61,54 +70,67 @@ jobs:
         run: cargo fmt --all -- --check
 
   success:
-    name: PR Gate Success
-    needs: [plan, supported, docs-gate]
+    name: PR Planning Result
+    needs: [plan, docs-gate]
+    # Report failed/cancelled/missing prerequisites rather than skipping green.
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
+      - uses: actions/checkout@v6.0.2
+      - name: Test planning result contract
+        run: python3 scripts/test_pr_planning_gate.py
       - name: Aggregate gate result
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          DOCS_ONLY: ${{ needs.plan.outputs.docs_only }}
+          DOCS_RESULT: ${{ needs.docs-gate.result }}
         run: |
           set -euo pipefail
-          PLAN='${{ needs.plan.result }}'
-          SUPPORTED='${{ needs.supported.result }}'
-          DOCS='${{ needs.docs-gate.result }}'
-          echo "plan=$PLAN supported=$SUPPORTED docs=$DOCS"
-          # Plan must not fail (it can be skipped in merge_group).
-          if [ "$PLAN" = "failure" ] || [ "$PLAN" = "cancelled" ]; then
-            echo "::error::PR Plan failed"; exit 1
+          echo "plan=$PLAN_RESULT docs_only=$DOCS_ONLY docs=$DOCS_RESULT"
+          if [ "$PLAN_RESULT" != "success" ]; then
+            echo "::error::PR Plan did not succeed"; exit 1
           fi
-          # Exactly one of supported / docs must succeed; the other is
-          # skipped based on the docs_only output.
-          if [ "$SUPPORTED" = "success" ] && [ "$DOCS" = "skipped" ]; then
-            echo "Supported Rust Gate passed."
-            exit 0
-          fi
-          if [ "$DOCS" = "success" ] && [ "$SUPPORTED" = "skipped" ]; then
-            echo "Docs Gate passed."
-            exit 0
-          fi
-          echo "::error::Required gate did not pass (supported=$SUPPORTED, docs=$DOCS)"; exit 1
+          case "$DOCS_ONLY" in
+            true)
+              if [ "$DOCS_RESULT" != "success" ]; then
+                echo "::error::Selected docs formatting did not succeed"; exit 1
+              fi
+              echo "Planning and selected workspace formatting passed."
+              ;;
+            false)
+              if [ "$DOCS_RESULT" != "skipped" ]; then
+                echo "::error::Unselected Docs Gate has an inconsistent result"; exit 1
+              fi
+              echo "Planning passed; docs-only workspace formatting was not selected."
+              ;;
+            *)
+              echo "::error::PR Plan docs_only output is missing or malformed"; exit 1
+              ;;
+          esac
+          echo "Rust/product qualification is reported separately by Rust Small Result and Product Proof Result."
       - name: Append summary
         if: always()
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          DOCS_ONLY: ${{ needs.plan.outputs.docs_only }}
+          DOCS_RESULT: ${{ needs.docs-gate.result }}
         run: |
           {
-            echo "## PR Gate Success";
+            echo "## PR Planning Result";
             echo "";
-            echo "- plan: ${{ needs.plan.result }}";
-            echo "- supported: ${{ needs.supported.result }}";
-            echo "- docs-gate: ${{ needs.docs-gate.result }}";
+            echo "Optional planning and selected docs-only formatting; no Rust qualification claim.";
+            echo "- plan: $PLAN_RESULT";
+            echo "- docs-only: $DOCS_ONLY";
+            echo "- docs-gate: $DOCS_RESULT";
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/checkout@v6.0.2
+      - name: Verify reporting tools
         if: always()
-      - uses: actions/setup-python@v6
-        if: always()
-        with:
-          python-version: "3.12"
+        run: command -v python3
       - name: Download ci-plan artifact
         if: always()
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7.0.0
         with:
           name: ci-plan
           path: target/ci/
@@ -121,7 +143,7 @@ jobs:
         run: python3 scripts/ci/emit-ci-actuals.py
       - name: Upload ci-actuals
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.0
         with:
           name: ci-actuals
           path: target/ci/ci-actuals.json

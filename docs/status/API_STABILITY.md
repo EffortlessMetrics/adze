@@ -1,11 +1,52 @@
 # API Stability Matrix
 
-**Last updated:** 2026-05-10
-**Workspace version:** 0.8.0
+**Historical scope** · Workspace 0.9.0 · August 27, 2026
 
-This document catalogs the stability status of every public API surface in the adze workspace.
-It is an API-semver inventory, not the product support-tier proof map.
-For feature support tiers and repeatable proof commands, use [`SUPPORT_TIERS.md`](./SUPPORT_TIERS.md).
+The classifications and counts below describe the 0.9.0 inventory.
+For 0.10.0, see the [API surface review](API_SURFACE_0.10.0.md) and
+[compare all six runtime profiles](api-snapshot/README.md#compare-the-six-profiles).
+Those snapshots cover documented runtime items. They exclude hidden
+items and the CLI. See [Support tiers](SUPPORT_TIERS.md) for supported
+behavior and [the upgrade guide](../how-to/upgrade-a-parser.md) for
+checking a downstream parser.
+
+## 0.10.0 migration for arena nodes
+
+The experimental `parser_v4::Tree::root_node` and `Tree::get_node` methods
+return nodes that borrow the tree. A parser result borrows its parser's
+arena. A tree returned by `tree_bridge::forest_to_v4_tree` owns its arena
+and may outlive the thread that converted it.
+
+Keep the tree in a local variable while using its nodes. Code that previously
+returned a node from a temporary tree should return the tree or copy out
+the value it needs. For example, this helper borrows the tree from its caller.
+
+```rust
+use adze::{node::Node, parser_v4::Tree};
+
+fn root<'tree>(tree: &'tree Tree<'_>) -> Node<'tree> {
+    tree.root_node()
+}
+```
+
+The change also applies to the `parser` re-export. It affects the default,
+native GLR, serialization and TS compatibility profiles. Generated
+`grammar::parse` and `grammar::parse_document` callers need no changes.
+
+## 0.10.0 change for `glr_query` predicates
+
+All six runtime profiles gain the experimental
+`glr_query::QueryCursor::matches_with_source` (#897). Predicates such as
+`#eq?` compare source text, so pass the parsed text to it. `matches` has no
+text, and a pattern with a predicate now matches nothing there.
+
+## 0.10.0 change for `TreeWalker`
+
+`VisitorAction::Stop` now ends a depth-first walk (#897). `TreeWalker` used to
+skip only the current node and go on to its siblings. No later visitor method is
+called, including `leave_node` for the nodes already entered. Visitors that
+relied on the old behavior should return `VisitorAction::SkipChildren`, which
+does call `leave_node` for the skipped node.
 
 ## Stability Levels
 
@@ -25,7 +66,7 @@ Stable rows here identify API compatibility guarantees. They do not by themselve
 |-------|--------|----------|-------------|------------|----------|-------|
 | `adze` (runtime) | 8 | 18 | 12 | 5 | 5 | 48 |
 | `adze-macro` | 10 | 1 | 0 | 0 | 0 | 11 |
-| `adze-tool` | 3 | 5 | 2 | 0 | 0 | 10 |
+| `adze-tool` | 5 | 12 | 3 | 0 | 0 | 20 |
 | `adze-common` | 3 | 2 | 0 | 0 | 0 | 5 |
 | `adze-ir` | 14 | 7 | 1 | 0 | 0 | 22 |
 | `adze-glr-core` | 10 | 14 | 5 | 1 | 8 | 38 |
@@ -65,10 +106,10 @@ The main user-facing crate. Re-exports `adze-macro` proc-macros at the top level
 
 | Module | Stability | Feature | Docs | Tests |
 |--------|-----------|---------|------|-------|
-| `errors` (ParseError, ParseErrorReason) | **Stable** | — | ✅ | ✅ |
+| `errors` (ParseError, ParseErrorReason) | **Stable** (see 0.10.0 note below) | — | ✅ | ✅ |
 | `ffi` | **Internal** | — | ✅ | ✅ |
 | `__private` | **Internal** | — | — | — |
-| `sealed` | **Internal** | — | ✅ | — |
+| `sealed` | **Deprecated** | — | ✅ | — |
 | `tree_sitter` (compat shim) | Unstable | `pure-rust` | ✅ | ✅ |
 | `parser` (→ `parser_v4`) | Unstable | `pure-rust` | ✅ | ✅ |
 | `pure_parser` | Unstable | — | ✅ | ✅ |
@@ -85,7 +126,6 @@ The main user-facing crate. Re-exports `adze-macro` proc-macros at the top level
 | `document` | Experimental | `pure-rust` | ✅ | ✅ |
 | `grammar_json` | Experimental | `pure-rust` | ✅ | ✅ |
 | `parser_v4` | Experimental | `pure-rust` | ✅ | ✅ |
-| `unified_parser` | Experimental | `pure-rust` | ✅ | — |
 | `query` | Experimental | `pure-rust` | ✅ | ✅ |
 | `serialization` | Unstable | `serialization` | ✅ | ✅ |
 | `visitor` | Unstable | — | ✅ | ✅ |
@@ -111,7 +151,121 @@ The main user-facing crate. Re-exports `adze-macro` proc-macros at the top level
 | `tree_node_data` | Unstable | — | ✅ | — |
 | `parser_selection` | Unstable | — | ✅ | ✅ |
 | `optimizations` | Unstable | — | ✅ | — |
-| `pure_external_scanner` | Unstable | — | ✅ | — |
+
+> **0.10.0 note (visibility, #871):** 0.10.0 leaves the parser-engine, tree
+> storage, lexer, backend-reporting and code-generation rows above out of
+> the generated documentation. They still compile and none is a stability
+> promise. `optimizations` is deprecated. The [upgrade guide](../how-to/upgrade-a-parser.md#internal-modules-left-out-of-the-documentation)
+> lists them with replacements. `parser_v4`, `parser`, `node`,
+> `pure_parser`, `pure_incremental` and `glr_incremental` stay documented
+> because current guides or public signatures name them.
+
+> **0.10.0 note (errors):** `ParseErrorReason` is `#[non_exhaustive]` and
+> gained an explicit `UnexpectedEof` variant so true end-of-input is
+> distinguishable from an unexpected non-EOF token. This is an intentional
+> pre-1.0 breaking change at the 0.10.0 boundary (issue #871): downstream
+> exhaustive matches need a wildcard arm. Display text is unchanged.
+
+> **Generated extraction in 0.10.0 (#1474, #1480)**
+> The existing non-exhaustive `errors::ParseErrorReason` gains
+> `RecursionLimit { depth: usize, limit: usize }`. The public
+> `extract_budget::TYPED_EXTRACTION_DEPTH_LIMIT` is 1,024, and
+> `extract_budget::with_depth_limit` sets another limit for the values that one
+> closure extracts on the current thread. A generated root
+> starts at zero. Each generated struct or enum inside it adds a level.
+> Transparent wrappers and list length add none. Generated `try_extract`
+> reports conversion, missing-node and depth errors even for grammars with
+> no fallible leaves. The legacy `extract` shim panics with the displayed
+> error, which terminates the process under `panic = "abort"`. Use the
+> fallible method for input-dependent code. The hidden constructor hook on
+> the open `Extract` trait has a default. Existing handwritten implementations
+> require no source change and remain responsible for their own recursion.
+
+> **Generated LR lexer failures in 0.10.0 (#875)**
+> With `pure-rust`, the non-exhaustive `errors::ParseErrorReason` gains
+> `InvalidLexerResult(&'static str)`. A successful callback with a bad
+> terminal or range stops typed parsing and document construction.
+> Both return `Err` with a zero-width byte checkpoint after any earlier
+> syntax errors. Match the variant to identify a lexer failure. The
+> explanatory wording may change. Ordinary no-match still produces a
+> source diagnostic. A scanner or grammar can use raw byte parsing for
+> binary input.
+
+> **Generated streaming failures in 0.10.0 (#896, #1030)**
+> With `pure-rust` and `glr`, the non-exhaustive `errors::ParseErrorReason`
+> gains `GlrStackLimit { limit: usize }`, `UnsupportedConflictedTable`
+> and `GlrRuntimeFailure(String)`.
+> A capacity refusal preserves the failed document. Its single diagnostic
+> records a zero-width cursor, no found token and no expected tokens.
+> Typed parsing and extraction from that document return the same reason.
+> A conflicting language whose generated lexer cannot run in streaming
+> mode fails initialization. Both generated calls return `Err` at `0..0`.
+> The previous document path presented this as an input error covering
+> the entire source. See [engine ownership](../reference/parser-engine-ownership.md).
+> The driver keeps its existing `GlrError` variants. It exposes its
+> bounds as `Driver::MAX_ACTIVE_STACKS` and `Driver::MAX_SHARED_LINKS`.
+> Input over 1,024 tokens may retain 1,024 links per token instead.
+> `GlrStackLimit` carries the one that was reached. The new
+> `active_stack_limit_failure()` query returns the byte and bound for
+> the latest attempt. The next attempt clears this record.
+>
+> If an invalid native rule, lexer contract or forest prevents the driver
+> from establishing syntax, both generated entry points return
+> `Err` with `GlrRuntimeFailure`. The detail explains the failure.
+> The empty span marks parser progress. For example, a reduction failure
+> after consuming `42` in `42+7` has span `2..2`. No token is blamed and
+> no document or typed value is constructed. The underlying
+> `adze_glr_core::Driver::input_checkpoint()` returns the last committed
+> input boundary and resets on each parse.
+
+> **Shared streaming forests in 0.10.0 (#858)**
+> The streaming driver shares equal stacks. `ForestView::roots()` can now
+> return one root where it returned one root per parse. Ambiguity between
+> parses with the same span is on the forest node where they differ.
+> `AdzeDocument::ambiguities()` still reports whole-tree alternatives, up
+> to 1,024. See [ADZE-SPEC-0007](../specs/ADZE-SPEC-0007-glr-ambiguity-summary.md).
+
+> **Streaming field and alias identity in 0.10.0 (#1060)**
+> The already non-exhaustive `subtree::ChildEdge` retains the display
+> alias selected by the streaming reduction in a private field with
+> `pure-rust` and `glr`. The native GLR snapshot records a hidden field.
+> Its public fields and both constructors are unchanged. Use a document
+> node's `identity().alias_symbol_id()` to read the display alias. The
+> driver records reduction and column metadata for the runtime adapter.
+> Constructed test forests with conflicting projections can return
+> a missing reduction identity error.
+
+> **0.10.0 scoped addition (#1211):** The existing non-exhaustive
+> `errors::ParseErrorReason` gains `ParserWorkLimit(errors::ParserWorkLimit)`.
+> Its payload records the LR loop-body limit and the completed bodies since
+> admitted progress, excluding the refused next body. The public
+> `errors::ParseError` struct is unchanged; the span is a bounded zero-width
+> checkpoint. A native work refusal makes the document entrypoint return a
+> structured hard `Err`, preserving accompanying native errors in order.
+> The Unstable `pure_parser::ParseError` adds an optional `work_limit` field;
+> existing syntax-error literals initialize it to `None`. The Unstable
+> `pure_parser::ParsedNode` gains iterative `Clone`, `Drop`, and `has_error`
+> traversal. Its fields and tree representation stay the same, but callers
+> that previously moved `node.children` or used struct-update syntax to move
+> it must use `std::mem::take(&mut node.children)` and explicit construction.
+> These are scoped API notes, not a refresh of the matrix or support tiers.
+> See [the LR work policy and lifecycle boundary](../reference/parser-engine-ownership.md#deterministic-lr-work-refusal-and-lifecycle-1211).
+
+> **0.10.0 lexer addition (#1501)**
+> The Unstable `lexer::GrammarLexer::try_next_token` returns
+> `Result<Option<Token>, LexError>`. EOF is `Ok(None)` and
+> `lexer::LexError::position` gives the first unrecognized byte offset
+> after skipped symbols. The existing `next_token` keeps its zero-width
+> EOF token and returns `None` on failure without the offset.
+
+> **Generated field metadata in 0.10.0 (#1498)**
+> The `generated_schema` structs used by generated code changed between
+> development revisions. `GeneratedOwnerProjection` now carries `alternatives`.
+> Each `GeneratedOwnerAlternative` has its own `rhs` and `fields` slices.
+> `GeneratedFieldOccurrence` gained a `transparent` field. Direct construction
+> and access using the earlier layout can fail to compile. See the
+> [migration example](../how-to/upgrade-a-parser.md#generated-projection-structs)
+> and [profile comparison](api-snapshot/README.md#compare-the-six-profiles).
 
 ### Feature-Gated Re-exports
 
@@ -124,14 +278,42 @@ The main user-facing crate. Re-exports `adze-macro` proc-macros at the top level
 | `tree_sitter` (external crate) | Deprecated | `tree-sitter-standard` | — |
 | `tree_sitter_c2rust` | Deprecated | `tree-sitter-c2rust` | — |
 
-### Deprecated Modules
+> **`Spanned` comparisons in 0.10.0 (#871)**
+> `Spanned<T>` implements `PartialEq`, `Eq` and `Hash` when `T` does.
+> Equality and hashing include the span. Compare `.value` to ignore the
+> position. Method calls that reached the value through `Deref` change:
+> `spanned.eq(&value)` and `spanned.ne(&value)` no longer compile.
+> `a.eq(&b)` and `a.ne(&b)` between two spanned values and
+> `spanned.hash(..)` still compile but now include the span. Use
+> `.value.eq(..)`, `.value.ne(..)` and `.value.hash(..)`;
+> see the [upgrade guide](../how-to/upgrade-a-parser.md#spanned-comparisons).
+> Trait implementations stay outside the profile snapshots, so the six
+> files do not change.
 
-| Module | Stability | Feature | Replacement |
-|--------|-----------|---------|-------------|
-| `incremental` | Deprecated | `legacy-parsers` | `glr_incremental` |
-| `incremental_v2` | Deprecated | `legacy-parsers` | `glr_incremental` |
-| `incremental_v3` | Deprecated | `legacy-parsers` | `glr_incremental` |
-| `glr` (legacy) | Deprecated | `legacy-parsers` | `glr_parser` |
+> **Node path for handwritten `Extract` in 0.10.0 (#871)**
+> In the pure-Rust profiles the crate root re-exports `ParsedNode` and
+> `ParsedNodeBuilder`. Import them as `adze::{ParsedNode, ParsedNodeBuilder}`
+> when implementing `Extract` or a visitor by hand. The
+> `pure_parser::ParsedNode` and `tree_sitter::Node` paths name the same type
+> and existing code needs no change. The backend profiles keep
+> `adze::tree_sitter::Node`. This adds a path. It changes no stability level
+> or support tier.
+
+> **Per-profile inventory (#871/#1072):** `runtime/tests/api_profile_inventory.rs`
+> is the checked downstream inventory for separately run profiles. `ts-compat`
+> declares `pure-rust` because `ts_compat` is built over the document/`parser_v4`
+> substrate; requesting it alone previously failed with internal `E0432`/`E0433`
+> errors while `--all-features` masked the gap. `tree-sitter-standard` without
+> `pure-rust` re-exports the package-renamed `tree-sitter` dependency as
+> `adze::tree_sitter`; requesting it alone previously failed with
+> `E0432: unresolved import crate::tree_sitter`. Run each profile separately:
+> `cargo test -p adze --no-default-features --features ts-compat --test api_profile_inventory`
+> and `cargo test -p adze --features pure-rust --test api_profile_inventory`.
+> Standard-only proof is `cargo check -p adze --no-default-features --features tree-sitter-standard`
+> (library only) plus a standalone downstream crate: an in-package test run
+> under that flag re-enables `pure-rust` through dev-dependency feature
+> unification, so its test count is not standard-only evidence.
+> This does not promote either backend profile beyond its row above.
 
 ### Feature Flags
 
@@ -142,8 +324,7 @@ The main user-facing crate. Re-exports `adze-macro` proc-macros at the top level
 | `serialization` | — | Tree serialization to JSON / S-expressions |
 | `simd` | — | SIMD-accelerated lexer |
 | `wasm` | — | WASM build support |
-| `ts-compat` | — | Tree-sitter compatibility API |
-| `legacy-parsers` | — | Access deprecated parser_v2/v3 modules |
+| `ts-compat` | — | Tree-sitter compatibility API (enables `pure-rust`) |
 | `incremental_glr` | — | GLR incremental parsing support |
 | `external_scanners` | — | External scanner support |
 | `query` | — | Query predicates support |
@@ -167,6 +348,7 @@ Proc-macro crate providing grammar definition attributes. All macros are pass-th
 | `#[adze::prec(n)]` | **Stable** | ✅ | ✅ |
 | `#[adze::prec_left(n)]` | **Stable** | ✅ | ✅ |
 | `#[adze::prec_right(n)]` | **Stable** | ✅ | ✅ |
+| `#[adze::prec_dynamic(n)]` | Unstable | ✅ | ✅ |
 | `#[adze::delimited(...)]` | **Stable** | ✅ | ✅ |
 | `#[adze::repeat(...)]` | **Stable** | ✅ | ✅ |
 | `#[adze::skip(value)]` | **Stable** | ✅ | ✅ |
@@ -194,7 +376,8 @@ Build-time code generation. Called from `build.rs` to produce parsers.
 | `build_parsers(root_file)` | fn | **Stable** | `build_parsers` | ✅ | ✅ |
 | `build_parser(grammar)` | fn | Unstable | — | ✅ | ✅ |
 | `build_parser_for_crate(root, opts)` | fn | Unstable | — | ✅ | ✅ |
-| `build_parser_from_grammar_js(path)` | fn | Experimental | — | ✅ | — |
+| `pure_rust_builder::build_parser_from_expanded_file(root, file, opts)` | fn | Unstable | — | ✅ | [tests](../../tool/tests/expanded_file.rs) |
+| `build_parser_from_grammar_js(path, options)` | fn | Experimental | — | ✅ | — |
 | `parse_grammar_js(src)` | fn | Experimental | — | ✅ | — |
 
 ### Public Types
@@ -225,7 +408,10 @@ Build-time code generation. Called from `build.rs` to produce parsers.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `build_parsers` | ✅ | Enable `build_parsers()` entry point |
-| `serialization` | ✅ | Enable serialization support |
+| `no_opt` | — | Declared in the manifest. No tool code currently checks this flag. |
+| `optimize` | — | Forward `adze-ir/optimize` |
+| `strict_docs` | — | Deny missing documentation in the tool crate |
+| `serialization` | — | Forward `adze-tablegen/serialization` |
 
 ---
 
@@ -549,7 +735,11 @@ Table generation and compression. Produces FFI-compatible Language structs.
 ## Conventions
 
 1. **`#[non_exhaustive]`** is applied to `Action` enum to allow future variants.
-2. **Sealed traits**: `Extract` requires `sealed::Sealed`, preventing external implementations.
+2. **Open traits**: `Extract` (and `ExtractDefault`, which inherits it) is intentionally open —
+   downstream crates may implement it, and `#[adze::grammar]` relies on that. Every new trait item
+   must carry a default; adding a *required* item is a breaking change reserved for a pre-1.0
+   breaking release. See [ADZE-ADR-0008](../adr/ADZE-ADR-0008-extract-is-an-open-trait.md).
+   `adze-glr-core`'s `ForestView` is genuinely sealed via a `pub(crate)` marker.
 3. **`#[doc(hidden)]`** modules in `adze-glr-core` are accessible but carry no stability guarantee.
 4. **`#[must_use]`** is applied to validation and computation functions returning `Result`.
 5. **All ID newtypes** (`SymbolId`, `RuleId`, `StateId`, `FieldId`, `ProductionId`) derive `Serialize`/`Deserialize` and are stable.

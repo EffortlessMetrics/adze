@@ -1,0 +1,30 @@
+schema_version = "1.0"
+profile = "spec-system"
+generation = "current-v2"
+mode = "advisory"
+
+# Current-v2 has no live goal root: GitHub issues own live coordination,
+# accepted specs own normative behavior, PR-local slices own scope (#915).
+# Do not add roots.goals, active_goal_required, or .allow/goals/active.toml.
+
+[roots]
+proposals = "docs/proposals"
+specs = "docs/specs"
+adrs = "docs/adr"
+plans = "plans"
+support_tiers = "docs/status/SUPPORT_TIERS.md"
+artifact_ledger = ".allow/artifacts/cargo-allow.toml"
+
+[import_roots]
+owned = ".allow/imports"
+
+[[import_roots.entries]]
+id = "legacy-adze-goals"
+path = ".adze/goals"
+ecosystem = "adze"
+role = "legacy"
+
+[requirements]
+ledger_required = true
+templates_required = false
+support_tiers_required = true

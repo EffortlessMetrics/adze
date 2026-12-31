@@ -2,33 +2,65 @@ name: EM CI Routed Rust
 
 on:
   workflow_dispatch:
-  pull_request:
-    types: [opened, synchronize, reopened]
   merge_group:
+  # Ready (non-draft) PRs run the cheap admission job only: formatting
+  # plus routing/detection so the required contexts report real signal
+  # and the entry stays queueable. Full qualification runs once per
+  # merge-queue entry. Drafts run nothing and cannot queue.
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
-  group: em-ci-routed-rust-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  group: em-ci-routed-rust-${{ github.repository }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  detect-rust-paths:
+    name: Detect Rust Paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'merge_group' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.draft == false)
+    outputs:
+      rust_needed: ${{ steps.detect.outputs.rust_needed }}
+      reason: ${{ steps.detect.outputs.reason }}
+    steps:
+      - id: detect
+        name: Detect whether Rust lanes are needed
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          # workflow_dispatch and merge_group events reach this workflow.
+          # All are qualification requests, so fail closed and always
+          # select the Rust lanes instead of trusting a docs-only
+          # no-work decision.
+          echo "rust_needed=true" >> "$GITHUB_OUTPUT"
+          echo "reason=event:${EVENT_NAME}" >> "$GITHUB_OUTPUT"
+
   route-rust-small:
     name: Route Rust Small
+    needs: detect-rust-paths
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      github.event_name == 'merge_group' ||
+      needs.detect-rust-paths.outputs.rust_needed == 'true' &&
       (
-        github.event_name == 'pull_request' &&
-        github.event.pull_request.head.repo.full_name == github.repository
+        github.event_name == 'workflow_dispatch' ||
+        github.event_name == 'merge_group' ||
+        (github.event_name == 'pull_request' && github.event.pull_request.draft == false)
       )
 
     outputs:
       target: ${{ steps.route.outputs.target }}
+      target_reason: ${{ steps.route.outputs.target_reason }}
+      fallback_allowed: ${{ steps.route.outputs.fallback_allowed }}
 
     steps:
       - name: Choose target
@@ -36,8 +68,50 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.EM_RUNNER_READ_TOKEN }}
           ORG: EffortlessMetrics
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -uo pipefail
+
+          if [ -z "${GITHUB_OUTPUT:-}" ]; then
+            echo "GITHUB_OUTPUT is not set"
+            exit 1
+          fi
+          mkdir -p "$(dirname "$GITHUB_OUTPUT")"
+
+          # Merge-queue entries qualify on GitHub-hosted runners without
+          # consulting self-hosted capacity: the fleet is decommissioned,
+          # so probing it only burns queue minutes. workflow_dispatch
+          # keeps the capacity probe below for manual runs. Ready PRs
+          # select the pseudo-target `pr`: no lane runs on PR events, the
+          # pr-admission job owns the PR signal instead.
+          if [ "$EVENT_NAME" = "merge_group" ]; then
+            echo "router_target=github"
+            echo "router_error=false"
+            echo "router_reason=merge_group_github_hosted"
+            echo "target=github" >> "$GITHUB_OUTPUT"
+            echo "target_reason=merge_group_github_hosted" >> "$GITHUB_OUTPUT"
+            echo "fallback_allowed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "router_target=pr"
+            echo "router_error=false"
+            echo "router_reason=pull_request_admission_only"
+            echo "target=pr" >> "$GITHUB_OUTPUT"
+            echo "target_reason=pull_request_admission_only" >> "$GITHUB_OUTPUT"
+            echo "fallback_allowed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Decide fallback eligibility up front so early routing failures
+          # (tool/token/API) honour the same policy as the no-idle-runner
+          # path. Explicit policy, passed as data via env (never shell
+          # interpolation of event payloads): workflow_dispatch is an
+          # authorized manual request and is hosted-fallback eligible.
+          fallback_allowed=false
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            fallback_allowed=true
+          fi
 
           fallback_github() {
             reason="$1"
@@ -45,78 +119,416 @@ jobs:
             echo "router_error=true"
             echo "router_reason=${reason}"
             echo "target=github" >> "$GITHUB_OUTPUT"
+            echo "target_reason=${reason}" >> "$GITHUB_OUTPUT"
+            echo "fallback_allowed=${fallback_allowed}" >> "$GITHUB_OUTPUT"
             exit 0
           }
 
+          for tool in curl python3; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "required routing tool is missing: $tool"
+              fallback_github "runner_tool_missing_${tool}"
+            fi
+          done
+
           if [ -z "${GH_TOKEN:-}" ]; then
             echo "EM_RUNNER_READ_TOKEN is not set"
-            fallback_github "token_missing"
+            fallback_github "runner_token_missing"
           fi
 
+          required_runner_group="em-ci-small"
+          runner_json="$(mktemp)"
+          runner_groups_json="$(mktemp)"
+          eligible_runner_json="$(mktemp)"
+          group_eligibility_reason=""
+          current_runner="${RUNNER_NAME:-}"
+          echo "control-plane route runner: ${current_runner:-unknown}"
+          echo "required selected-lane runner group: ${required_runner_group}"
+          if [ -n "$current_runner" ]; then
+            echo "route runner is excluded from idle counts if it appears in the self-hosted runner list"
+          fi
+          trap 'rm -f "$runner_json" "$runner_groups_json" "$eligible_runner_json"' EXIT
+
           set +e
-          runners="$(gh api "orgs/${ORG}/actions/runners?per_page=100" 2>&1)"
+          runners="$(curl -fsS \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL:-https://api.github.com}/orgs/${ORG}/actions/runners?per_page=100" 2>&1)"
           api_exit=$?
           set -e
 
           if [ "$api_exit" -ne 0 ]; then
-            echo "gh api failed (exit=${api_exit}): ${runners}"
+            echo "runner API request failed (exit=${api_exit}): ${runners}"
             fallback_github "runner_api_failed"
+          fi
+          printf '%s' "$runners" > "$runner_json"
+
+          set +e
+          runner_groups="$(curl -fsS \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL:-https://api.github.com}/orgs/${ORG}/actions/runner-groups?per_page=100" 2>&1)"
+          group_api_exit=$?
+          set -e
+
+          if [ "$group_api_exit" -ne 0 ]; then
+            echo "runner group API request failed for diagnostics (exit=${group_api_exit}): ${runner_groups}"
+            printf '{"runner_groups":[]}' > "$runner_groups_json"
+            printf '{"runners":[]}' > "$eligible_runner_json"
+            group_eligibility_reason="runner_group_api_failed"
+          else
+            printf '%s' "$runner_groups" > "$runner_groups_json"
+            group_id="$(python3 - "$runner_groups_json" "$required_runner_group" <<'PY'
+          import json
+          import sys
+
+          path, required_group = sys.argv[1:3]
+          with open(path, encoding="utf-8") as handle:
+              data = json.load(handle)
+
+          for group in data.get("runner_groups", []):
+              if str(group.get("name", "")) == required_group:
+                  print(group.get("id", ""))
+                  break
+          PY
+          )"
+            if [ -z "$group_id" ]; then
+              echo "runner group '${required_runner_group}' was not visible in runner group API response"
+              printf '{"runners":[]}' > "$eligible_runner_json"
+              group_eligibility_reason="runner_group_not_visible"
+            else
+              echo "eligible selected-lane runner group id: ${group_id}"
+              set +e
+              eligible_runners="$(curl -fsS \
+                -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "${GITHUB_API_URL:-https://api.github.com}/orgs/${ORG}/actions/runner-groups/${group_id}/runners?per_page=100" 2>&1)"
+              group_runners_exit=$?
+              set -e
+
+              if [ "$group_runners_exit" -ne 0 ]; then
+                echo "runner group '${required_runner_group}' runner API request failed (exit=${group_runners_exit}): ${eligible_runners}"
+                printf '{"runners":[]}' > "$eligible_runner_json"
+                group_eligibility_reason="runner_group_runners_api_failed"
+              else
+                printf '%s' "$eligible_runners" > "$eligible_runner_json"
+              fi
+            fi
           fi
 
           count_idle() {
-            local size="$1"
-            printf '%s' "$runners" | jq --arg size "$size" '
-              [
-                .runners[]
-                | select(.status == "online")
-                | select(.busy == false)
-                | (.labels | map(.name | ascii_downcase)) as $have
-                | select($have | index("em-ci"))
-                | select($have | index($size))
-                | select($have | index("rust-small"))
-                | select($have | index("trusted-pr"))
-              ]
-              | length
-            ' 2>&1
+            local source_json="$1"
+            local runner_class="$2"
+            local rust_label="$3"
+            local extra_label="${4:-}"
+            python3 - "$source_json" "$runner_class" "$rust_label" "$extra_label" "$current_runner" <<'PY' 2>&1
+          import json
+          import sys
+
+          path, runner_class, rust_label, extra_label, current_runner = sys.argv[1:6]
+          with open(path, encoding="utf-8") as handle:
+              data = json.load(handle)
+
+          required = {"em-ci", runner_class, rust_label, "trusted-pr"}
+          if extra_label:
+              required.add(extra_label)
+
+          count = 0
+          for runner in data.get("runners", []):
+              if runner.get("status") != "online":
+                  continue
+              runner_name = str(runner.get("name", ""))
+              labels = {
+                  str(label.get("name", "")).lower()
+                  for label in runner.get("labels", [])
+              }
+              if (
+                  required <= labels
+                  and runner.get("busy") is False
+                  and runner_name != current_runner
+              ):
+                  count += 1
+
+          print(count)
+          PY
+          }
+
+          summarize_candidates() {
+            local runner_class="$1"
+            local rust_label="$2"
+            local extra_label="${3:-}"
+            if ! python3 - "$runner_json" "$runner_groups_json" "$runner_class" "$rust_label" "$extra_label" "$current_runner" <<'PY' 2>&1
+          import json
+          import sys
+
+          path, groups_path, runner_class, rust_label, extra_label, current_runner = sys.argv[1:7]
+          with open(path, encoding="utf-8") as handle:
+              data = json.load(handle)
+          with open(groups_path, encoding="utf-8") as handle:
+              group_data = json.load(handle)
+
+          groups = {
+              str(group.get("id", "")): str(group.get("name", ""))
+              for group in group_data.get("runner_groups", [])
+          }
+
+          required = {"em-ci", runner_class, rust_label, "trusted-pr"}
+          if extra_label:
+              required.add(extra_label)
+
+          rows = []
+          for runner in data.get("runners", []):
+              runner_name = str(runner.get("name", ""))
+              labels = {
+                  str(label.get("name", "")).lower()
+                  for label in runner.get("labels", [])
+              }
+              if required <= labels:
+                  status = str(runner.get("status", "unknown"))
+                  busy = runner.get("busy")
+                  current = ",current=true" if runner_name == current_runner else ""
+                  group_id = runner.get("runner_group_id")
+                  group_name = groups.get(str(group_id), "")
+                  group = group_name or str(group_id or "unknown")
+                  label_list = ",".join(sorted(labels))
+                  rows.append(
+                      f"{runner_name}:status={status},busy={busy},group={group},labels=[{label_list}]{current}"
+                  )
+
+          descriptor = f"{runner_class}/{rust_label}"
+          if extra_label:
+              descriptor = f"{descriptor}/{extra_label}"
+          if rows:
+              print(f"{descriptor} candidate runners: {'; '.join(sorted(rows))}")
+          else:
+              print(f"{descriptor} candidate runners: none")
+          PY
+            then
+              echo "runner candidate summary failed for ${runner_class}/${rust_label}"
+            fi
+          }
+
+          summarize_eligible_candidates() {
+            local runner_class="$1"
+            local rust_label="$2"
+            local extra_label="${3:-}"
+            if ! python3 - "$eligible_runner_json" "$required_runner_group" "$runner_class" "$rust_label" "$extra_label" "$current_runner" <<'PY' 2>&1
+          import json
+          import sys
+
+          path, required_group, runner_class, rust_label, extra_label, current_runner = sys.argv[1:7]
+          with open(path, encoding="utf-8") as handle:
+              data = json.load(handle)
+
+          required = {"em-ci", runner_class, rust_label, "trusted-pr"}
+          if extra_label:
+              required.add(extra_label)
+
+          rows = []
+          for runner in data.get("runners", []):
+              runner_name = str(runner.get("name", ""))
+              labels = {
+                  str(label.get("name", "")).lower()
+                  for label in runner.get("labels", [])
+              }
+              if required <= labels:
+                  status = str(runner.get("status", "unknown"))
+                  busy = runner.get("busy")
+                  current = ",current=true" if runner_name == current_runner else ""
+                  label_list = ",".join(sorted(labels))
+                  rows.append(
+                      f"{runner_name}:status={status},busy={busy},group={required_group},labels=[{label_list}]{current}"
+                  )
+
+          descriptor = f"{runner_class}/{rust_label}"
+          if extra_label:
+              descriptor = f"{descriptor}/{extra_label}"
+          if rows:
+              print(f"{descriptor} eligible runners in {required_group}: {'; '.join(sorted(rows))}")
+          else:
+              print(f"{descriptor} eligible runners in {required_group}: none")
+          PY
+            then
+              echo "eligible runner summary failed for ${runner_class}/${rust_label}"
+            fi
           }
 
           set +e
-          cx43="$(count_idle cx43)"
-          jq_exit=$?
+          cpx42="$(count_idle "$eligible_runner_json" cpx42 rust-medium rust-16gb)"
+          parse_exit=$?
           set -e
-          if [ "$jq_exit" -ne 0 ] || ! printf '%s' "$cx43" | grep -Eq '^[0-9]+$'; then
-            echo "jq parse failed for cx43 (exit=${jq_exit}): ${cx43}"
+          if [ "$parse_exit" -ne 0 ] || ! printf '%s' "$cpx42" | grep -Eq '^[0-9]+$'; then
+            echo "runner JSON parse failed for cpx42 (exit=${parse_exit}): ${cpx42}"
             fallback_github "parse_failed"
           fi
 
           set +e
-          cx53="$(count_idle cx53)"
-          jq_exit=$?
+          cx43="$(count_idle "$eligible_runner_json" cx43 rust-small)"
+          parse_exit=$?
           set -e
-          if [ "$jq_exit" -ne 0 ] || ! printf '%s' "$cx53" | grep -Eq '^[0-9]+$'; then
-            echo "jq parse failed for cx53 (exit=${jq_exit}): ${cx53}"
+          if [ "$parse_exit" -ne 0 ] || ! printf '%s' "$cx43" | grep -Eq '^[0-9]+$'; then
+            echo "runner JSON parse failed for cx43 (exit=${parse_exit}): ${cx43}"
             fallback_github "parse_failed"
           fi
 
-          echo "cx43 idle rust-small runners: ${cx43}"
-          echo "cx53 idle rust-small runners: ${cx53}"
+          set +e
+          cx33="$(count_idle "$eligible_runner_json" cx33 rust-small)"
+          parse_exit=$?
+          set -e
+          if [ "$parse_exit" -ne 0 ] || ! printf '%s' "$cx33" | grep -Eq '^[0-9]+$'; then
+            echo "runner JSON parse failed for cx33 (exit=${parse_exit}): ${cx33}"
+            fallback_github "parse_failed"
+          fi
 
-          if [ "$cx43" -gt 0 ]; then
+          set +e
+          cx53="$(count_idle "$eligible_runner_json" cx53 rust-small)"
+          parse_exit=$?
+          set -e
+          if [ "$parse_exit" -ne 0 ] || ! printf '%s' "$cx53" | grep -Eq '^[0-9]+$'; then
+            echo "runner JSON parse failed for cx53 (exit=${parse_exit}): ${cx53}"
+            fallback_github "parse_failed"
+          fi
+
+          if [ -n "$group_eligibility_reason" ]; then
+            echo "selected-lane group eligibility unresolved: ${group_eligibility_reason}"
+          fi
+          echo "cpx42 idle rust-medium rust-16gb runners in ${required_runner_group}: ${cpx42}"
+          echo "cx43 idle rust-small runners in ${required_runner_group}: ${cx43}"
+          echo "cx33 idle rust-small runners in ${required_runner_group}: ${cx33}"
+          echo "cx53 idle rust-small runners in ${required_runner_group} (quarantined): ${cx53}"
+          summarize_candidates cpx42 rust-medium rust-16gb
+          summarize_candidates cx43 rust-small
+          summarize_candidates cx33 rust-small
+          summarize_candidates cx53 rust-small
+          summarize_candidates cx53 rust-large
+          summarize_eligible_candidates cpx42 rust-medium rust-16gb
+          summarize_eligible_candidates cx43 rust-small
+          summarize_eligible_candidates cx33 rust-small
+          summarize_eligible_candidates cx53 rust-small
+          summarize_eligible_candidates cx53 rust-large
+          if [ "$cx53" -gt 0 ]; then
+            echo "cx53 rust-small candidates are visible but not selected while adze-swarm#598 is blocked"
+          fi
+
+          if [ "$cpx42" -gt 0 ]; then
+            echo "router_target=cpx42"
+            echo "router_error=false"
+            echo "router_reason=cpx42_idle"
+            echo "target=cpx42" >> "$GITHUB_OUTPUT"
+            echo "target_reason=cpx42_idle" >> "$GITHUB_OUTPUT"
+            echo "fallback_allowed=false" >> "$GITHUB_OUTPUT"
+          elif [ "$cx43" -gt 0 ]; then
             echo "router_target=cx43"
             echo "router_error=false"
             echo "router_reason=cx43_idle"
             echo "target=cx43" >> "$GITHUB_OUTPUT"
-          elif [ "$cx53" -gt 0 ]; then
-            echo "router_target=cx53"
+            echo "target_reason=cx43_idle" >> "$GITHUB_OUTPUT"
+            echo "fallback_allowed=false" >> "$GITHUB_OUTPUT"
+          elif [ "$cx33" -gt 0 ]; then
+            echo "router_target=cx33"
             echo "router_error=false"
-            echo "router_reason=cx53_idle"
-            echo "target=cx53" >> "$GITHUB_OUTPUT"
+            echo "router_reason=cx33_idle"
+            echo "target=cx33" >> "$GITHUB_OUTPUT"
+            echo "target_reason=cx33_idle" >> "$GITHUB_OUTPUT"
+            echo "fallback_allowed=false" >> "$GITHUB_OUTPUT"
           else
             echo "router_target=github"
             echo "router_error=false"
-            echo "router_reason=no_idle_runner"
+            reason="${group_eligibility_reason:-no_idle_runner}"
+            echo "router_reason=${reason}"
             echo "target=github" >> "$GITHUB_OUTPUT"
+            echo "target_reason=${reason}" >> "$GITHUB_OUTPUT"
+            echo "fallback_allowed=${fallback_allowed}" >> "$GITHUB_OUTPUT"
           fi
+
+  pr-admission:
+    name: PR Admission (fmt)
+    needs: route-rust-small
+    # Cheap real signal on ready PRs only: formatting must be clean for
+    # the entry to stay queueable. Drafts run nothing. Full proof runs
+    # once per merge-queue entry, never here.
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          fetch-depth: 1
+      - name: Install Rust fmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+          components: rustfmt
+      - name: Check formatting
+        run: |
+          # Collect both format diagnostics while preserving failure. The
+          # standalone native fixture is compiled by rustc, outside Cargo targets.
+          status=0
+          cargo fmt --all -- --check || status=$?
+          rustfmt --edition 2024 --check cli/tests/fixtures/windows_runner_fixture.rs || status=$?
+          exit "$status"
+
+  rust-small-cpx42:
+    name: Rust Small on CPX42
+    needs: route-rust-small
+    if: needs.route-rust-small.outputs.target == 'cpx42'
+
+    runs-on:
+      group: em-ci-small
+      labels: [self-hosted, linux, x64, em-ci, cpx42, rust-16gb, rust-medium, trusted-pr]
+
+    timeout-minutes: 45
+
+    env:
+      CARGO_BUILD_JOBS: "7"
+      # Keep Cargo registry/source downloads job-scoped. Shared Cargo homes can
+      # be poisoned by mixed native/container ownership on self-hosted runners.
+      CARGO_HOME: /mnt/ci-scratch/cargo-home/${{ github.run_id }}-${{ github.run_attempt }}
+      CARGO_INCREMENTAL: "0"
+      TMPDIR: /mnt/ci-scratch/tmp/${{ github.run_id }}-${{ github.run_attempt }}
+      CARGO_TARGET_DIR: /mnt/ci-scratch/adze-swarm/${{ github.run_id }}-${{ github.run_attempt }}
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
+      - name: Prepare CPX42 scratch
+        run: |
+          set -euo pipefail
+          ci-disk-guard /mnt/ci-scratch 45
+          ci-disk-guard /mnt/ci-cache 10
+          mkdir -p "$TMPDIR" "$CARGO_TARGET_DIR" "$CARGO_HOME"
+
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+
+      - name: Preflight disk and toolchain
+        run: |
+          set -euo pipefail
+          df -h /mnt/ci-scratch /mnt/ci-cache || true
+          rustc --version
+          cargo --version
+          if command -v python3 >/dev/null 2>&1; then python3 --version; fi
+          if command -v sccache >/dev/null 2>&1; then sccache --show-stats || true; fi
+
+      - name: Run Rust small gate
+        run: |
+          bash scripts/rust-small-gate.sh
+
+      - name: Cleanup and final stats
+        if: always()
+        run: |
+          set +e
+          if command -v sccache >/dev/null 2>&1; then sccache --show-stats || true; fi
+          rm -rf "$TMPDIR" "$CARGO_TARGET_DIR" "$CARGO_HOME"
+          df -h /mnt/ci-scratch /mnt/ci-cache || true
 
   rust-small-cx43:
     name: Rust Small on CX43
@@ -132,7 +544,9 @@ jobs:
     env:
       JOB_ID: ${{ github.run_id }}-${{ github.run_attempt }}
 
-      CARGO_HOME: /mnt/ci-cache/cargo-home
+      # Keep Cargo registry/source downloads job-scoped. Shared Cargo homes can
+      # be poisoned by mixed native/container ownership on self-hosted runners.
+      CARGO_HOME: /mnt/ci-scratch/cargo-home/${{ github.run_id }}-${{ github.run_attempt }}
       SCCACHE_DIR: /mnt/ci-cache/sccache
       SCCACHE_CACHE_SIZE: 20G
       RUSTC_WRAPPER: /usr/local/cargo/bin/sccache
@@ -208,9 +622,74 @@ jobs:
             --entrypoint /bin/bash \
             -v "$TMPDIR:/tmpdir" \
             -v "$CARGO_TARGET_DIR:/target" \
+            -v "$CARGO_HOME:/cargo-home" \
             em-ci-rust:1.95 \
-            -c 'find /tmpdir /target -mindepth 1 -delete 2>/dev/null || true' || true
-          rmdir "${TMPDIR}" "${CARGO_TARGET_DIR}" 2>/dev/null || true
+            -c 'find /tmpdir /target /cargo-home -mindepth 1 -delete 2>/dev/null || true' || true
+          rmdir "${TMPDIR}" "${CARGO_TARGET_DIR}" "${CARGO_HOME}" 2>/dev/null || true
+          df -h / /mnt/docker /mnt/actions /mnt/ci-scratch /mnt/ci-cache /mnt/ci-artifacts || true
+
+  rust-small-cx33:
+    name: Rust Small on CX33
+    needs: route-rust-small
+    if: needs.route-rust-small.outputs.target == 'cx33'
+
+    runs-on:
+      group: em-ci-small
+      labels: [self-hosted, linux, x64, em-ci, cx33, rust-small, trusted-pr]
+
+    timeout-minutes: 45
+
+    env:
+      JOB_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Keep Cargo registry/source downloads job-scoped. Shared Cargo homes can
+      # be poisoned by mixed native/container ownership on self-hosted runners.
+      CARGO_HOME: /mnt/ci-scratch/cargo-home/${{ github.run_id }}-${{ github.run_attempt }}
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+
+      TMPDIR: /mnt/ci-scratch/tmp/${{ github.run_id }}-${{ github.run_attempt }}
+      CARGO_TARGET_DIR: /mnt/ci-scratch/target/${{ github.run_id }}-${{ github.run_attempt }}
+
+    steps:
+      - name: Guard disk
+        run: |
+          set -euo pipefail
+          ci-disk-guard /mnt/ci-scratch 25
+          ci-disk-guard /mnt/docker 5
+          ci-disk-guard /mnt/ci-cache 5
+
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
+      - name: Prepare scratch
+        run: |
+          set -euo pipefail
+          mkdir -p "$TMPDIR" "$CARGO_TARGET_DIR" "$CARGO_HOME"
+
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+
+      - name: Preflight disk and toolchain
+        run: |
+          set -euo pipefail
+          df -h /mnt/ci-scratch /mnt/docker /mnt/ci-cache || true
+          rustc --version
+          cargo --version
+          if command -v python3 >/dev/null 2>&1; then python3 --version; fi
+
+      - name: Run Rust small gate
+        run: |
+          bash scripts/rust-small-gate.sh
+
+      - name: Cleanup scratch
+        if: always()
+        run: |
+          rm -rf "$TMPDIR" "$CARGO_TARGET_DIR" "$CARGO_HOME"
           df -h / /mnt/docker /mnt/actions /mnt/ci-scratch /mnt/ci-cache /mnt/ci-artifacts || true
 
   rust-small-cx53:
@@ -227,7 +706,9 @@ jobs:
     env:
       JOB_ID: ${{ github.run_id }}-${{ github.run_attempt }}
 
-      CARGO_HOME: /mnt/ci-cache/cargo-home
+      # Keep Cargo registry/source downloads job-scoped. Shared Cargo homes can
+      # be poisoned by mixed native/container ownership on self-hosted runners.
+      CARGO_HOME: /mnt/ci-scratch/cargo-home/${{ github.run_id }}-${{ github.run_attempt }}
       SCCACHE_DIR: /mnt/ci-cache/sccache
       SCCACHE_CACHE_SIZE: 60G
       RUSTC_WRAPPER: /usr/local/cargo/bin/sccache
@@ -304,18 +785,19 @@ jobs:
             --entrypoint /bin/bash \
             -v "$TMPDIR:/tmpdir" \
             -v "$CARGO_TARGET_DIR:/target" \
+            -v "$CARGO_HOME:/cargo-home" \
             em-ci-rust:1.95 \
-            -c 'find /tmpdir /target -mindepth 1 -delete 2>/dev/null || true' || true
-          rmdir "${TMPDIR}" "${CARGO_TARGET_DIR}" 2>/dev/null || true
+            -c 'find /tmpdir /target /cargo-home -mindepth 1 -delete 2>/dev/null || true' || true
+          rmdir "${TMPDIR}" "${CARGO_TARGET_DIR}" "${CARGO_HOME}" 2>/dev/null || true
           df -h / /mnt/docker /mnt/actions /mnt/ci-scratch /mnt/ci-cache /mnt/ci-artifacts || true
 
   rust-small-github:
     name: Rust Small on GitHub Hosted
     needs: route-rust-small
-    if: needs.route-rust-small.outputs.target == 'github'
+    if: needs.route-rust-small.outputs.target == 'github' && needs.route-rust-small.outputs.fallback_allowed == 'true'
 
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v5
@@ -328,66 +810,205 @@ jobs:
           toolchain: 1.95.0
           components: rustfmt, clippy
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: rust-small-github
+
       - name: Rust small lane
+        run: bash scripts/rust-small-gate.sh
+
+  runner-capacity-exhausted:
+    name: Runner Capacity / Fallback Policy
+    needs: route-rust-small
+    if: needs.route-rust-small.outputs.target == 'github' && needs.route-rust-small.outputs.fallback_allowed != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail with explicit routing policy message
+        run: |
+          echo "Self-hosted routing failed or no idle runner was available."
+          echo "target_reason=${{ needs.route-rust-small.outputs.target_reason }}"
+          echo "GitHub-hosted fallback applies to workflow_dispatch and merge_group only."
+          echo "Expensive Rust lanes no longer run on pull_request events; qualification happens in the merge queue."
+          exit 1
+
+  supported-proof:
+    name: Supported Proof (fmt + clippy + tests) / ${{ matrix.part }}
+    needs: [detect-rust-paths, route-rust-small]
+    if: >-
+      needs.detect-rust-paths.outputs.rust_needed == 'true' &&
+      needs.route-rust-small.result == 'success' &&
+      (github.event_name == 'workflow_dispatch' ||
+       github.event_name == 'merge_group')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # `just ci-supported` split into parallel parts. Rust Small Result needs
+    # the whole matrix: one failed, cancelled or missing part fails it.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [checks, tests-tool, tests-core, tests-features]
+    # This job has a standard four-core runner to itself. The local default in
+    # scripts/ci-supported.sh stays at two for shared development machines.
+    env:
+      CARGO_BUILD_JOBS: "4"
+      RUST_TEST_THREADS: "4"
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          fetch-depth: 2
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+          components: rustfmt, clippy
+      - name: Install just
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: supported-proof
+          key: ${{ matrix.part }}
+      # Prepare the locked native dependency cache online; generated consumers
+      # retain their offline metadata/build/test commands and independent oracles.
+      - name: Prepare locked native dependencies online for Supported Proof consumers
+        timeout-minutes: 5
+        shell: bash
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import pathlib
+          import subprocess
+          import sys
 
-          rustc --version
-          cargo --version
+          lock = pathlib.Path("Cargo.lock")
+          before = hashlib.sha256(lock.read_bytes()).hexdigest()
+          print(f"dependency_preparation_lock_before_sha256={before}", flush=True)
+          status = subprocess.run(
+              ["cargo", "fetch", "--locked", "--target", "host-tuple"], check=False
+          ).returncode
+          print(f"dependency_preparation_fetch_status={status}", flush=True)
+          try:
+              after = hashlib.sha256(lock.read_bytes()).hexdigest()
+          except OSError as error:
+              print(f"Dependency preparation could not read Cargo.lock afterward: {error}", file=sys.stderr)
+              raise SystemExit(status or 1)
+          print(f"dependency_preparation_lock_after_sha256={after}", flush=True)
+          if before != after:
+              print("Dependency preparation changed Cargo.lock bytes.", file=sys.stderr)
+              status = status or 1
+          raise SystemExit(status)
+          PY
 
-          if [ -f Cargo.toml ]; then
-            cargo fetch --locked
-            cargo check --workspace --locked
-          else
-            echo "No Cargo.toml found; infra smoke only."
-          fi
+      - name: Qualify generated LR diagnostics with GLR enabled
+        if: matrix.part == 'checks'
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/lib/required-test-output.sh
+
+          run_required_glr_test() {
+            local label="$1"
+            shift
+            local output status
+            printf '==> %s\n' "$label"
+            if output=$("$@" 2>&1); then
+              printf '%s\n' "$output"
+            else
+              status=$?
+              printf '%s\n' "$output"
+              return "$status"
+            fi
+            required_test_output "$output" "$label"
+          }
+
+          # #1240: default supported proof does not select the GLR profile.
+          run_required_glr_test 'generated LR diagnostic parity (pure-rust,glr)' \
+            cargo test --locked -p adze --no-default-features --features pure-rust,glr \
+            --test generated_lr_diagnostic_parity -- --nocapture
+          run_required_glr_test 'native LR diagnostic views (pure-rust,glr)' \
+            cargo test --locked -p adze --no-default-features --features pure-rust,glr \
+            --lib __private::tests::test_lr_diagnostic_views_report_end_of_input_where_the_parser_did \
+            -- --exact --nocapture
+          run_required_glr_test 'token named end of input (pure-rust,glr)' \
+            cargo test --locked -p adze --no-default-features --features pure-rust,glr \
+            --lib __private::tests::test_lr_diagnostic_views_keep_a_token_named_end_of_input_apart_from_the_end \
+            -- --exact --nocapture
+          # #1251/#1252: these real streaming EOF regressions need GLR.
+          run_required_glr_test 'generated streaming physical EOF (pure-rust,glr)' \
+            cargo test --locked -p adze --no-default-features --features pure-rust,glr \
+            --test generated_streaming_extra_eof -- --nocapture
+          # #1211: exercise actual LR cycles and deep EOF lifecycle with GLR enabled.
+          run_required_glr_test 'native LR work-budget and lifecycle (pure-rust,glr)' \
+            cargo test --locked -p adze --no-default-features --features pure-rust,glr \
+            --lib pure_parser::work_budget_tests:: -- --nocapture
+      - name: Qualify the config-dsl edit journey for affected queue changes
+        if: github.event_name == 'merge_group' && matrix.part == 'checks'
+        timeout-minutes: 10
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          EXPECTED_HEAD: ${{ github.event.merge_group.head_sha }}
+        run: bash scripts/check-config-edit-journey.sh
+
+      # The API records are generated files. Two pull requests can merge cleanly
+      # and still leave them out of date, so compare the combined result.
+      - name: Compare the public API records
+        if: matrix.part == 'checks'
+        timeout-minutes: 10
+        run: |
+          rustup toolchain install nightly-2026-11-12 --profile minimal --no-self-update
+          just check-api check-api-inventory
+
+      - name: Run supported proof (fmt + clippy + tests on 7 core crates)
+        env:
+          SUPPORTED_PROOF_PART: ${{ matrix.part }}
+        run: just ci-supported
 
   rust-small-result:
     name: Rust Small Result
     needs:
+      - detect-rust-paths
       - route-rust-small
+      - pr-admission
+      - rust-small-cpx42
       - rust-small-cx43
+      - rust-small-cx33
       - rust-small-cx53
       - rust-small-github
+      - supported-proof
+    # Always evaluate (#995): a skipped required check satisfies branch
+    # protection, so cancelled/failed/skipped prerequisites must reach
+    # the evaluator and fail there instead of skipping this job.
     if: >-
       always() &&
-      (
-        github.event_name == 'workflow_dispatch' ||
-        github.event_name == 'merge_group' ||
-        (
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository
-        )
-      )
+      (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
-
     steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          fetch-depth: 1
+      # Two-tier meaning: on pull_request this is the cheap admission
+      # signal (formatting clean); on merge_group/workflow_dispatch it
+      # verifies the selected lane plus supported proof. The evaluator
+      # enforces the #995 truth table; only an explicit validated
+      # no-work decision may pass without selected proof.
       - name: Check selected lane
-        run: |
-          set -euo pipefail
-
-          target="${{ needs.route-rust-small.outputs.target }}"
-          cx43="${{ needs.rust-small-cx43.result }}"
-          cx53="${{ needs.rust-small-cx53.result }}"
-          gh="${{ needs.rust-small-github.result }}"
-
-          echo "target=${target}"
-          echo "cx43=${cx43}"
-          echo "cx53=${cx53}"
-          echo "github=${gh}"
-
-          case "$target" in
-            cx43)
-              test "$cx43" = "success"
-              ;;
-            cx53)
-              test "$cx53" = "success"
-              ;;
-            github)
-              test "$gh" = "success"
-              ;;
-            *)
-              echo "unknown target: $target"
-              exit 1
-              ;;
-          esac
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DETECT_RESULT: ${{ needs.detect-rust-paths.result }}
+          RUST_NEEDED: ${{ needs.detect-rust-paths.outputs.rust_needed }}
+          DETECT_REASON: ${{ needs.detect-rust-paths.outputs.reason }}
+          ROUTE_RESULT: ${{ needs.route-rust-small.result }}
+          TARGET: ${{ needs.route-rust-small.outputs.target }}
+          TARGET_REASON: ${{ needs.route-rust-small.outputs.target_reason }}
+          FALLBACK_ALLOWED: ${{ needs.route-rust-small.outputs.fallback_allowed }}
+          SUPPORTED_RESULT: ${{ needs.supported-proof.result }}
+          CPX42_RESULT: ${{ needs.rust-small-cpx42.result }}
+          CX43_RESULT: ${{ needs.rust-small-cx43.result }}
+          CX33_RESULT: ${{ needs.rust-small-cx33.result }}
+          CX53_RESULT: ${{ needs.rust-small-cx53.result }}
+          GITHUB_RESULT: ${{ needs.rust-small-github.result }}
+          PR_ADMISSION_RESULT: ${{ needs.pr-admission.result }}
+        run: python3 scripts/evaluate-required-result.py rust

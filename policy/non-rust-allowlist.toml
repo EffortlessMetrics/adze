@@ -21,6 +21,15 @@ schema_version = "1.0"
 
 # CI / GitHub configuration
 [[allow]]
+glob = ".github/lsan-suppressions.txt"
+kind = "tooling_artifact"
+owner = "core/build"
+surface = "tooling"
+classification = "tooling"
+reason = "Leak suppressions read by the nightly Sanitizers job."
+covered_by = ["ci.yml"]
+
+[[allow]]
 glob = ".github/**/*.yml"
 kind = "ci_declarative"
 owner = "release/ci"
@@ -39,6 +48,26 @@ reason = "Issue/PR templates and CODEOWNERS-adjacent docs."
 covered_by = ["manual review"]
 
 # Top-level repo configuration
+# Reviewed 2026-12-15 for repository evidence and byte-preserving checkouts.
+[[allow]]
+glob = "{.gitattributes,runtime/tests/.gitattributes}"
+kind = "git_config"
+owner = "core/build"
+surface = "build"
+classification = "config"
+reason = "Git reads these rules to preserve line endings and the original bytes of replay inputs."
+covered_by = ["git check-attr text eol -- .allow/imports/spec-system-init-preview.txt runtime/tests/corpus_1071/03_whitespace.txt"]
+
+[[allow]]
+path = ".allow/imports/spec-system-init-preview.txt"
+kind = "spec_system_preview"
+owner = "repo/governance"
+surface = "docs"
+classification = "generated"
+reason = "Retained stdout of the pinned spec-system initialization preview in an empty directory."
+generated_by = "cargo-allow init --profile spec-system --dry-run"
+covered_by = ["cargo-allow init --profile spec-system --dry-run"]
+
 [[allow]]
 glob = "*.toml"
 kind = "rust_config"
@@ -316,16 +345,6 @@ reason = "Criterion baselines for performance regression detection."
 covered_by = ["cargo bench", "cargo xtask compare-baseline"]
 
 [[allow]]
-glob = "clippy-report/**"
-kind = "tooling_artifact"
-owner = "core/build"
-surface = "tooling"
-classification = "generated"
-reason = "Clippy quarantine reports surfaced in CI."
-covered_by = ["clippy-quarantine-report.yml"]
-generated_by = "cargo clippy"
-
-[[allow]]
 glob = "dashboard-template/**"
 kind = "dashboard_assets"
 owner = "core/perf"
@@ -335,6 +354,19 @@ reason = "Static template files for the test result dashboard."
 covered_by = ["cargo xtask init-dashboard"]
 
 # Fixtures and corpora
+# Reviewed 2026-12-15 against the twelve original #1071 inputs.
+[[allow]]
+glob = """\
+runtime/tests/corpus_1071/{01_valid_expr.txt,02_empty.txt,03_whitespace.txt,\
+04_nul.txt,05_multibyte.txt,06_malformed.txt,07_repeated_mul.txt,08_trailing_nul.txt,\
+09_eof_partial.txt,10_ident.txt,11_invalid_bytes.bin,12_nested_parens.txt}"""
+kind = "fixture_input"
+owner = "runtime/reliability"
+surface = "fixtures"
+classification = "test"
+reason = "Persisted parser inputs include empty, whitespace, NUL and invalid UTF-8 bytes."
+covered_by = ["cargo test --locked -p adze --features pure-rust,glr,ts-compat,runtime-e2e --test corpus_replay_1071"]
+
 [[allow]]
 glob = "corpus/**"
 kind = "fixture_input"
@@ -435,15 +467,6 @@ reason = "Test-only example crate."
 covered_by = ["cargo test"]
 
 [[allow]]
-glob = "test-mini/**"
-kind = "fixture_input"
-owner = "core/test"
-surface = "fixtures"
-classification = "test"
-reason = "Minimal repro and debug captures."
-covered_by = ["cargo test"]
-
-[[allow]]
 glob = "repro-issue-74/**"
 kind = "fixture_input"
 owner = "core/test"
@@ -496,8 +519,7 @@ kind = "language_fixture"
 owner = "grammar/fixtures"
 surface = "fixtures"
 classification = "test"
-retired = true
-reason = "Go fixture inputs (grammars/go is registered; entry kept ready for committed fixtures)."
+reason = "Go fixture inputs for grammars/go, and the program that prints the tree Go's own parser builds for them."
 covered_by = ["cargo test", "cargo xtask test-grammars"]
 
 [[allow]]
@@ -593,8 +615,8 @@ kind = "shell_tooling"
 owner = "core/playground"
 surface = "tooling"
 classification = "tooling"
-reason = "WASM demo build scripts for the runtime crate."
-covered_by = ["wasm-pack build"]
+reason = "Check the runtime build or invoke the checkout's arithmetic demo."
+covered_by = ["python3 -B scripts/test_wasm_entry_points.py", "bash runtime/build-wasm.sh", "runtime/build-wasm-demo.sh"]
 
 [[allow]]
 glob = "runtime/wasm-demo/**/*.html"
@@ -602,8 +624,8 @@ kind = "web_demo"
 owner = "core/playground"
 surface = "demo"
 classification = "production"
-reason = "WASM demo HTML harness."
-covered_by = ["wasm-pack build", "manual review"]
+reason = "Point the former runtime demo URL to the maintained arithmetic playground."
+covered_by = ["manual review"]
 
 # Cucumber / BDD specs
 [[allow]]
@@ -633,7 +655,7 @@ owner = "core/playground"
 surface = "demo"
 classification = "production"
 reason = "WebAssembly demo with HTML/JS/CSS assets."
-covered_by = ["wasm-pack build", "manual review"]
+covered_by = ["wasm-demo/build.sh", "wasm-demo/check.html", "manual review"]
 
 [[allow]]
 glob = "playground/**"
@@ -642,7 +664,7 @@ owner = "core/playground"
 surface = "demo"
 classification = "production"
 reason = "Interactive grammar playground."
-covered_by = ["cargo build -p playground"]
+covered_by = ["cargo test --locked -p adze-playground", "manual browser review"]
 
 # Misc
 [[allow]]
@@ -691,14 +713,25 @@ classification = "config"
 reason = "Codecov coverage upload configuration."
 covered_by = ["release/ci pipelines"]
 
+# Conformance comparator and retained receipts (#977)
 [[allow]]
-glob = ".clippy-quarantine"
-kind = "tooling_artifact"
-owner = "core/build"
+glob = "conformance/comparator/**"
+kind = "conformance_comparator"
+owner = "conformance"
 surface = "tooling"
-classification = "tooling"
-reason = "Clippy quarantine list consumed by clippy-quarantine-report.yml."
-covered_by = ["clippy-quarantine-report.yml"]
+classification = "test"
+reason = "Pure-stdlib Python denominator-complete Rust/Python conformance comparator and its unittest suite (#977); components are inputs, not vendored."
+covered_by = ["python -m compileall conformance/comparator", "python -m unittest discover -s conformance/comparator/tests -v"]
+
+[[allow]]
+glob = "conformance/receipts/**"
+kind = "conformance_receipt"
+owner = "conformance"
+surface = "tooling"
+classification = "generated"
+generated_by = "python conformance/comparator/comparator.py"
+reason = "Retained deterministic conformance receipt (JSON + Markdown projection) proving denominator-complete Rust/Python agreement (#977)."
+covered_by = ["python -m unittest discover -s conformance/comparator/tests -v", "python conformance/comparator/comparator.py --corpus <corpus.json> --pyref <python-reference-checkout> --rust-checkout <rust-driver-checkout> --out-dir conformance/receipts/cfg.nullable_first_follow.v1"]
 
 [[allow]]
 glob = "*.md.ISSUES_DOCUMENTED"
@@ -709,3 +742,21 @@ classification = "docs"
 retired = true
 reason = "Legacy migration audit; preserved verbatim for historical record."
 covered_by = ["manual review"]
+
+[[allow]]
+glob = "conformance/**/*.json"
+kind = "conformance_corpus"
+owner = "conformance"
+surface = "fixtures"
+classification = "test"
+reason = "Engine-neutral conformance corpus and JSON schemas for ADZE-SPEC-0019 (cfg.nullable_first_follow.v1); expectations are hand-reasoned contract data, not generated output."
+covered_by = ["cargo test -p adze-glr-core --test conformance_corpus_contract"]
+# Independent Python conformance reference (#975, SPEC-0019)
+[[allow]]
+glob = "reference/python/**"
+kind = "python_reference"
+owner = "conformance"
+surface = "test"
+classification = "test"
+reason = "Permanent independent pure-Python (stdlib-only) reference and bounded observer for cfg.nullable_first_follow.v1 under SPEC-0019 (#975). Not admitted through the generic **/*.py fixture entry."
+covered_by = ["python -m compileall reference/python", "python -m unittest discover -s reference/python/tests"]

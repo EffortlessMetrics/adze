@@ -74,25 +74,33 @@
 //!
 //! ## Validation Contract
 //!
-//! The `count_conflicts()` function validates these invariants via debug assertions:
-//!
-//! - State count matches action table length
-//! - All state and symbol indices are within bounds
-//! - Symbol metadata is available for referenced symbols
-//!
-//! These assertions catch table generation bugs during testing while
-//! having zero runtime cost in release builds.
+//! See [`crate::conflict_inspection::count_conflicts`] for
+//! the subset of structural invariants checked in debug builds.
 //!
 //! # Examples
 //!
-//! ```ignore
-//! use adze_glr_core::conflict_inspection::count_conflicts;
+//! Without a precedence or associativity rule, `n+n+n` has two possible
+//! groupings. The parser can shift the next plus or reduce the first sum.
 //!
-//! let grammar = load_ambiguous_grammar();
-//! let summary = count_conflicts(&grammar.parse_table);
+//! ```
+//! use adze_glr_core::{FirstFollowSets, build_lr1_automaton};
+//! use adze_glr_core::conflict_inspection::count_conflicts;
+//! use adze_ir::builder::GrammarBuilder;
+//!
+//! let grammar = GrammarBuilder::new("sum")
+//!     .token("n", "n")
+//!     .token("+", "+")
+//!     .rule("expr", vec!["expr", "+", "expr"])
+//!     .rule("expr", vec!["n"])
+//!     .start("expr")
+//!     .build();
+//! let sets = FirstFollowSets::compute(&grammar)?;
+//! let table = build_lr1_automaton(&grammar, &sets)?;
+//! let summary = count_conflicts(&table);
 //!
 //! assert_eq!(summary.shift_reduce, 1);
 //! assert_eq!(summary.reduce_reduce, 0);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 use crate::{Action, ParseTable, StateId};
@@ -133,7 +141,8 @@ pub struct ConflictDetail {
     /// All possible actions at this conflict point
     pub actions: Vec<Action>,
 
-    /// Action priorities (for GLR ordering)
+    /// Dynamic precedence of each entry in `actions`: the reduced rule's value
+    /// for a reduction, 0 for any other action.
     pub priorities: Vec<i32>,
 }
 
@@ -160,7 +169,11 @@ pub fn cell_has_conflict(actions: &[Action]) -> bool {
     effective_actions(actions).len() > 1
 }
 
-fn effective_actions(actions: &[Action]) -> Vec<Action> {
+/// Flatten `Action::Fork` wrappers into the leaf actions used for GLR branching.
+///
+/// Duplicate leaf actions are removed while preserving first-seen order.
+#[must_use]
+pub fn effective_actions(actions: &[Action]) -> Vec<Action> {
     let mut flattened = Vec::new();
     collect_effective_actions(actions, &mut flattened);
     flattened
@@ -196,25 +209,36 @@ pub fn action_branch_count(action: &Action) -> usize {
 /// This function scans the entire action table and identifies
 /// all conflicted cells (GLR conflicts).
 ///
-/// # Invariant Validation
+/// # Panics
 ///
-/// This function validates ParseTable invariants via debug assertions:
-/// - State count matches action table length
-/// - All symbol indices are valid
-/// - Symbol metadata is properly sized
-///
-/// These checks have zero cost in release builds but catch bugs during testing.
+/// With debug assertions enabled, this panics if the action table is empty,
+/// its length differs from the state count, or a row is wider than a nonempty
+/// `index_to_symbol` mapping.
 ///
 /// # Examples
 ///
-/// ```ignore
+/// Both `name` and `label` can reduce the same token at end of input.
+///
+/// ```
+/// use adze_glr_core::{FirstFollowSets, build_lr1_automaton};
 /// use adze_glr_core::conflict_inspection::count_conflicts;
+/// use adze_ir::builder::GrammarBuilder;
 ///
-/// let grammar = load_ambiguous_grammar();
-/// let summary = count_conflicts(&grammar.parse_table);
+/// let grammar = GrammarBuilder::new("ambiguous_word")
+///     .token("word", "[a-z]+")
+///     .rule("root", vec!["name"])
+///     .rule("root", vec!["label"])
+///     .rule("name", vec!["word"])
+///     .rule("label", vec!["word"])
+///     .start("root")
+///     .build();
+/// let sets = FirstFollowSets::compute(&grammar)?;
+/// let table = build_lr1_automaton(&grammar, &sets)?;
+/// let summary = count_conflicts(&table);
 ///
-/// assert_eq!(summary.shift_reduce, 1);
-/// assert_eq!(summary.reduce_reduce, 0);
+/// assert_eq!(summary.shift_reduce, 0);
+/// assert_eq!(summary.reduce_reduce, 1);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn count_conflicts(table: &ParseTable) -> ConflictSummary {
     // Validate ParseTable invariants (debug builds only)
@@ -296,10 +320,16 @@ pub fn count_conflicts(table: &ParseTable) -> ConflictSummary {
                     }
                 }
 
-                // Compute priorities (placeholder - would come from precedence/associativity)
                 let priorities = effective_actions
                     .iter()
-                    .map(|_action| 0i32) // Default priority
+                    .map(|action| match action {
+                        Action::Reduce(rule) => table
+                            .dynamic_prec_by_rule
+                            .get(rule.0 as usize)
+                            .copied()
+                            .map_or(0, i32::from),
+                        _ => 0,
+                    })
                     .collect();
 
                 // Store detailed info
@@ -576,6 +606,20 @@ mod tests {
             vec![Action::Shift(StateId(1)), Action::Reduce(RuleId(0))]
         );
         assert_eq!(summary.conflict_details[0].priorities.len(), 2);
+    }
+
+    #[test]
+    fn test_conflict_priorities_are_dynamic_precedences() {
+        let mut table = create_test_table(vec![vec![vec![
+            Action::Shift(StateId(1)),
+            Action::Reduce(RuleId(0)),
+            Action::Reduce(RuleId(1)),
+        ]]]);
+        table.dynamic_prec_by_rule = vec![4, -2];
+
+        let summary = count_conflicts(&table);
+
+        assert_eq!(summary.conflict_details[0].priorities, [0, 4, -2]);
     }
 
     #[test]

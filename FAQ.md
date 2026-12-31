@@ -1,12 +1,12 @@
 # Frequently Asked Questions
 
-> **Doc status:** reviewed against the 0.8.x release line.
+> **Doc status:** for the development checkout, not a published release.
 > If something here disagrees with the repo, treat the repo as truth
 > and log it in [`docs/status/FRICTION_LOG.md`](./docs/status/FRICTION_LOG.md).
 
 Common questions about adze, answered concisely.
 
-**Can't find your question?** Ask in [GitHub Discussions](https://github.com/EffortlessMetrics/adze/discussions) or [open an issue](https://github.com/EffortlessMetrics/adze/issues).
+**Can't find your question?** Search [public Adze issues](https://github.com/EffortlessMetrics/adze/issues) or follow the [support guide](./SUPPORT.md).
 
 ---
 
@@ -14,293 +14,205 @@ Common questions about adze, answered concisely.
 
 ### What is adze?
 
-adze is a parser generator for Rust that lets you define grammars using Rust types and attributes. It generates efficient parsers at compile time.
+If you need parsed input as Rust values, describe the grammar with Rust types
+and attributes. Adze generates a parser for that grammar at build time.
 
-**Think**: "Tree-sitter meets Rust macros"
+### What is stable today?
 
-### Why use adze instead of tree-sitter?
+The stable front door is generated pure-Rust parsing into typed Rust values for
+the shapes covered in `docs/status/SUPPORT_TIERS.md`.
 
-| Feature | adze | tree-sitter |
-|---------|-------------|-------------|
-| **Language** | Pure Rust | C with bindings |
-| **Grammar Definition** | Rust types + attributes | JavaScript DSL |
-| **Type Safety** | Compile-time typed AST | Runtime navigation |
-| **WASM Support** | ✅ First-class | ⚠️ Requires binding work |
-| **GLR Parsing** | ✅ Built-in | ❌ LR only |
-| **Incremental Parsing** | 🚧 Experimental | ✅ Mature |
-| **Editor Integration** | 🚧 Coming | ✅ Extensive |
+**Stable or release-readable slices**:
+- Core generated parser path: use the default generated `grammar::parse()`.
+- Type-safe AST extraction: stable for the documented generated-parser contract.
+- Pure-Rust parser table serialization: stable for the support-tier row.
 
-**Use adze if**: You want type-safe parsing in pure Rust, need WASM support, or want to handle ambiguous grammars.
+**Developing slices**:
+- GLR conflict routing: stabilizing for covered conflict classes.
+- Diagnostics, `AdzeDocument`, Tree-sitter-shaped output, query compatibility,
+  CLI projections, WASM, and broader editor integrations: follow their support
+  tiers and known gaps.
 
-**Use tree-sitter if**: You need mature editor integration or battle-tested incremental parsing today.
-
-### Is adze production-ready?
-
-**v0.8.x**: Macro-based grammar generation is production-ready on the current release line.
-- Core parsing (LR): stable, enabled by default
-- GLR parsing: available via `features = ["glr"]`
-- Type-safe ASTs: Working
-- WASM support: Ready
-
-**Not yet ready**:
-- Incremental parsing (experimental)
-- Full query system (in progress)
-- Editor plugins (future)
-
-**Recommendation**: Great for new projects, CLI tools, and WASM apps. See [ROADMAP.md](./ROADMAP.md) for current status.
+**Recommendation**: Use Adze for Rust-native generated parsers and tooling
+experiments that match the support-tier proof. See [ROADMAP.md](./ROADMAP.md)
+and `docs/status/SUPPORT_TIERS.md` for current status.
 
 ### What does GLR mean? Do I need it?
 
-**GLR** = Generalized LR parsing. It handles ambiguous grammars by exploring multiple parse paths simultaneously.
-
-**You need it if**:
-- Your grammar has inherent ambiguity (e.g., C++ templates)
-- You want the parser to find all possible interpretations
-- You're parsing natural language or DSLs with flexibility
-
-**You don't need it if**:
-- Your grammar is unambiguous (most programming languages)
-- Standard LR parsing works fine
-
-adze supports both — LR is the default; enable GLR with `features = ["glr"]` in your `Cargo.toml`.
+GLR (Generalized LR) can follow multiple parse paths when the parser encounters
+a conflict. Start with the default generated parser. If it reports a conflict,
+check whether the grammar needs clearer rules or precedence before enabling
+the `glr` feature. See the [support tiers](./docs/status/SUPPORT_TIERS.md)
+for the covered conflict shapes.
 
 ---
 
 ## Getting Started
 
-### How do I install adze?
+### How do I use Adze from a checkout?
 
-Add to your `Cargo.toml`:
+Use Rust 1.95.0 or newer. In a library next to an `adze-swarm` checkout,
+keep the `[package]` section and add these tables to `Cargo.toml`. Merge
+them with existing tables if necessary.
 
 ```toml
 [dependencies]
-adze = "0.8"
+adze = { path = "../adze-swarm/runtime", default-features = false }
 
 [build-dependencies]
-adze-tool = "0.8"
+adze-tool = { path = "../adze-swarm/tool" }
+
+[features]
+default = ["pure-rust"]
+pure-rust = ["adze/pure-rust"]
 ```
 
-See [QUICK_START.md](./QUICK_START.md) for a 5-minute tutorial.
+The local `pure-rust` feature tells the build script which parser to
+generate. It also enables the corresponding runtime feature. Adjust the
+paths if the checkout is elsewhere. Add the
+[build script](./docs/tutorials/getting-started.md#installation) to generate
+a parser from `src/lib.rs`.
 
 ### Where are the examples?
 
-- **Quick Start**: [QUICK_START.md](./QUICK_START.md) - 5-minute calculator
-- **Full Examples**: [example/src/](./example/src/) - arithmetic, JSON, more
-- **Tutorial**: [docs/tutorials/getting-started.md](./docs/tutorials/getting-started.md)
+- [Build a calculator with the CLI](./docs/tutorials/quickstart-10-minutes.md)
+- [Add a grammar to a Rust crate](./docs/tutorials/getting-started.md)
+- [Browse runnable recipes](./docs/reference/parser-cookbook.md)
 
 ### What's the smallest example?
 
-```rust
-#[adze::grammar("tiny")]
-mod grammar {
-    #[adze::language]
-    pub struct Number {
-        #[adze::leaf(pattern = r"\d+")]
-        value: String,
-    }
-}
-
-fn main() {
-    let result = grammar::parse("42");
-    println!("{:?}", result);
-}
-```
-
-Don't forget `build.rs`:
-```rust
-fn main() {
-    adze_tool::build_parsers(&std::path::PathBuf::from("src/main.rs"));
-}
-```
-
----
+The [number parser](./docs/tutorials/getting-started.md#create-a-simple-grammar)
+has one module, one `Program` struct marked `#[adze::language]` and one
+`String` field. Run `cargo test --lib` in the library. Its test checks that
+`grammar::parse("42")` returns a program whose `number` field is `"42"`.
 
 ## Grammar Definition
 
+### How many types need `#[adze::language]`?
+
+Exactly one per grammar module. Choose the value that represents the whole
+input. Other types in the module describe its parts. In the
+[service list](./docs/tutorials/getting-started.md#parse-a-list-of-services),
+`Services` is the root and `Service` describes one item.
+
 ### How do I handle whitespace?
 
-Mark it as `#[adze::extra]`:
-
-```rust
-#[adze::extra]
-struct Whitespace {
-    #[adze::leaf(pattern = r"\s")]
-    _ws: (),
-}
-```
-
-This tells the parser to skip whitespace anywhere.
+Mark a whitespace type with `#[adze::extra]` inside the grammar module.
+The [service list](./docs/tutorials/getting-started.md#parse-a-list-of-services)
+uses `r"\s+"` so `api:80` and `api : 80` have the same typed value.
 
 ### How do I set operator precedence?
 
-Use `#[adze::prec_left(N)]` where higher N = tighter binding:
-
-```rust
-#[adze::prec_left(1)]  // Lowest precedence
-Add(Box<Expr>, #[leaf(text = "+")] (), Box<Expr>),
-
-#[adze::prec_left(2)]  // Higher precedence
-Mul(Box<Expr>, #[leaf(text = "*")] (), Box<Expr>),
-```
-
-This makes `2 + 3 * 4` parse as `2 + (3 * 4)`.
+The [arithmetic recipe](./docs/reference/parser-cookbook.md#arithmetic-with-precedence)
+uses `#[adze::prec_left(1)]` on addition and `#[adze::prec_left(2)]` on
+multiplication. A higher value binds more tightly. The parser groups
+`2 + 3 * 4` as `2 + (3 * 4)`. For a right-associative operator, see the
+[power grammar](./example/src/right_associative_power.rs).
 
 ### How do I handle optional elements?
 
-Use `Option<T>`:
-
-```rust
-pub struct FunctionCall {
-    name: String,
-    args: Option<Arguments>,  // Optional arguments
-}
-```
+Use `Option<T>`. In the [retry policy](./samples/config-dsl/src/lib.rs),
+`Option<Timeout>` groups an entire optional clause. The parser distinguishes
+no timeout from a timeout of zero seconds.
 
 ### How do I handle repetition (lists)?
 
-Use `Vec<T>`:
-
-```rust
-pub struct ArgumentList {
-    #[adze::repeat]
-    #[adze::delimited(#[leaf(text = ",")] ())]
-    args: Vec<Expression>,
-}
-```
+For a non-empty, comma-separated list, put `#[adze::repeat(non_empty = true)]`
+and `#[adze::delimited(#[adze::leaf(text = ",")] ())]` on a `Vec<T>` field.
+See [repetition and optionals](./docs/reference/grammar-examples.md#repetition-and-optionals).
 
 ### Can I transform matched text?
 
-Yes! Use the `transform` parameter:
-
-```rust
-Number(
-    #[adze::leaf(
-        pattern = r"\d+",
-        transform = |s| s.parse::<i32>().unwrap()
-    )]
-    i32
-)
-```
+Use `transform` to copy or map a value that cannot fail. When parsing a
+number, use `try_transform = |s| s.parse::<u16>()` in `#[adze::leaf(...)]`.
+An oversized value produces a [conversion diagnostic](./docs/reference/parser-cookbook.md#fallible-numeric-conversion)
+with a byte span.
 
 ### How do I handle comments?
 
-Mark them as `#[adze::extra]`:
-
-```rust
-#[adze::extra]
-struct Comment {
-    #[adze::leaf(pattern = r"//[^\n]*")]
-    _comment: (),
-}
-```
-
----
+In the [retry policy grammar](./samples/config-dsl/src/lib.rs), the `Comment`
+extra uses `r"#[^\r\n]*"`. It consumes the `#` and the rest of the line.
+The whitespace extra handles the line break.
 
 ## Build and Compilation
 
 ### Why does my build take so long?
 
-The first build generates the parser, which can take time. Subsequent builds are fast (parser is cached).
-
-**Tips**:
-- Use `cargo build --release` only when needed
-- The parser generation happens in `build.rs`, not at runtime
+The first build compiles the dependencies and runs parser generation in
+`build.rs`. Use `cargo test --lib` for the edit cycle. Measure runtime
+performance separately with a release build.
 
 ### Where are the generated files?
 
-Set `ADZE_EMIT_ARTIFACTS=true` to see generated files:
+To inspect the pure Rust parser and its metadata in a debug build, run
+these commands in the example library on a Unix shell.
 
 ```bash
 ADZE_EMIT_ARTIFACTS=true cargo build
-ls target/debug/build/*/out/
+find "target/debug/build" -path '*/out/grammar_*/*'
 ```
 
-You'll see:
-- `grammar.json` - Tree-sitter grammar
-- `parser.c` - Generated parser (if using C backend)
-- Parse tables (if using pure-Rust backend)
+Each grammar has a directory under the crate's build output. For the service
+list, look for `grammar_services/parser_services.rs`, `grammar.ir.json` and
+`NODE_TYPES.json`. If you configured a different Cargo target directory, use
+its debug build directory.
 
 ### How do I debug grammar issues?
 
-1. **Enable artifact emission**:
-   ```bash
-   ADZE_EMIT_ARTIFACTS=true cargo build
-   ```
+Read the first generation error. A duplicate language root points to two
+types in the same module. A rejected lexer pattern identifies the failing
+token. Fix that declaration and run `cargo test --lib` again. See
+[lexer generation errors](./docs/reference/diagnostics-and-recovery.md#lexer-errors-during-generation)
+for supported alternatives.
 
-2. **Check generated grammar**:
-   ```bash
-   cat target/debug/build/*/out/grammar.json
-   ```
+### The build warns about a conflict
 
-3. **Look for conflicts**: Build output shows shift/reduce conflicts
+The build continues, but without the `glr` feature the parser follows one rule
+there and can reject valid input. Run `adze stats src/lib.rs` to list every
+conflict. Then [rewrite the rules or add a level](./docs/how-to/handle-precedence.md#find-conflicts)
+and check the exact tree. For intentional ambiguity, consult the
+[support tiers](./docs/status/SUPPORT_TIERS.md) before enabling `glr`.
 
-4. **Use tests**: Write tests for grammar rules individually
+### Why is my keyword read as a name?
 
-### Build fails with "conflict detected"
-
-Your grammar has ambiguity. Solutions:
-
-1. **Add precedence**: Use `#[prec_left]` or `#[prec_right]`
-2. **Restructure grammar**: Make it unambiguous
-3. **Use GLR**: adze handles conflicts automatically via GLR
+When a keyword and an identifier match the same text with equal lexical
+priority, the token that comes first in the grammar wins. A longer match always
+wins. Give the keyword a type of its own at the top of the module,
+above every type that uses the identifier. See [fixed tokens and identifiers](./docs/reference/parser-cookbook.md#fixed-tokens-and-identifiers).
 
 ### How do I see what the parser is doing?
 
-Enable logging:
-
-```bash
-RUST_LOG=debug cargo run
-```
-
-Or use the parse tree visitor.
-
----
+Start with `parse_document`. Inspect the outcome and diagnostics, then the
+tree and byte ranges. The [document tooling recipe](./docs/reference/parser-cookbook.md#document-tooling-path)
+shows how to get several views of one parse.
 
 ## Features and Capabilities
 
-### Does adze support error recovery?
+### How do I handle malformed input?
 
-✅ Yes! The parser handles malformed input gracefully:
+Use `grammar::parse(input)` when you need a typed Rust value. It returns an
+error for malformed input, including input for which recovery succeeds.
 
-```rust
-match grammar::parse("1 + ") {  // Incomplete expression
-    Ok(tree) => println!("Partial parse: {:?}", tree),
-    Err(e) => println!("Error: {}", e),
-}
+Use `grammar::parse_document(input)` when tooling needs diagnostics or a
+recovered document. See the [support tiers](./docs/status/SUPPORT_TIERS.md)
+for the covered recovery cases.
+
+### Can I build for WebAssembly?
+
+The checkout has an advisory compile check for the WASM demo. From the
+repository root, install the target once for the checkout's toolchain, then run:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo check --manifest-path wasm-demo/Cargo.toml --target wasm32-unknown-unknown
 ```
 
-Error nodes are inserted for missing/unexpected tokens.
-
-### Can I use adze with WASM?
-
-✅ Yes! Pure-Rust backend has first-class WASM support:
-
-```toml
-[dependencies]
-adze = { version = "0.8", features = ["pure-rust"] }
-```
-
-Then compile to WASM:
-```bash
-cargo build --target wasm32-unknown-unknown
-```
+This checks compilation, not browser behavior. See the [support tiers](./docs/status/SUPPORT_TIERS.md).
 
 ### Does adze support external scanners?
 
-✅ Yes! For context-sensitive lexing (like Python indentation):
-
-```rust
-#[derive(Default)]
-struct IndentScanner;
-
-impl adze::ExternalScanner for IndentScanner {
-    fn scan(&mut self, lexer: &mut Lexer, valid: &[bool]) -> ScanResult {
-        // Custom scanning logic
-    }
-}
-```
-
-See [docs/](./docs/) for examples (Python grammar uses this).
+External scanners are experimental. See the [support tiers](./docs/status/SUPPORT_TIERS.md)
+for the tested cases and limits.
 
 ### What about incremental parsing?
 
@@ -308,37 +220,19 @@ Incremental parsing infrastructure exists but is experimental. See [ROADMAP.md](
 
 ### Can I query the parse tree?
 
-Basic tree navigation works now. Full query system (predicates, captures) is in progress.
+The `query` feature covers a documented subset, including named node patterns
+and captures. See [query support](./docs/reference/query-compatibility.md) for
+the supported patterns and limits.
 
 ---
 
 ## Performance
 
-### How fast is adze?
+### How do I measure my parser?
 
-**Status**: Baseline being established.
-
-Expected performance:
-- Comparable to tree-sitter-c for most grammars
-- Pure-Rust overhead is minimal
-- GLR has overhead only when grammar is ambiguous
-
-See [docs/archive/PERFORMANCE_BASELINE.md](./docs/archive/PERFORMANCE_BASELINE.md) for upcoming benchmarks.
-
-### How can I make my parser faster?
-
-**Grammar optimization**:
-- Minimize backtracking (use clear precedence)
-- Keep regexes simple
-- Avoid deep nesting in repetitions
-
-**Build optimization**:
-- Use `--release` for production
-- Profile with `cargo flamegraph`
-
-**Future**:
-- Incremental parsing for editors
-- Table compression for memory
+Measure parsing on representative inputs with a release build. Time parser
+generation separately from parsing so a slow build is not mistaken for slow
+parsing.
 
 ### Does adze support parallel parsing?
 
@@ -386,89 +280,18 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) for guidelines.
 
 ---
 
-## Comparison to Alternatives
-
-### adze vs nom
-
-| Feature | adze | nom |
-|---------|-------------|-----|
-| **Approach** | Declarative grammar | Combinator library |
-| **Generated Code** | Yes (build time) | No (runtime combinators) |
-| **Error Recovery** | Automatic | Manual |
-| **Performance** | Optimized tables | Depends on combinators |
-| **Learning Curve** | Moderate (grammars) | Moderate (combinators) |
-
-**Use nom if**: You need fine control, hand-written parsers, or no build step.
-**Use adze if**: You have a grammar, want error recovery, or need GLR.
-
-### adze vs pest
-
-| Feature | adze | pest |
-|---------|-------------|-----|
-| **Grammar Format** | Rust attributes | PEG syntax |
-| **Type Safety** | Compile-time AST | Runtime rule matching |
-| **Ambiguity** | GLR handles it | PEG doesn't support |
-| **Precedence** | Built-in | Manual |
-
-**Use pest if**: You like PEG grammars or want external grammar files.
-**Use adze if**: You want type-safe ASTs or need ambiguity support.
-
-### adze vs lalrpop
-
-| Feature | adze | lalrpop |
-|---------|-------------|---------|
-| **Grammar Format** | Rust attributes | LALR DSL |
-| **GLR Support** | Yes | No |
-| **Maturity** | New (beta) | Mature |
-| **WASM** | First-class | Requires work |
-
-**Use lalrpop if**: You need battle-tested LALR parsing.
-**Use adze if**: You need GLR, WASM, or prefer Rust-native grammars.
-
----
-
 ## Roadmap and Future
 
 ### What's on the roadmap?
 
 See [ROADMAP.md](./ROADMAP.md) for current status.
 
-### What about v1.0?
-
-See [ROADMAP.md](./ROADMAP.md) for current status.
-
-**v1.0 goals**:
-- API stability guarantees
-- Full editor plugin support
-- Production-grade incremental parsing
-- Comprehensive language support (50+ grammars)
-
-### Will adze replace tree-sitter?
-
-No. They serve different use cases:
-
-- **tree-sitter**: Mature, editor-focused, C-based, extensive ecosystem
-- **adze**: Pure-Rust, type-safe, GLR, WASM-first
-
-Think of adze as "tree-sitter for Rust-native projects" not a replacement.
-
-### Can I use both tree-sitter and adze?
-
-Yes! adze can:
-- Import tree-sitter grammars (via ts-bridge tool)
-- Generate tree-sitter compatible parsers
-- Interop with tree-sitter tooling
-
-See [tools/ts-bridge/](./tools/ts-bridge/) for the bridge tool.
-
 ---
 
 ## Still Have Questions?
 
-- **Check**: [GitHub Issues](https://github.com/EffortlessMetrics/adze/issues)
-- **Ask**: [GitHub Discussions](https://github.com/EffortlessMetrics/adze/discussions)
-- **Report Bugs**: [GitHub Issues](https://github.com/EffortlessMetrics/adze/issues)
+- [Search public Adze issues](https://github.com/EffortlessMetrics/adze/issues) before reporting a bug.
 - **Tutorial**: [docs/tutorials/getting-started.md](./docs/tutorials/getting-started.md)
 - **Examples**: [example/src/](./example/src/)
 
-**Can't find an answer?** Open a discussion - we'll add it to this FAQ!
+Before opening a new issue, check the [support guide](./SUPPORT.md).

@@ -156,27 +156,22 @@ impl<'a> ConflictVisualizer<'a> {
 
     /// Format a rule with a dot at the given position
     fn format_rule_with_dot(&self, rule_id: RuleId, position: usize) -> String {
-        // Find the rule by iterating through all rules
-        for rules in self.grammar.rules.values() {
-            for rule in rules {
-                if rule.production_id.0 == rule_id.0 {
-                    let mut result = format!("{} ->", self.symbol_name(rule.lhs));
+        if let Some(rule) = self.grammar.rule_by_id(rule_id) {
+            let mut result = format!("{} ->", self.symbol_name(rule.lhs));
 
-                    for (i, symbol) in rule.rhs.iter().enumerate() {
-                        if i == position {
-                            result.push_str(" •");
-                        }
-                        result.push(' ');
-                        result.push_str(&self.format_symbol(symbol));
-                    }
-
-                    if position >= rule.rhs.len() {
-                        result.push_str(" •");
-                    }
-
-                    return result;
+            for (i, symbol) in rule.rhs.iter().enumerate() {
+                if i == position {
+                    result.push_str(" •");
                 }
+                result.push(' ');
+                result.push_str(&self.format_symbol(symbol));
             }
+
+            if position >= rule.rhs.len() {
+                result.push_str(" •");
+            }
+
+            return result;
         }
 
         format!("Rule {}", rule_id.0)
@@ -184,14 +179,9 @@ impl<'a> ConflictVisualizer<'a> {
 
     /// Format a rule
     fn format_rule(&self, rule_id: RuleId) -> String {
-        // Find the rule by iterating through all rules
-        for rules in self.grammar.rules.values() {
-            for rule in rules {
-                if rule.production_id.0 == rule_id.0 {
-                    let rhs: Vec<String> = rule.rhs.iter().map(|s| self.format_symbol(s)).collect();
-                    return format!("{} -> {}", self.symbol_name(rule.lhs), rhs.join(" "));
-                }
-            }
+        if let Some(rule) = self.grammar.rule_by_id(rule_id) {
+            let rhs: Vec<String> = rule.rhs.iter().map(|s| self.format_symbol(s)).collect();
+            return format!("{} -> {}", self.symbol_name(rule.lhs), rhs.join(" "));
         }
 
         format!("Rule {}", rule_id.0)
@@ -226,6 +216,9 @@ impl<'a> ConflictVisualizer<'a> {
         }
 
         // Check if it's a rule
+        if let Some(name) = self.grammar.rule_names.get(&symbol_id) {
+            return name.clone();
+        }
         if self.grammar.rules.contains_key(&symbol_id) {
             return format!("rule_{}", symbol_id.0);
         }
@@ -275,11 +268,14 @@ pub fn generate_dot_graph(
 
     // Add transitions
     for ((from_state, symbol), to_state) in &item_sets.goto_table {
-        let symbol_name = if let Some(token) = grammar.tokens.get(symbol) {
-            &token.name
-        } else {
-            "?"
-        };
+        let symbol_name = grammar
+            .tokens
+            .get(symbol)
+            .map(|token| token.name.as_str())
+            .or_else(|| grammar.rule_names.get(symbol).map(String::as_str))
+            .unwrap_or("?")
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
 
         writeln!(
             &mut dot,

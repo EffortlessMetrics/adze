@@ -54,7 +54,11 @@ Named node patterns are the base query shape:
 ```
 
 The query compiler must reject unknown node kinds instead of treating them as
-wildcards.
+wildcards. A kind is the one that the selected tree shows, so an alias counts
+and the grammar symbol under it does not.
+
+`(_)` matches any named node and `_` any node. `[ ... ]` matches what any of its
+branches matches, and a capture or quantifier after it applies to each branch.
 
 ### B4. Captures are stable by query capture index
 
@@ -74,6 +78,10 @@ Child sequences may match ordered child patterns. The covered quantifiers are:
 
 Quantified child patterns must be able to backtrack far enough for later sibling
 patterns to match.
+
+Every way to fit the children gives a match, and predicates test each match on
+its own. A match whose captures all appear in another match of the same node is
+dropped.
 
 ### B6. Anonymous token patterns are source-aware
 
@@ -108,9 +116,9 @@ The supported predicate family is:
 | Predicate | Target behavior |
 | --- | --- |
 | `#eq?` | compare capture text to literal or capture text to capture text |
-| `#not-eq?` | inverse of `#eq?`; missing captures fail closed |
-| `#match?` | full-string regex match against captured source text |
-| `#not-match?` | inverse of `#match?`; missing captures fail closed |
+| `#not-eq?` | every captured text differs from the literal or from the other capture's texts; missing captures fail closed |
+| `#match?` | regex match anywhere in the captured source text |
+| `#not-match?` | regex matches in no captured text; missing captures fail closed |
 | `#any-of?` | captured source text equals one listed literal |
 
 When source text is unavailable, text predicates must fail closed. They must not
@@ -140,6 +148,19 @@ Query compilation should reject unsupported syntax, unknown node kinds, unknown
 fields, invalid captures, invalid predicates, and invalid regexes with structured
 errors where available.
 
+## Normative Requirements
+
+```toml cargo-allow-requirements
+schema_version = "1.0"
+
+[[requirement]]
+id = "checked-query-matching"
+generation = 1
+status = "accepted"
+statement = "Match against the selected tree and language metadata, reject unknown named kinds, preserve capture indices and decline text-dependent matches when the required source is unavailable."
+claim_class = "runtime_behavior"
+```
+
 ## Non-Goals
 
 - No full Tree-sitter query parity claim.
@@ -157,7 +178,9 @@ errors where available.
 - Source-aware predicate canaries for literal and capture comparisons.
 - Source-free negative canaries proving text predicates and literal token
   patterns fail closed.
-- Differential fixtures for the supported subset against Tree-sitter behavior.
+- Local fixture canaries for the supported subset.
+- A comparison with upstream Tree-sitter on eight small ambiguous grammars.
+- Future upstream fixtures for larger grammars.
 
 ## Acceptance Examples
 
@@ -193,7 +216,12 @@ consumer behavior and fixture proof exist.
 - `runtime/src/query/matcher.rs` source-free matcher tests;
 - `runtime/src/query/matcher_v2.rs` source-aware matcher tests;
 - `runtime/src/query/cursor.rs` cursor option tests;
-- future `query_differential` fixtures for supported-subset comparison.
+- `runtime/tests/query_differential.rs` supported-subset fixture canary.
+
+The current `query_differential` target uses local Tree-sitter-shaped fixtures.
+It is not an upstream Tree-sitter differential corpus.
+`tool/tests/ambiguous_equivalence.rs` runs the same queries with Tree-sitter's
+own engine on eight small grammars. It is not a language corpus either.
 
 ## Implementation Mapping
 
@@ -220,11 +248,22 @@ The query surface remains advisory until the supported subset has:
 - documented feature status;
 - parser and matcher canaries;
 - source-aware and source-free predicate proof;
-- Tree-sitter differential fixtures for supported syntax;
+- local fixture canaries for supported syntax;
+- Tree-sitter comparisons on imported language grammars before any
+  broader parity promotion;
 - support-tier rows with proof commands and explicit known gaps.
 
-The planned differential proof command is:
+The current supported-subset fixture canary command is:
 
 ```bash
 cargo test -p adze --features "pure-rust,ts-compat,query" --test query_differential -- --nocapture
 ```
+
+The upstream comparison command is:
+
+```bash
+cargo test --locked -p adze-tool --test ambiguous_equivalence
+```
+
+A wider upstream proof must name the compared grammar, source
+input, query pattern set, and expected Tree-sitter behavior.

@@ -484,11 +484,10 @@ fn encode_recover_is_0xfffd() {
 }
 
 #[test]
-fn encode_fork_maps_to_error() {
+fn encode_fork_requires_flattening() {
     let c = TableCompressor::new();
     let fork = Action::Fork(vec![Action::Shift(StateId(1)), Action::Reduce(RuleId(0))]);
-    // Fork actions are mapped to error encoding
-    assert_eq!(c.encode_action_small(&fork).unwrap(), 0xFFFE);
+    assert!(c.encode_action_small(&fork).is_err());
 }
 
 proptest! {
@@ -1373,7 +1372,7 @@ fn static_lang_gen_code_contains_symbol_names() {
             .build()
     });
     let code_str = ntg.generate_language_code().to_string();
-    assert!(code_str.contains("SYMBOL_NAMES"));
+    assert!(code_str.contains("SYMBOL_NAME_PTRS"));
 }
 
 #[test]

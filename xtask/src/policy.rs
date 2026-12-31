@@ -5,7 +5,6 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-pub mod active_goal;
 pub mod ci_lane_whitelist;
 pub mod doc_artifacts;
 pub mod file_policy;
@@ -13,6 +12,7 @@ pub mod lint_policy;
 pub mod no_panic;
 pub mod package_boundary;
 pub mod report;
+pub mod spec_system;
 
 /// Simple mode for source-of-truth checks that only distinguish advisory
 /// reporting from blocking enforcement.

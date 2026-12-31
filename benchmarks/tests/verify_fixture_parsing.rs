@@ -12,9 +12,6 @@ const JS_SMALL: &str = include_str!("../fixtures/javascript/small.js");
 const JS_MEDIUM: &str = include_str!("../fixtures/javascript/medium.js");
 const JS_LARGE: &str = include_str!("../fixtures/javascript/large.js");
 
-const ARITH_SMALL: &str = include_str!("../fixtures/arithmetic/small.expr");
-const ARITH_MEDIUM: &str = include_str!("../fixtures/arithmetic/medium.expr");
-const ARITH_LARGE: &str = include_str!("../fixtures/arithmetic/large.expr");
 const PARSE_BENCH_SOURCE: &str = include_str!("../benches/parse_bench.rs");
 const BENCHMARK_CARGO_TOML: &str = include_str!("../Cargo.toml");
 const BENCHMARK_README: &str = include_str!("../README.md");
@@ -180,70 +177,51 @@ fn readme_inventory_status(name: &str) -> Option<String> {
     None
 }
 
+fn reject_unrelated_fixture(label: &str, source: &str) {
+    let errors = parse(source).expect_err("arithmetic accepted a foreign fixture");
+    let first = errors.first().expect("missing rejection diagnostic");
+    // The comment sign, `#` or `//`, is one unexpected word.
+    let word = source.split_whitespace().next().map_or(0, str::len);
+    assert_eq!((first.start, first.end), (0, word), "{label}");
+    assert_eq!(first.expected, ["number"], "{label}");
+}
+
 #[test]
 fn verify_python_fixtures_do_not_parse_with_arithmetic_grammar() {
-    // This test documents the current state: Python fixtures contain code
-    // that the arithmetic grammar cannot properly parse.
-    //
-    // Tree-sitter has aggressive error recovery, so parse() may return Ok(_)
-    // even for invalid input, with ERROR nodes in the tree.
-
-    for (label, source) in &[
+    for (label, source) in [
         ("python_small", PYTHON_SMALL),
         ("python_medium", PYTHON_MEDIUM),
         ("python_large", PYTHON_LARGE),
     ] {
-        let result = parse(source);
-
-        match result {
-            Ok(expr) => {
-                // Parser "succeeded" but likely with error recovery
-                println!("{}: Parsed with error recovery: {:?}", label, expr);
-                println!("WARNING: Benchmark is measuring error recovery, not valid parsing!");
-            }
-            Err(e) => {
-                println!("{}: Parse failed: {:?}", label, e);
-            }
-        }
+        reject_unrelated_fixture(label, source);
     }
 }
 
 #[test]
 fn verify_javascript_fixtures_do_not_parse_with_arithmetic_grammar() {
-    for (label, source) in &[
+    for (label, source) in [
         ("javascript_small", JS_SMALL),
         ("javascript_medium", JS_MEDIUM),
         ("javascript_large", JS_LARGE),
     ] {
-        let result = parse(source);
-
-        match result {
-            Ok(expr) => {
-                println!("{}: Parsed with error recovery: {:?}", label, expr);
-                println!("WARNING: Benchmark is measuring error recovery, not valid parsing!");
-            }
-            Err(e) => {
-                println!("{}: Parse failed: {:?}", label, e);
-            }
-        }
+        reject_unrelated_fixture(label, source);
     }
 }
 
+/// Checks the files embedded in the benchmarks. `cargo xtask validate-fixtures`
+/// also sets `ADZE_ARITHMETIC_FIXTURES` to a directory of files to check.
 #[test]
 fn verify_arithmetic_benchmark_fixtures_parse_with_arithmetic_grammar() {
-    for (label, source) in &[
-        ("small.expr", ARITH_SMALL),
-        ("medium.expr", ARITH_MEDIUM),
-        ("large.expr", ARITH_LARGE),
-    ] {
-        eprintln!("validating arithmetic benchmark fixture: {}", label);
-        let result = parse(source);
-        assert!(
-            result.is_ok(),
-            "arithmetic benchmark fixture {} failed to parse: {:?}",
-            label,
-            result
-        );
+    let dir = std::env::var_os("ADZE_ARITHMETIC_FIXTURES").map(std::path::PathBuf::from);
+    for fixture in &adze_benchmarks::arithmetic::FIXTURES {
+        fixture.validate();
+        if let Some(dir) = &dir {
+            let path = dir.join(format!("{}.expr", fixture.label));
+            let source = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+            println!("checking {}", path.display());
+            fixture.validate_source(&source);
+        }
     }
 }
 
@@ -345,26 +323,54 @@ fn verify_product_smoke_perf_receipt_is_documented() {
 }
 
 #[test]
-#[ignore = "KNOWN BUG: arithmetic parser rejects single-literal expressions like '1'"]
-fn verify_valid_arithmetic_expressions_do_parse() {
-    // Sanity check: ensure the parser actually works with valid input
-    let valid_expressions = vec![
-        "1",
-        "1 - 2",
-        "1 * 2",
-        "1 - 2 * 3",
-        "1 * 2 - 3",
-        "1 - 2 - 3",
-        "1 * 2 * 3",
-    ];
+fn verify_measured_perf_receipt_is_documented() {
+    assert!(
+        PERF_BASELINES.contains("perf-receipt --profile product-smoke --run"),
+        "baselines.md must document the measured --run receipt (#869)"
+    );
+    assert!(
+        PERF_RECEIPT_SOURCE.contains("cli_starter"),
+        "perf receipt manifest must cover the CLI starter path"
+    );
+    assert!(
+        PERF_RECEIPT_SOURCE.contains("deferred:"),
+        "perf receipt manifest must give deferred reasons for unmeasured paths"
+    );
+    assert!(
+        PERF_BASELINES.contains("not** the named fixed-runner")
+            || PERF_BASELINES.contains("not the named fixed-runner"),
+        "baselines.md must state the committed baseline is not the fixed-runner baseline"
+    );
+}
 
-    for expr in valid_expressions {
-        let result = parse(expr);
+#[test]
+fn verify_valid_arithmetic_expressions_do_parse() {
+    use adze_example::arithmetic::grammar::{
+        Expression::{self, Mul, Number, Sub},
+        parse_document,
+    };
+
+    let sub = |a, b| Sub(Box::new(a), (), Box::new(b));
+    let mul = |a, b| Mul(Box::new(a), (), Box::new(b));
+    for (source, expected) in [
+        ("1", Number(1)),
+        ("1 - 2", sub(Number(1), Number(2))),
+        ("1 * 2", mul(Number(1), Number(2))),
+        ("1 - 2 * 3", sub(Number(1), mul(Number(2), Number(3)))),
+        ("1 * 2 - 3", sub(mul(Number(1), Number(2)), Number(3))),
+        ("1 - 2 - 3", sub(sub(Number(1), Number(2)), Number(3))),
+        ("1 * 2 * 3", mul(mul(Number(1), Number(2)), Number(3))),
+    ] {
+        assert_eq!(parse(source).unwrap(), expected, "{source}");
+        let doc = parse_document(source).unwrap();
+        assert!(doc.diagnostics().is_empty(), "{source}");
+        assert_eq!(doc.ast::<Expression>().unwrap(), expected, "{source}");
+    }
+    for source in ["1 @", "1😀", "2147483648"] {
+        assert!(parse(source).is_err(), "{source}");
         assert!(
-            result.is_ok(),
-            "Failed to parse valid arithmetic expression '{}': {:?}",
-            expr,
-            result
+            parse_document(source).unwrap().ast::<Expression>().is_err(),
+            "{source}"
         );
     }
 }

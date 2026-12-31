@@ -352,7 +352,7 @@ fn generated_ambiguous_expr_multi_conflict_selection_is_deterministic() {
 }
 
 #[test]
-#[cfg(feature = "glr")]
+#[cfg(all(feature = "glr", feature = "runtime-e2e"))]
 fn generated_ambiguous_expr_glr_runtime_retains_multiple_complete_alternatives() {
     use adze_example::ambiguous_expr::grammar;
 
@@ -360,7 +360,7 @@ fn generated_ambiguous_expr_glr_runtime_retains_multiple_complete_alternatives()
     let language = grammar::language();
     let mut parse_table = decoder::decode_parse_table(language);
     adze::__private::align_true_glr_parse_table_to_language_symbols(language, &mut parse_table);
-    let grammar = decoder::decode_grammar(language);
+    let grammar = parse_table.grammar.clone();
     let mut parser = GLRParser::new(parse_table, grammar);
 
     let lex_fn = language
@@ -434,7 +434,7 @@ fn generated_ambiguous_expr_glr_runtime_retains_multiple_complete_alternatives()
 }
 
 #[test]
-#[cfg(feature = "glr")]
+#[cfg(all(feature = "glr", feature = "runtime-e2e"))]
 fn generated_ambiguous_expr_glr_runtime_retains_three_or_more_complete_alternatives() {
     use adze_example::ambiguous_expr::grammar;
 
@@ -442,7 +442,7 @@ fn generated_ambiguous_expr_glr_runtime_retains_three_or_more_complete_alternati
     let language = grammar::language();
     let mut parse_table = decoder::decode_parse_table(language);
     adze::__private::align_true_glr_parse_table_to_language_symbols(language, &mut parse_table);
-    let grammar = decoder::decode_grammar(language);
+    let grammar = parse_table.grammar.clone();
     let mut parser = GLRParser::new(parse_table, grammar);
 
     let lex_fn = language
@@ -615,7 +615,7 @@ fn generated_ambiguous_expr_parse_document_cst_topology_is_deterministic() {
 }
 
 #[test]
-#[cfg(all(feature = "glr", feature = "glr_telemetry"))]
+#[cfg(all(feature = "glr", feature = "glr_telemetry", feature = "runtime-e2e"))]
 fn generated_ambiguous_expr_runtime_fork_count_is_deterministic() {
     use adze_example::ambiguous_expr::grammar;
 
@@ -623,7 +623,7 @@ fn generated_ambiguous_expr_runtime_fork_count_is_deterministic() {
         let language = grammar::language();
         let mut parse_table = decoder::decode_parse_table(language);
         adze::__private::align_true_glr_parse_table_to_language_symbols(language, &mut parse_table);
-        let grammar = decoder::decode_grammar(language);
+        let grammar = parse_table.grammar.clone();
         let mut parser = GLRParser::new(parse_table, grammar);
         let lex_fn = language
             .lex_fn
@@ -731,10 +731,6 @@ fn generated_glr_parser_bad_inputs_return_errors_without_panicking() {
 
 #[test]
 #[cfg(feature = "glr")]
-#[cfg_attr(
-    feature = "incremental_glr",
-    ignore = "known incompatibility under incremental_glr precedence resolution"
-)]
 fn test_glr_backward_compatibility() {
     eprintln!("\n=== E2E TEST: GLR Backward Compatibility ===\n");
 

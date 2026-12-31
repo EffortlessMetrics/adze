@@ -123,12 +123,12 @@ fn test_vr_v10_no_explicit_start_still_validates() {
 }
 
 #[test]
-fn test_vr_v10_no_start_start_symbol_fallback() {
+fn test_vr_v10_no_start_start_symbol_uses_builder_default() {
     let g = GrammarBuilder::new("vr_v10_fallback")
         .token("A", "a")
         .rule("root", vec!["A"])
         .build();
-    // start_symbol() falls back to the first rule LHS
+    assert_eq!(g.start_symbol(), g.explicit_start_symbol());
     assert!(g.start_symbol().is_some());
 }
 
@@ -828,8 +828,10 @@ fn test_vr_v10_unresolved_error_type() {
         production_id: ProductionId(0),
     });
     match g.validate() {
-        Err(GrammarError::UnresolvedSymbol(id)) => assert_eq!(id, SymbolId(777)),
-        other => panic!("Expected UnresolvedSymbol, got {:?}", other),
+        Err(GrammarError::UnresolvedSymbolInRule { symbol, .. }) => {
+            assert_eq!(symbol, SymbolId(777))
+        }
+        other => panic!("Expected UnresolvedSymbolInRule, got {:?}", other),
     }
 }
 

@@ -1,16 +1,15 @@
 # Adze API Reference
 
-> **Doc status:** Aligned with the 2026-05 support-tier ledger.
-
-This page describes the user-facing API ladder. For the authoritative support
-status of each surface, use [`SUPPORT_TIERS.md`](../status/SUPPORT_TIERS.md).
-If you are choosing between generated `parse()`, `parse_document()`, document
-projections, Tree-sitter compatibility, queries, JSON, and CLI surfaces, start
-with [Which API Should I Use?](./which-api-should-i-use.md).
+Start with [Which API should I use?](./which-api-should-i-use.md) for a
+runnable comparison. See [Support tiers](../status/SUPPORT_TIERS.md) for
+the supported grammar shapes and the maturity of each API.
 
 ## The Stable Front Door: Generated `parse()`
 
-Most users should start with a generated grammar module:
+With the [starter's build setup](../tutorials/quickstart-10-minutes.md),
+put this module in `src/grammar.rs`. The language root is `Expr`.
+Multiplication binds more tightly than addition. The root operation in
+`1 + 2 * 3` is addition.
 
 ```rust
 #[adze::grammar("arithmetic")]
@@ -19,7 +18,7 @@ pub mod grammar {
     #[derive(Debug, PartialEq)]
     pub enum Expr {
         Number(
-            #[adze::leaf(pattern = r"\d+", transform = |v| v.parse().unwrap())]
+            #[adze::leaf(pattern = r"\d+", try_transform = |v| v.parse::<i32>())]
             i32,
         ),
 
@@ -37,49 +36,64 @@ pub mod grammar {
         _ws: (),
     }
 }
-
-let ast = grammar::parse("1 + 2 * 3")?;
 ```
 
-`grammar::parse(input)` is the ergonomic stable path. It returns typed Rust
-values generated from your grammar types.
+To check the typed result, add this test alongside the module. Handle
+the returned list of errors when parsing user input.
 
-Proof is tracked as the Stable typed-extraction and Pure-Rust parser rows in
-[`SUPPORT_TIERS.md`](../status/SUPPORT_TIERS.md), including clean downstream
-quickstart canaries.
+```rust
+#[test]
+fn reads_a_typed_expression() {
+    use grammar::Expr;
+
+    let result = grammar::parse("1 + 2 * 3").expect("valid expression");
+    let Expr::Add(left, (), right) = result else {
+        panic!("expected an addition");
+    };
+    assert_eq!(*left, Expr::Number(1));
+    assert_eq!(
+        *right,
+        Expr::Mul(Box::new(Expr::Number(2)), (), Box::new(Expr::Number(3)))
+    );
+}
+```
 
 ## Tooling Path: Generated `parse_document()`
 
-Use `parse_document()` when you need parse facts for tooling instead of only a
-typed semantic value:
+Use `grammar::parse_document` to inspect syntax even when parsing fails.
+A successful return can carry diagnostics. For example, the missing
+operand in `1 +` is at the end of the input.
 
 ```rust
-let document = grammar::parse_document("1 +")?;
-let diagnostics = document.diagnostics();
-let tree = document.tree();
+#[test]
+fn inspects_an_incomplete_expression() {
+    let document = grammar::parse_document("1 +").expect("document");
+    let error = document.diagnostics().first().expect("missing operand");
+    assert_eq!(error.byte_span(), 3..3);
+    assert_eq!(document.source_text(), "1 +");
+}
 ```
 
-`AdzeDocument` is the native parse-product boundary. It stores source text,
-selected tree facts, diagnostics, metadata, and ambiguity summaries. Typed AST,
-typed CST, Tree-sitter-compatible output, query matching, JSON, CLI, and WASM
-views are projections from the same document model.
-
-`AdzeDocument` is still **Experimental**. Its behavior is proof-backed, but it
-is not yet a stable public API contract.
+The generated document API is **Stabilizing**. Check `document.outcome()`
+before extracting `document.ast::<grammar::Expr>()`. Even with complete
+syntax, conversion to `i32` can fail. The [API guide](which-api-should-i-use.md#understand-a-rejected-expression)
+shows how to tell the difference.
 
 ## Grammar Attributes
 
-The common grammar attributes are:
+See [Grammar examples](grammar-examples.md) for more tested shapes.
 
 | Attribute | Purpose | Support |
 |---|---|---|
 | `#[adze::grammar("name")]` | Declares a generated grammar module. | Stable front door |
-| `#[adze::language]` | Marks a struct or enum as part of the grammar. | Stable front door |
-| `#[adze::leaf(pattern = "...")]` | Defines a token by regex pattern. | Stable front door |
+| `#[adze::language]` | Selects the single root struct or enum of the grammar. | Stable front door |
+| `#[adze::leaf(pattern = "...")]` | Defines a token using a [supported pattern](diagnostics-and-recovery.md#lexer-errors-during-generation). | Stable front door |
 | `#[adze::leaf(text = "...")]` | Defines a literal token. | Stable front door |
-| `#[adze::leaf(transform = ...)]` | Converts matched token text into a Rust value. | Stable front door |
+| `transform` on a leaf | Converts text when the conversion always succeeds. | Typed extraction |
+| `try_transform` on a leaf | Accepts a conversion that returns `Result`. An error preserves the token range. | [Fallible conversion](parser-cookbook.md#fallible-numeric-conversion) |
 | `#[adze::extra]` | Defines whitespace/comments or other skipped tokens. | Covered by parser proof; scanner-heavy uses may be experimental |
 | `#[adze::prec_left(...)]`, `#[adze::prec_right(...)]` | Defines precedence/associativity for expression grammars. | Stable for documented arithmetic shapes |
+| `#[adze::prec_dynamic(...)]` | Scores a rule from -128 to 127. The GLR parser selects the complete tree with the highest total. | Unstable. Needs the `glr` feature |
 
 See [Getting Started](../tutorials/getting-started.md) and the
 [Parser Cookbook](./parser-cookbook.md) for complete examples.
@@ -102,6 +116,32 @@ Stable supported shapes include:
 
 The current proof includes exact-value and repeated-parse determinism canaries.
 
+For an integer, float or boolean leaf without a conversion closure, typed
+extraction uses the primitive's Rust `FromStr` implementation. For example,
+matching `256` as a `u8` returns `ConversionFailed` over the digits. Syntax
+can still be complete. Generated `parse()`, `document.ast()` and
+`document.ast_from_node()` on the matching syntax node report the same
+conversion failure. Use `try_transform` to add a domain rule such as
+requiring a finite float.
+
+For direct trait calls use `Extract::try_extract` to observe these errors.
+The infallible primitive `Extract::extract` adapter retains its historical
+default on a failed conversion for compatibility.
+
+For an ordinary `String` leaf or a `transform` closure, checked extraction
+validates the bytes of a present token before reading the string or calling
+the closure. A missing `WithLeaf` transform, an invalid source range or
+invalid UTF-8 returns `ConversionFailed` at the token. In direct trait calls
+an absent node still supplies empty text. Use `Option<T>` to represent an
+optional child. A `transform` closure remains responsible for its own
+behavior. Use `try_transform` when conversion itself can fail.
+
+For raw pure-Rust nodes, trailing extras must cover a continuous suffix of
+the token, in order and without overlaps. A broken suffix reports the full
+node range before either kind of converter runs. Prefer `try_extract` when
+supplying a node or source directly. Generated types and `WithTryLeaf`
+can panic on a failed check through their infallible `extract` adapters.
+
 ### `Spanned<T>` and parse errors
 
 `Spanned<T>` attaches source spans to extracted values. Generated parser errors
@@ -109,16 +149,63 @@ are structured and include spans and expected-token information for the
 documented generated grammar matrix. The structured parse-error surface is
 **Stabilizing**, not yet Stable.
 
+### Depth of typed values
+
+Typed extraction refuses a value that nests more than 1,024 levels and returns
+`ParseErrorReason::RecursionLimit`. Every generated struct or enum inside another
+is a level. A sum such as `1 + 2 + 3` nests at least one level per operator, so a
+sum of thousands of terms reaches the limit. The document from
+`parse_document()` has no such limit.
+
+The limit protects the stack, because Rust drops, prints and compares nested
+values recursively. A program that runs on a thread with enough stack can raise
+it with `adze::extract_budget::with_depth_limit`:
+
+```rust
+use adze::extract_budget::with_depth_limit;
+
+const DEPTH: usize = 20_000;
+std::thread::Builder::new()
+    .stack_size(DEPTH * 2048)
+    .spawn(move || {
+        let value = with_depth_limit(DEPTH, || grammar::parse(&source));
+        // Use and drop the value on this thread.
+    })?;
+```
+
+Plan 2 KiB of stack per level for an unoptimized build. Failed
+conversions need it too, because they drop the part that was already built.
+Types with very large values can need more. A stack that is too small ends the
+process, so keep the default for input that you do not trust.
+
 ## Feature Flags
 
 | Feature | Description | Support |
 |---|---|---|
 | `pure-rust` | Pure-Rust parser backend. Default stable front door. | Stable |
 | `glr` | Enables GLR parsing for ambiguous grammars. | Stabilizing |
-| `serialization` | Enables core table serialization and experimental document JSON. | Stable for core tables; document JSON experimental |
-| `ts-compat` | Tree-sitter-compatible selected-tree adapter. | Advisory |
+| `serialization` | Enables core table serialization, runtime S-expression helpers, and experimental document JSON. | Stable for core tables; runtime S-expression helpers and document JSON are non-Stable |
+| `ts-compat` | Tree-sitter-compatible selected-tree adapter. | Stabilizing selected-tree subset |
+| `query` | Selects document-backed query matching. | Stabilizing documented subset |
 | `incremental_glr` | Incremental parsing and fallback metadata. | Experimental |
 | `wasm` | WASM build support. | Advisory compile signal |
+
+### Serialization helpers
+
+With `serialization`, `adze::serialization::parse_sexpr()` parses one top-level
+S-expression, and `SExpr::to_canonical_sexpr()` /
+`SExpr::write_canonical_sexpr()` emit a parseable canonical representation for
+helper values. The parser accepts at most 1,024 nested lists and returns an
+error for deeper text, which the writers can still produce. `Display for SExpr` remains the historical raw/debug formatter,
+so use the canonical methods when a roundtrip string is required.
+
+`tree_to_json()`, `node_to_json()` and the JSON tree serializers return an error
+for a tree nested deeper than 1,024 levels.
+
+This is a helper surface, not a Stable README product claim. Core parse-table
+serialization is the Stable serialization row; document JSON and runtime
+tree/S-expression projections remain non-Stable until promoted with
+support-tier proof.
 
 ## Compatibility And Tooling Surfaces
 
@@ -133,18 +220,19 @@ subset and known gaps.
 
 ### Query compatibility
 
-Adze has a documented Tree-sitter query subset. Source-aware predicates,
-captures, byte ranges, root-only matching, fields, anchors, and differential
-fixtures have advisory proof. Full query parity is not claimed.
-
-Use [Query Compatibility](./query-compatibility.md) for the current subset.
+With `pure-rust` and `query` enabled, call
+`adze::query::compile_query_for_document(pattern, &document)`. Run the
+compiled query with `query.matches_document(&document)` and resolve captured
+node IDs on the same document. See [Query Compatibility](./query-compatibility.md)
+for supported patterns and [Query Captures](parser-cookbook.md#query-captures)
+for a runnable example.
 
 ### CLI, WASM, runtime2, and grammar crates
 
 These surfaces are useful but outside the stable product contract unless the
 support-tier row says otherwise:
 
-- CLI project scaffolding and document projection output are **Advisory**.
+- CLI project scaffolding and document projection output are **Stabilizing**.
 - WASM currently has compile-check signal, not browser/runtime certification.
 - `runtime2/` is intentionally excluded from the public-primary runtime
   contract.

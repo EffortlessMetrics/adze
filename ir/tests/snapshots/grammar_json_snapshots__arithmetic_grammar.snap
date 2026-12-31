@@ -147,12 +147,27 @@ expression: grammar_json(&grammar)
   "supertypes": [],
   "inline_rules": [],
   "alias_sequences": {},
-  "production_ids": {},
+  "production_ids": {
+    "0": 0,
+    "1": 1,
+    "2": 2,
+    "3": 3,
+    "4": 4,
+    "5": 5
+  },
   "max_alias_sequence_length": 0,
   "rule_names": {
     "6": "expr",
     "7": "term",
     "8": "factor"
   },
-  "symbol_registry": null
+  "symbol_registry": null,
+  "word_token": null,
+  "lexical_metadata": {},
+  "start_symbol": 6,
+  "document_start_symbol": null,
+  "wrapper_token_relations": {},
+  "optional_origins": {},
+  "optional_field_origins": [],
+  "repeat_field_origins": []
 }

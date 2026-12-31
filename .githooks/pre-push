@@ -48,6 +48,10 @@ has_c2rust_feature() {
 echo -e "${GREEN}[pre-push]${NC} Running comprehensive checks before push..."
 echo -e "${BLUE}→${NC} Using robust pre-push hook from .githooks/"
 
+# Fail before formatting or compiling, even on a first push with no upstream.
+echo -e "${YELLOW}→${NC} Checking for disabled Rust test files..."
+bash scripts/check-test-connectivity.sh
+
 # Check jq availability early
 check_jq
 
@@ -92,19 +96,12 @@ if git log --name-only --pretty=format: "@{u}.." | grep -q '\.rs\.disabled$'; th
 fi
 echo -e "${GREEN}✓${NC} No disabled test files in push"
 
-# Step 2: Check and apply code formatting
-echo -e "${YELLOW}→${NC} Checking and applying code formatting..."
-if ! cargo fmt --all -- --check >/dev/null 2>&1; then
-    echo "   Applying formatting fixes..."
-    cargo fmt --all
-    if ! git diff --quiet; then
-        echo -e "${YELLOW}⚠${NC} Formatting changes applied - please commit these changes"
-        echo "The following files were reformatted:"
-        git diff --name-only | sed 's/^/  /'
-        echo ""
-        echo "Run: git add -A && git commit -m 'fix: apply rustfmt formatting'"
-        exit 1
-    fi
+# Check the workspace without editing work in progress on a failed push.
+echo -e "${YELLOW}→${NC} Checking code formatting..."
+if ! cargo fmt --all -- --check; then
+    echo "Cargo could not verify formatting. Review the diagnostics above." >&2
+    echo "For formatting differences, run just fmt-fix and inspect git diff before committing." >&2
+    exit 1
 fi
 echo -e "${GREEN}✓${NC} Code formatting verified"
 
@@ -124,29 +121,34 @@ if ! scripts/clippy-per-package.sh c2rust; then
     exit 1
 fi
 
-echo -e "${GREEN}✓${NC} Clippy analysis passed (all non-quarantined packages)"
+echo -e "${GREEN}✓${NC} Clippy analysis passed"
 
 # Step 5: Run GOTO indexing check with full diagnostics
-if [ -f scripts/check-goto-indexing.sh ]; then
-    echo -e "${YELLOW}→${NC} Checking GOTO indexing patterns..."
-    if ! scripts/check-goto-indexing.sh; then
-        echo -e "${RED}✖ GOTO indexing check failed${NC}"
-        exit 1
-    fi
-    echo -e "${GREEN}✓${NC} GOTO indexing patterns verified"
+# Canonical check lives in xtask (xtask/src/goto_indexing.rs); the standalone
+# scripts/check-goto-indexing.sh was retired during the xtask migration. This
+# is the full-validation path, so run with no file args — xtask defaults to all
+# Git-tracked .rs files, matching pre-push's whole-workspace clippy/test gate.
+# `--offline` avoids a mid-push registry fetch; wrap in timeout(1) when present
+# so a first-run xtask compile can't hang the push (pre-push has no
+# run_with_timeout helper, so the guard is inline here).
+echo -e "${YELLOW}→${NC} Checking GOTO indexing patterns..."
+goto_cmd=(cargo run -q --offline --package xtask -- check-goto-indexing)
+if command -v timeout >/dev/null 2>&1; then
+    goto_cmd=(timeout 300 "${goto_cmd[@]}")
 fi
-
-# Step 6: Run test connectivity check
-if [ -f scripts/check-test-connectivity.sh ]; then
-    echo -e "${YELLOW}→${NC} Verifying test connectivity..."
-    if ! scripts/check-test-connectivity.sh; then
-        echo -e "${RED}✖ Test connectivity check failed${NC}"
-        exit 1
-    fi
-    echo -e "${GREEN}✓${NC} Test connectivity verified"
+if ! "${goto_cmd[@]}"; then
+    echo -e "${RED}✖ GOTO indexing check failed${NC}"
+    echo ""
+    echo "Either a direct GOTO enum flip was found (use the remap helpers"
+    echo "instead of assigning goto_indexing directly), or the check itself"
+    echo "could not run (e.g. build error or timeout). Re-run for full diagnostics:"
+    echo "  cargo xtask check-goto-indexing"
+    echo ""
+    exit 1
 fi
+echo -e "${GREEN}✓${NC} GOTO indexing patterns verified"
 
-# Step 7: Run core tests to ensure basic functionality
+# Step 6: Run core tests to ensure basic functionality
 echo -e "${YELLOW}→${NC} Running core test suite..."
 if ! cargo test -p adze-glr-core -p adze-ir -p adze-tablegen --lib; then
     echo -e "${RED}✖ Core tests failed${NC}"
@@ -157,7 +159,7 @@ if ! cargo test -p adze-glr-core -p adze-ir -p adze-tablegen --lib; then
 fi
 echo -e "${GREEN}✓${NC} Core tests passed"
 
-# Step 8: Optional comprehensive test run (can be enabled with environment variable)
+# Step 7: Optional comprehensive test run (can be enabled with environment variable)
 if [ "${RUN_FULL_TESTS:-0}" = "1" ]; then
     echo -e "${YELLOW}→${NC} Running full test suite (RUN_FULL_TESTS=1)..."
     if ! cargo test --workspace; then
@@ -170,7 +172,7 @@ if [ "${RUN_FULL_TESTS:-0}" = "1" ]; then
     echo -e "${GREEN}✓${NC} Full test suite passed"
 fi
 
-# Step 9: Check for breaking changes in public API (if applicable)
+# Step 8: Check for breaking changes in public API (if applicable)
 if [ -f scripts/check-breaking-changes.sh ]; then
     echo -e "${YELLOW}→${NC} Checking for breaking changes..."
     if ! scripts/check-breaking-changes.sh; then
@@ -181,7 +183,7 @@ if [ -f scripts/check-breaking-changes.sh ]; then
     fi
 fi
 
-# Step 10: Validate commit messages for the commits being pushed
+# Step 9: Validate commit messages for the commits being pushed
 echo -e "${YELLOW}→${NC} Validating commit messages..."
 INVALID_COMMITS=0
 while IFS= read -r commit; do

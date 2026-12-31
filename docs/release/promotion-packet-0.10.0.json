@@ -1,0 +1,90 @@
+{
+  "schema_version": "1",
+  "kind": "promotion-packet",
+  "version": "0.10.0",
+  "candidate_status": "usable-core candidate, #853 not complete",
+  "claim_boundary": "Evidence assembly only; not a selection, promotion, or publication decision.",
+  "selected_candidate": {
+    "commit": "b26bd4d838cd2e7077ef55da7e310c8fbbae3dfd",
+    "tree": "3dad1ead7461dff6bcecc1130edbc4b31d83eaa2"
+  },
+  "packet_commit": "b26bd4d838cd2e7077ef55da7e310c8fbbae3dfd",
+  "public_target": {
+    "commit": "6263c6a80046d13fb98e3ad319dfe726f32f1010",
+    "tree": "565e5ea130a18cb3afcd2bbc03156de228cb8cba"
+  },
+  "release_graph": [
+    {
+      "order": 1,
+      "name": "adze-bdd-governance-core",
+      "version": "0.10.0"
+    },
+    {
+      "order": 2,
+      "name": "adze-common-type-ops-core",
+      "version": "0.10.0"
+    },
+    {
+      "order": 3,
+      "name": "adze-common",
+      "version": "0.10.0"
+    },
+    {
+      "order": 4,
+      "name": "adze-ir",
+      "version": "0.10.0"
+    },
+    {
+      "order": 5,
+      "name": "adze-glr-core",
+      "version": "0.10.0"
+    },
+    {
+      "order": 6,
+      "name": "adze-linecol-core",
+      "version": "0.10.0"
+    },
+    {
+      "order": 7,
+      "name": "adze-macro",
+      "version": "0.10.0"
+    },
+    {
+      "order": 8,
+      "name": "adze-parsetable-metadata",
+      "version": "0.10.0"
+    },
+    {
+      "order": 9,
+      "name": "adze-tablegen",
+      "version": "0.10.0"
+    },
+    {
+      "order": 10,
+      "name": "adze",
+      "version": "0.10.0"
+    },
+    {
+      "order": 11,
+      "name": "adze-tool",
+      "version": "0.10.0"
+    },
+    {
+      "order": 12,
+      "name": "adze-cli",
+      "version": "0.10.0"
+    }
+  ],
+  "cargo_lock_sha256": "7ecec53ba37c7d26bddb80aba4f9c2cd028273a25d9ae7a8fdc485031ea8f0c1",
+  "receipts": [],
+  "non_claims": [
+    "This packet does not authorize promotion or publication; #325 still owns authorization.",
+    "#853 is not complete; this packet claims a usable-core candidate only.",
+    "Roadmap/gate counts were not recomputed from the live GitHub issue graph; see roadmap_counts (uncomputed).",
+    "No crates.io publication, tag, or signing is claimed by this packet.",
+    "journey (local-registry package-first install): no durable receipt attached"
+  ],
+  "roadmap_counts": {
+    "status": "uncomputed"
+  }
+}

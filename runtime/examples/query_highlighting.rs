@@ -13,6 +13,24 @@ use adze_glr_core::SymbolMetadata;
 use adze_ir::{Grammar, ProductionId, Rule, SymbolId, Token, TokenPattern};
 
 fn main() {
+    let receipt = run_demo();
+    println!("query highlighting receipt: {receipt:?}");
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct QueryHighlightingReceipt {
+    highlight_ranges: Vec<(usize, usize)>,
+    source_aware_capture_ranges: Vec<(usize, usize)>,
+    source_aware_literal_capture_ranges: Vec<(usize, usize)>,
+    source_free_literal_matches: usize,
+    source_free_predicate_matches: usize,
+    byte_range_number_capture: Vec<(usize, usize)>,
+    out_of_range_number_matches: usize,
+    cleared_byte_range_number_matches: usize,
+    root_only_identifier_matches: usize,
+}
+
+fn run_demo() -> QueryHighlightingReceipt {
     let source = "foo+1";
     let grammar = query_fixture_grammar();
     let metadata = query_fixture_metadata();
@@ -31,8 +49,8 @@ fn main() {
     )
     .expect("highlight query should compile");
     let highlights = Highlighter::new(highlight_query).highlight(&tree);
-    assert_eq!(highlight_ranges(&highlights), vec![(0, 3), (3, 4), (4, 5)]);
-    println!("highlight ranges: {highlights:?}");
+    let highlight_ranges = highlight_ranges(&highlights);
+    assert_eq!(highlight_ranges, vec![(0, 3), (3, 4), (4, 5)]);
 
     let source_aware_query = compile_query(
         "(root left: (identifier @name) right: (number @value))\n(#match? @name \"^[a-z]+$\")",
@@ -42,10 +60,35 @@ fn main() {
     let source_aware_matches =
         QueryMatcher::new(&source_aware_query, source, &metadata).matches(&tree);
     assert_eq!(source_aware_matches.len(), 1);
-    println!(
-        "source-aware captures: {:?}",
-        source_aware_capture_ranges(&source_aware_matches[0].captures)
-    );
+    let source_aware_capture_ranges =
+        source_aware_capture_byte_ranges(&source_aware_matches[0].captures);
+    assert_eq!(source_aware_capture_ranges, vec![(0, 3), (4, 5)]);
+
+    let literal_query = compile_query("(root (identifier) \"+\" (number @number))", &grammar)
+        .expect("source-aware literal token query should compile");
+    // A quoted literal matches an anonymous token, not a named one such as
+    // `(operator)`, even when both read `+`.
+    let named_literal_matches = QueryMatcher::new(&literal_query, source, &metadata).matches(&tree);
+    assert!(named_literal_matches.is_empty());
+    let mut anonymous_operator = metadata.clone();
+    anonymous_operator[3].name = "+".to_string();
+    anonymous_operator[3].is_named = false;
+    let literal_matches =
+        QueryMatcher::new(&literal_query, source, &anonymous_operator).matches(&tree);
+    assert_eq!(literal_matches.len(), 1);
+    let source_aware_literal_capture_ranges =
+        source_aware_capture_byte_ranges(&literal_matches[0].captures);
+    assert_eq!(source_aware_literal_capture_ranges, vec![(4, 5)]);
+
+    let mut source_free_cursor = QueryCursor::new();
+    let source_free_literal_matches = source_free_cursor
+        .collect_matches(&literal_query, &tree)
+        .len();
+    assert_eq!(source_free_literal_matches, 0);
+    let source_free_predicate_matches = source_free_cursor
+        .collect_matches(&source_aware_query, &tree)
+        .len();
+    assert_eq!(source_free_predicate_matches, 0);
 
     let number_query =
         compile_query("(number @number)", &grammar).expect("number query should compile");
@@ -54,10 +97,17 @@ fn main() {
     let range_matches = range_cursor.collect_matches(&number_query, &tree);
     assert_eq!(range_matches.len(), 1);
     assert_eq!(range_matches[0].captures[0].node.start_byte, 4);
-    println!(
-        "byte-range number capture: {:?}",
-        cursor_capture_ranges(&range_matches[0].captures)
-    );
+    let byte_range_number_capture = cursor_capture_ranges(&range_matches[0].captures);
+    assert_eq!(byte_range_number_capture, vec![(4, 5)]);
+
+    range_cursor.set_byte_range(0..3);
+    let out_of_range_number_matches = range_cursor.collect_matches(&number_query, &tree).len();
+    assert_eq!(out_of_range_number_matches, 0);
+
+    range_cursor.clear_byte_range();
+    let cleared_byte_range_number_matches =
+        range_cursor.collect_matches(&number_query, &tree).len();
+    assert_eq!(cleared_byte_range_number_matches, 1);
 
     let identifier_query =
         compile_query("(identifier @variable)", &grammar).expect("identifier query should compile");
@@ -68,7 +118,19 @@ fn main() {
         root_only_matches.is_empty(),
         "root-only matching should not recurse into identifier children"
     );
-    println!("root-only identifier matches: {}", root_only_matches.len());
+    let root_only_identifier_matches = root_only_matches.len();
+
+    QueryHighlightingReceipt {
+        highlight_ranges,
+        source_aware_capture_ranges,
+        source_aware_literal_capture_ranges,
+        source_free_literal_matches,
+        source_free_predicate_matches,
+        byte_range_number_capture,
+        out_of_range_number_matches,
+        cleared_byte_range_number_matches,
+        root_only_identifier_matches,
+    }
 }
 
 fn node(symbol: u16, start_byte: usize, end_byte: usize) -> ParseNode {
@@ -169,7 +231,7 @@ fn highlight_ranges(highlights: &[adze::query::Highlight]) -> Vec<(usize, usize)
         .collect()
 }
 
-fn source_aware_capture_ranges(
+fn source_aware_capture_byte_ranges(
     captures: &[adze::query::matcher_v2::QueryCapture],
 ) -> Vec<(usize, usize)> {
     captures
@@ -183,4 +245,27 @@ fn cursor_capture_ranges(captures: &[QueryCapture]) -> Vec<(usize, usize)> {
         .iter()
         .map(|capture| (capture.node.start_byte, capture.node.end_byte))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_highlighting_example_receipt_covers_supported_subset() {
+        assert_eq!(
+            run_demo(),
+            QueryHighlightingReceipt {
+                highlight_ranges: vec![(0, 3), (3, 4), (4, 5)],
+                source_aware_capture_ranges: vec![(0, 3), (4, 5)],
+                source_aware_literal_capture_ranges: vec![(4, 5)],
+                source_free_literal_matches: 0,
+                source_free_predicate_matches: 0,
+                byte_range_number_capture: vec![(4, 5)],
+                out_of_range_number_matches: 0,
+                cleared_byte_range_number_matches: 1,
+                root_only_identifier_matches: 0,
+            }
+        );
+    }
 }

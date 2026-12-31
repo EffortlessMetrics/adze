@@ -1,0 +1,79 @@
+id = "query-upstream-differential"
+title = "Query Upstream Differential Canary"
+status = "complete"
+owner = "runtime/query"
+created = "2026-05-31"
+archived = "2026-05-31"
+
+objective = """
+Add the first upstream Tree-sitter query differential canary for the documented
+Adze query subset. Keep this as a proof spike selected from the research board:
+one grammar, one source input, one supported-subset query shape, and one
+explicit comparison between upstream Tree-sitter captures and Adze captures.
+"""
+
+handoff = """
+This non-release adze-swarm lane was selected from the research board in
+EffortlessMetrics/adze-swarm#617 and the bounded proof issue
+EffortlessMetrics/adze-swarm#643. It does not authorize full query parity,
+support-tier promotion, public adze development, release, publish, signing,
+Cargo-token, or crates.io install receipt work.
+"""
+
+end_state = [
+  "adze-swarm remains the operating repo for this proof spike.",
+  "public adze remains release, public intake, promotion, tag, publish, signing, Cargo-token, and crates.io receipt surface.",
+  "A single upstream Tree-sitter grammar/input/query slice compares upstream captures with Adze captures.",
+  "The chosen query stays inside the documented supported subset in ADZE-SPEC-0013.",
+  "The canary records upstream crate/version, source input, query pattern, expected captures, and Adze captures.",
+  "No full Tree-sitter query parity, directive/highlighting/injection, GLR-forest-wide query matching, or broad imported grammar corpus claim is made.",
+  "Release, publish, signing, Cargo-token, public promotion, and crates.io install-receipt work remain blocked on #325.",
+]
+
+[[work_item]]
+id = "query-upstream-differential-source-of-truth"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0008-query-tooling-expansion.md"
+spec = "ADZE-SPEC-0013"
+adr = "ADZE-ADR-0001"
+plan = "plans/query-upstream-differential/implementation-plan.md"
+issues = [617, 643]
+prs = [644]
+commands = [
+  "python -c \"import tomllib; tomllib.load(open('.adze/goals/active.toml', 'rb')); tomllib.load(open('.adze/goals/query-upstream-differential.toml', 'rb')); tomllib.load(open('policy/doc-artifacts.toml', 'rb'))\"",
+  "cargo run -q -p xtask -- check-active-goal --mode blocking",
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "git diff --check",
+  "gh pr list --repo EffortlessMetrics/adze-swarm --state open --json number,title,url",
+  "gh pr list --repo EffortlessMetrics/adze --state open --json number,title,url",
+]
+
+[[work_item]]
+id = "upstream-query-differential-canary"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0008-query-tooling-expansion.md"
+spec = "ADZE-SPEC-0013"
+adr = "ADZE-ADR-0001"
+plan = "plans/query-upstream-differential/implementation-plan.md"
+issues = [643]
+prs = [645]
+commands = [
+  "cargo test -p adze --features query --lib query::compiler::tests::test_query_with_tree_sitter_postfix_capture -- --exact --nocapture",
+  "cargo test -p adze --features \"pure-rust,ts-compat,query,with-grammars\" --test upstream_query_differential -- --nocapture",
+  "cargo test -p adze --features \"pure-rust,ts-compat,query\" --test query_differential -- --nocapture",
+  "git diff --check",
+]
+
+[[work_item]]
+id = "release-publish-authorization"
+status = "blocked"
+proposal = "docs/proposals/ADZE-PROP-0005-release-promotion-readiness.md"
+spec = "ADZE-SPEC-0011"
+adr = "ADZE-ADR-0001"
+plan = "plans/release-promotion/implementation-plan.md"
+issues = [325]
+commands = [
+  "cargo info --registry crates-io adze-cli",
+  "just check-publishable",
+  "cargo run -q -p xtask -- verify-crates-io-install adze-cli --bin adze --version <authorized-version> --locked",
+]

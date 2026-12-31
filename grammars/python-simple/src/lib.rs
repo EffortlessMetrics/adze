@@ -14,18 +14,15 @@ pub mod grammar {
         pub body: Vec<Statement>,
     }
 
-    #[adze::language]
     pub enum Statement {
         Expression(ExpressionStatement),
         Assignment(AssignmentStatement),
     }
 
-    #[adze::language]
     pub struct ExpressionStatement {
         pub expression: Expression,
     }
 
-    #[adze::language]
     pub struct AssignmentStatement {
         pub target: Identifier,
         #[adze::leaf(text = "=")]
@@ -33,7 +30,6 @@ pub mod grammar {
         pub value: Expression,
     }
 
-    #[adze::language]
     #[adze::prec(1)]
     pub enum Expression {
         #[adze::prec(3)]
@@ -52,26 +48,22 @@ pub mod grammar {
         ),
     }
 
-    #[adze::language]
     pub enum PrimaryExpression {
         Number(NumberLiteral),
         String(StringLiteral),
         Identifier(Identifier),
     }
 
-    #[adze::language]
     pub struct NumberLiteral {
         #[adze::leaf(pattern = r"\d+", transform = |s| s.parse::<i32>().unwrap())]
         pub value: i32,
     }
 
-    #[adze::language]
     pub struct StringLiteral {
         #[adze::leaf(pattern = r#""[^"]*"|'[^']*'"#)]
         pub value: String,
     }
 
-    #[adze::language]
     pub struct Identifier {
         #[adze::leaf(pattern = r"[a-zA-Z_][a-zA-Z0-9_]*")]
         pub name: String,
@@ -113,7 +105,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Extract implementation needs support for nested enum variants (Expression_Add inside Statement)"]
     fn test_primary_expression() {
         // use adze::Extract;
 
@@ -192,37 +183,23 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Extract implementation needs support for nested enum variants (Expression_Add inside Statement)"]
     fn test_extract_string() {
-        // use adze::Extract;
-
-        // Test parsing "hello" as a string literal
-        let input = r#""hello""#;
-        let result = parse(input);
-        assert!(result.is_ok(), "Failed to parse string");
-
-        let module = result.unwrap();
-        assert_eq!(module.body.len(), 1, "Expected 1 statement in module body");
-
-        match &module.body[0] {
-            Statement::Expression(expr_stmt) => match &expr_stmt.expression {
-                Expression::Primary(primary) => match primary {
-                    PrimaryExpression::String(s) => {
-                        assert_eq!(
-                            s.value, "\"hello\"",
-                            "Expected string value to be \"hello\""
-                        );
-                    }
-                    _ => panic!("Expected String variant"),
-                },
-                _ => panic!("Expected Primary expression"),
-            },
-            _ => panic!("Expected Expression statement"),
+        for input in [r#""hello""#, "'hello'", r#""don't""#, r#"'α"β'"#, "''"] {
+            let module = parse(input).unwrap_or_else(|errors| panic!("{input:?}: {errors:?}"));
+            let [Statement::Expression(expr)] = module.body.as_slice() else {
+                panic!("expected one expression for {input:?}");
+            };
+            let Expression::Primary(PrimaryExpression::String(literal)) = &expr.expression else {
+                panic!("expected a string literal for {input:?}");
+            };
+            assert_eq!(literal.value, input);
+        }
+        for invalid in ["'unclosed", "\"mismatch'", "'mismatch\""] {
+            assert!(parse(invalid).is_err(), "accepted {invalid:?}");
         }
     }
 
     #[test]
-    #[ignore = "Extract implementation needs support for nested enum variants (Expression_Add inside Statement)"]
     fn test_extract_identifier() {
         // use adze::Extract;
 
@@ -249,7 +226,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Extract implementation needs support for nested enum variants (Expression_Add inside Statement)"]
     fn test_simple_addition() {
         let input = "1 + 2";
         let result = parse(input);
@@ -257,7 +233,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Extract implementation needs support for nested enum variants (Expression_Add inside Statement)"]
     fn test_operator_precedence() {
         let input = "1 + 2 * 3";
         let result = parse(input);
@@ -266,7 +241,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Extract implementation needs support for nested enum variants (Expression_Add inside Statement)"]
     fn test_assignment() {
         let input = "x = 42";
         let result = parse(input);

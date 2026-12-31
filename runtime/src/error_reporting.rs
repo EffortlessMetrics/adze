@@ -8,7 +8,13 @@ use adze_ir::SymbolId;
 use std::fmt;
 use std::sync::Arc;
 
-/// Parse error with location and context
+/// Parse error with location and context (display-oriented diagnostic shape).
+///
+/// This is a different type from the facade-canonical
+/// [`errors::ParseError`](crate::errors::ParseError) (reason + byte range),
+/// despite the shared name — a known collision tracked by #871 §d. In-repo
+/// query/display tests import this type directly, so no alias is introduced
+/// here; unification belongs to the #871 facade decision, not this module.
 #[derive(Debug, Clone)]
 pub struct ParseError {
     /// Line number (1-indexed)
@@ -128,24 +134,24 @@ impl ErrorReporter {
     }
 
     /// Record a token position
+    ///
+    /// Text between the previous token and `byte_offset`, such as whitespace the
+    /// lexer skipped, is counted too.
     pub fn record_token(&mut self, token: &str, byte_offset: usize) {
-        let start_line = self.current_line;
-        let start_col = self.current_column;
         let start_byte = if byte_offset == 0 && self.current_byte != 0 {
             self.current_byte
         } else {
             byte_offset
         };
 
-        // Update position based on token content
-        for ch in token.chars() {
-            if ch == '\n' {
-                self.current_line += 1;
-                self.current_column = 1;
-            } else {
-                self.current_column += 1;
-            }
+        if let Some(skipped) = self.input.get(self.current_byte..start_byte) {
+            (self.current_line, self.current_column) =
+                advance_position(skipped, self.current_line, self.current_column);
         }
+        let start_line = self.current_line;
+        let start_col = self.current_column;
+        (self.current_line, self.current_column) =
+            advance_position(token, self.current_line, self.current_column);
 
         let end_line = self.current_line;
         let end_col = self.current_column;
@@ -234,7 +240,8 @@ impl GLRParser {
 
         for (symbol_id, token_text) in tokens {
             let expected_before_token = expected_token_names(self);
-            if !expected_before_token.is_empty() && !self.expected_symbols().contains(&symbol_id) {
+            // A token the table does not know cannot be processed or recovered from.
+            if !expected_before_token.is_empty() && !self.knows_symbol(symbol_id) {
                 let mut error = reporter.diagnostic_at_current(self, Some(token_text));
                 if error.expected.is_empty() {
                     error.expected = expected_before_token;
@@ -275,6 +282,19 @@ impl GLRParser {
             Err(errors)
         }
     }
+}
+
+/// Line and column after reading `text` from the given one-based position.
+fn advance_position(text: &str, mut line: usize, mut column: usize) -> (usize, usize) {
+    for ch in text.chars() {
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
 }
 
 fn expected_token_names(parser: &GLRParser) -> Vec<String> {
@@ -334,6 +354,8 @@ mod tests {
 
         reporter.record_token("\"key\"", 4);
         assert_eq!(reporter.current_line, 2);
-        assert_eq!(reporter.current_column, 6);
+        // `"key"` starts after two skipped spaces and is five characters long.
+        assert_eq!(reporter.token_positions[2], (2, 3, 2, 8));
+        assert_eq!(reporter.current_column, 8);
     }
 }

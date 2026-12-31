@@ -1,12 +1,11 @@
 [package]
 name = "adze-tablegen"
-version = "0.8.0-dev"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.95.0"
 description = "Table generation and compression for pure-Rust Tree-sitter"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/effortlessmetrics/adze"
-homepage = "https://github.com/effortlessmetrics/adze"
 documentation = "https://docs.rs/adze-tablegen"
 readme = "README.md"
 publish = true
@@ -18,34 +17,36 @@ rustdoc-args = ["--cfg", "docsrs"]
 features = ["strict_docs"]
 
 [dependencies]
-adze-ir = { version = "0.8.0-dev", path = "../ir" }
-adze-glr-core = { version = "0.8.0-dev", path = "../glr-core" }
-adze-bdd-governance-core = { version = "0.1.0", path = "../crates/bdd-governance-core" }
-adze-parsetable-metadata = { version = "0.1.0", path = "../crates/parsetable-metadata" }
-proc-macro2 = "1.0"
-quote = "1.0"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-thiserror = "2.0"
-indexmap = "2.0"
-rustc-hash = "2.1"
+adze-ir = { version = "0.10.0", path = "../ir" }
+adze-glr-core = { version = "0.10.0", path = "../glr-core" }
+adze-bdd-governance-core = { version = "0.10.0", path = "../crates/bdd-governance-core" }
+adze-parsetable-metadata = { version = "0.10.0", path = "../crates/parsetable-metadata" }
+proc-macro2 = { workspace = true }
+quote = { workspace = true }
+regex-syntax = { workspace = true }
+regex-automata = { workspace = true, features = ["syntax", "nfa-thompson", "dfa-build", "dfa-search"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+indexmap = { workspace = true }
+rustc-hash = { workspace = true }
 sha2 = "0.10"
-chrono = "0.4"
+jiff = { workspace = true, features = ["js"], optional = true }
 rustc_version = "0.2.3"
 
 # Tree-sitter backends
 tree-sitter = { version = "0.25.2", optional = true }
-tree-sitter-c2rust = { version = "0.25.2", optional = true }
 
 [dev-dependencies]
-proptest = "1.5"
-insta = "1.40"
-rustc-hash = "2.1"
+regex = { workspace = true }
+proptest = { workspace = true }
+insta = { workspace = true }
+rustc-hash = { workspace = true }
 criterion.workspace = true
-syn = { version = "2", features = ["full", "parsing"] }
-adze-bdd-governance-core = { version = "0.1.0", path = "../crates/bdd-governance-core" }
-adze-glr-core = { version = "0.8.0-dev", path = "../glr-core" }
-adze-ir = { version = "0.8.0-dev", path = "../ir" }
+syn = { workspace = true }
+adze-bdd-governance-core = { version = "0.10.0", path = "../crates/bdd-governance-core" }
+adze-glr-core = { version = "0.10.0", path = "../glr-core" }
+adze-ir = { version = "0.10.0", path = "../ir" }
 
 [[bench]]
 name = "compression"
@@ -54,12 +55,13 @@ harness = false
 [features]
 default = ["tree-sitter-c2rust"]
 tree-sitter-standard = ["tree-sitter"]
-tree-sitter-c2rust = ["dep:tree-sitter-c2rust"]
+tree-sitter-c2rust = [] # Selects no code here. Kept so existing feature lists resolve
 compression = [] # Feature for compression/decompression utilities
 strict_docs = [] # Feature flag for strict documentation enforcement
 strict_api = [] # Feature flag for strict API surface checking
 serialization = [
     "adze-glr-core/serialization",
+    "dep:jiff",
 ] # Enable serialization support (used by runtime2)
 small-table = [] # Test-only feature for compressed table round-trip tests
 incremental_glr = [] # Expose incremental_glr table metadata flag

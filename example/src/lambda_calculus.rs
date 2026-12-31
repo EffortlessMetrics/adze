@@ -30,7 +30,7 @@ pub mod grammar {
             #[adze::leaf(text = "=")] (),
             Box<Expr>,
             #[adze::leaf(text = "in")] (),
-            #[adze::word] Box<Expr>,
+            Box<Expr>,
         ),
 
         /// Parenthesized expression
@@ -42,7 +42,7 @@ pub mod grammar {
     }
 
     #[adze::extra]
-    struct Whitespace {
+    pub struct Whitespace {
         #[adze::leaf(pattern = r"\s")]
         _whitespace: (),
     }

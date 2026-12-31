@@ -1,6 +1,8 @@
 // Query AST representation
+use super::schema_identity::QuerySchemaIdentity;
 use adze_ir::SymbolId;
-use std::collections::HashMap;
+use indexmap::IndexMap;
+use std::collections::{BTreeMap, HashMap};
 use thiserror::Error;
 
 /// A compiled tree-sitter query
@@ -16,6 +18,26 @@ pub struct Query {
     pub property_settings: Vec<PropertySetting>,
     /// Property predicates
     pub property_predicates: Vec<PropertyPredicate>,
+    /// Resolved subtype targets per supertype symbol, from the canonical
+    /// schema (node-types `subtypes`). A pattern naming a supertype matches
+    /// any node whose kind is listed here for that supertype.
+    pub subtype_targets: HashMap<SymbolId, Vec<SymbolId>>,
+    /// Identity of the language schema this query was compiled against.
+    ///
+    /// [`compile_query`](crate::query::compile_query) records it. A query
+    /// parsed without binding (or hand-built) leaves it `None`, and
+    /// schema-bound document matching then refuses with
+    /// [`QuerySchemaError::UnboundQuery`](crate::query::QuerySchemaError)
+    /// instead of returning an empty capture list.
+    pub schema_identity: Option<QuerySchemaIdentity>,
+    /// Node-kind names recorded at compile time for every symbol a pattern
+    /// references, plus every resolved subtype target.
+    ///
+    /// Symbol ids alone cannot detect an id-space change between two schemas
+    /// that declare the same names, so these names are part of the recorded
+    /// binding: an execution-time entry compares them with the document's own
+    /// id-to-kind mapping.
+    pub kind_names: BTreeMap<SymbolId, String>,
 }
 
 /// A single pattern in a query
@@ -29,15 +51,43 @@ pub struct Pattern {
     pub start_byte: usize,
 }
 
+/// What the node at a [`PatternNode`] has to be.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub enum NodeTest {
+    /// The kind in [`PatternNode::symbol`], or one of its subtypes.
+    #[default]
+    Kind,
+    /// Any named node, written `(_)`.
+    AnyNamed,
+    /// Any node, written `_`.
+    Any,
+    /// An anonymous token with this text, written `"text"`.
+    Token(String),
+    /// What any one of these patterns matches, written `[...]`.
+    OneOf(Vec<PatternChild>),
+}
+
 /// A node in a query pattern
 #[derive(Debug, Clone)]
 pub struct PatternNode {
+    /// What the node has to be. Every test but [`NodeTest::Kind`] leaves
+    /// `symbol` unused.
+    pub test: NodeTest,
     /// Symbol ID (node type)
     pub symbol: SymbolId,
-    /// Child patterns
+    /// Child patterns, in written sequence order. Field assertions added
+    /// through [`PatternNode::add_field`] appear here as
+    /// [`PatternChild::Field`], interleaved with unfielded children exactly
+    /// as written, so sequence matching preserves field/child order.
     pub children: Vec<PatternChild>,
-    /// Field assertions
-    pub fields: HashMap<String, PatternNode>,
+    /// Field assertions in written (insertion) order, mirroring the
+    /// [`PatternChild::Field`] entries in `children`. Kept for field-only
+    /// lookups; matchers skip entries already sequenced in `children`.
+    /// Re-adding a field replaces its pattern but keeps its first position.
+    /// Fields inside a mirrored pattern appear only in its `children`. A
+    /// full mirror at every level would double the pattern at each one.
+    pub fields: IndexMap<String, PatternNode>,
     /// Capture name (if this node is captured)
     pub capture: Option<u32>,
     /// Whether this is a named node
@@ -50,8 +100,28 @@ pub struct PatternNode {
 #[derive(Debug, Clone)]
 pub enum PatternChild {
     Node(PatternNode),
+    /// A quoted token without a capture or quantifier. With one it is a
+    /// [`PatternChild::Node`] whose test is [`NodeTest::Token`].
     Token(String),
     Anchor,
+    /// A `name: (node)` field assertion in sequence position: it matches
+    /// only a child carrying that field name, at this point in the child
+    /// sequence, rather than anywhere among the node's children.
+    Field {
+        /// Required field name on the matched child.
+        name: String,
+        /// Pattern the field child must match.
+        node: Box<PatternNode>,
+    },
+}
+
+/// One way to fill the place of a pattern node.
+#[derive(Clone, Copy)]
+pub(crate) enum Branch<'a> {
+    /// A node, with the field that its branch names.
+    Node(Option<&'a str>, &'a PatternNode),
+    /// A quoted token, with the field that its branch names.
+    Token(Option<&'a str>),
 }
 
 /// Quantifiers for pattern nodes
@@ -145,14 +215,31 @@ pub enum QueryError {
     #[error("Invalid field name: {0}")]
     InvalidField(String),
 
+    #[error("Node type {child} is not an admitted child of {owner}")]
+    InvalidChild { owner: String, child: String },
+
+    #[error(
+        "Quantifier {quantifier} on {child} requires {requirement} in {owner}",
+        requirement = if *.quantifier == "?" { "an optional child or field" } else { "a repeated child or field" }
+    )]
+    InvalidQuantifier {
+        owner: String,
+        child: String,
+        quantifier: &'static str,
+    },
+
     #[error("Invalid capture name: {0}")]
     InvalidCapture(String),
 
     #[error("Invalid predicate: {0}")]
     InvalidPredicate(String),
 
-    #[error("Regex error: {0}")]
-    RegexError(String),
+    #[error("Invalid regex at position {position}: {message} (pattern: {pattern:?})")]
+    RegexError {
+        position: usize,
+        pattern: String,
+        message: String,
+    },
 
     #[error("Capture index out of bounds: {0}")]
     CaptureIndexOutOfBounds(u32),
@@ -167,6 +254,9 @@ impl Query {
             capture_names: HashMap::new(),
             property_settings: Vec::new(),
             property_predicates: Vec::new(),
+            subtype_targets: HashMap::new(),
+            schema_identity: None,
+            kind_names: BTreeMap::new(),
         }
     }
 
@@ -197,13 +287,47 @@ impl PatternNode {
     /// Create a new pattern node
     pub fn new(symbol: SymbolId, is_named: bool) -> Self {
         PatternNode {
+            test: NodeTest::Kind,
             symbol,
             children: Vec::new(),
-            fields: HashMap::new(),
+            fields: IndexMap::new(),
             capture: None,
             is_named,
             quantifier: Quantifier::One,
         }
+    }
+
+    /// Create a pattern node with a test other than a node kind.
+    pub fn matching(test: NodeTest) -> Self {
+        let is_named = !matches!(test, NodeTest::Any | NodeTest::Token(_));
+        PatternNode {
+            test,
+            ..Self::new(SymbolId(0), is_named)
+        }
+    }
+
+    /// The patterns that can take this node's place: the branches of a
+    /// `[...]`, or the node itself. Nested lists are flattened.
+    pub(crate) fn branches(&self) -> Vec<Branch<'_>> {
+        let mut found = Vec::new();
+        let mut pending = vec![Branch::Node(None, self)];
+        while let Some(branch) = pending.pop() {
+            let Branch::Node(field, node) = branch else {
+                found.push(branch);
+                continue;
+            };
+            let NodeTest::OneOf(patterns) = &node.test else {
+                found.push(branch);
+                continue;
+            };
+            pending.extend(patterns.iter().rev().filter_map(|pattern| match pattern {
+                PatternChild::Node(node) => Some(Branch::Node(field, node)),
+                PatternChild::Field { name, node } => Some(Branch::Node(Some(name), node)),
+                PatternChild::Token(_) => Some(Branch::Token(field)),
+                PatternChild::Anchor => None,
+            }));
+        }
+        found
     }
 
     /// Set the capture for this node
@@ -223,9 +347,60 @@ impl PatternNode {
         self.children.push(child);
     }
 
-    /// Add a field assertion
+    /// Copy this pattern without the `fields` entries its `children` repeat.
+    fn without_nested_mirrors(&self) -> PatternNode {
+        let strip = |children: &[PatternChild]| -> Vec<_> {
+            children
+                .iter()
+                .map(|child| match child {
+                    PatternChild::Node(node) => PatternChild::Node(node.without_nested_mirrors()),
+                    PatternChild::Field { name, node } => PatternChild::Field {
+                        name: name.clone(),
+                        node: Box::new(node.without_nested_mirrors()),
+                    },
+                    PatternChild::Token(_) | PatternChild::Anchor => child.clone(),
+                })
+                .collect()
+        };
+        let children = strip(&self.children);
+        // The branches of a list can hold fields of their own.
+        let test = match &self.test {
+            NodeTest::OneOf(branches) => NodeTest::OneOf(strip(branches)),
+            test => test.clone(),
+        };
+        // Entries inserted directly into `fields` have no other copy.
+        let fields = self
+            .fields
+            .iter()
+            .filter(|(field, _)| {
+                !children.iter().any(
+                    |child| matches!(child, PatternChild::Field { name, .. } if name == *field),
+                )
+            })
+            .map(|(field, node)| (field.clone(), node.without_nested_mirrors()))
+            .collect();
+        PatternNode {
+            test,
+            symbol: self.symbol,
+            children,
+            fields,
+            capture: self.capture,
+            is_named: self.is_named,
+            quantifier: self.quantifier,
+        }
+    }
+
+    /// Add a field assertion at the current sequence position: it is
+    /// mirrored in `fields` and sequenced in `children` as
+    /// [`PatternChild::Field`], interleaved with any unfielded children
+    /// added before or after it.
     pub fn add_field(&mut self, field_name: String, node: PatternNode) {
-        self.fields.insert(field_name, node);
+        self.fields
+            .insert(field_name.clone(), node.without_nested_mirrors());
+        self.children.push(PatternChild::Field {
+            name: field_name,
+            node: Box::new(node),
+        });
     }
 }
 

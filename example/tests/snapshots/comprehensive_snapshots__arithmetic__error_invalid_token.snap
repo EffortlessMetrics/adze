@@ -6,31 +6,21 @@ Err(
     [
         ParseError {
             reason: UnexpectedToken(
-                "end",
+                "abc; expected one of: number",
             ),
             start: 0,
-            end: 0,
+            end: 3,
+            expected: [
+                "number",
+            ],
         },
         ParseError {
-            reason: UnexpectedToken(
-                "end",
-            ),
-            start: 1,
-            end: 1,
-        },
-        ParseError {
-            reason: UnexpectedToken(
-                "end",
-            ),
-            start: 2,
-            end: 2,
-        },
-        ParseError {
-            reason: UnexpectedToken(
-                "end",
-            ),
+            reason: UnexpectedEof,
             start: 3,
             end: 3,
+            expected: [
+                "number",
+            ],
         },
     ],
 )

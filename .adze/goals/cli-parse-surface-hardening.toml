@@ -1,0 +1,78 @@
+id = "adze-cli-parse-surface-hardening"
+title = "Adze CLI Parse Surface Hardening"
+status = "complete"
+owner = "cli/product"
+created = "2026-05-21"
+archived = "2026-05-21"
+
+objective = """
+Make the checked-out `adze parse` command more useful without changing release
+claims: harden static selected-tree output through generated `parse_document()`,
+keep document projection modes proof-backed, and preserve honest boundaries for
+dynamic parse, stable schemas, and crates.io install claims.
+"""
+
+handoff = """
+Release and crates.io install work remains blocked on explicit human
+authorization tracked by EffortlessMetrics/adze-swarm#325. This active goal is
+the non-release continuation lane for CLI parse-surface hardening in
+adze-swarm.
+"""
+
+end_state = [
+  "adze-swarm remains the operating repo for CLI implementation and proof work.",
+  "public adze remains the release, public-intake, promotion, tag, publish, signing, and Cargo-token surface.",
+  "No release tag, crate publish, signing, Cargo-token, or crates.io install-receipt work happens in this lane.",
+  "Static CLI parse output uses generated parse_document() rather than a second parse truth.",
+  "Existing document projection modes keep their schema-envelope and recovery-diagnostics receipts.",
+  "Unsupported modes fail explicitly until behavior and support-tier proof land.",
+  "Stable CLI/WASM schema claims are not promoted without proof receipts and source-of-truth updates.",
+]
+
+[[work_item]]
+id = "cli-parse-surface-source-of-truth"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0013-cli-parse-surface-hardening.md"
+spec = "ADZE-SPEC-0011"
+adr = "ADZE-ADR-0001"
+plan = "plans/cli-parse-surface/implementation-plan.md"
+issues = [325]
+prs = [457]
+commands = [
+  "cargo run -q -p xtask -- check-active-goal --mode blocking",
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "git diff --check",
+]
+
+[[work_item]]
+id = "static-cli-selected-tree-output"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0013-cli-parse-surface-hardening.md"
+spec = "ADZE-SPEC-0008"
+adr = "ADZE-ADR-0001"
+plan = "plans/cli-parse-surface/implementation-plan.md"
+blocked_by = ["cli-parse-surface-source-of-truth"]
+prs = [458]
+commands = [
+  "cargo test -p adze-cli test_parse_document_projection_modes_emit_schema_envelopes -- --exact --nocapture",
+  "cargo test -p adze-cli parse_document_json_modes_emit_recovery_diagnostics -- --exact --nocapture",
+  "cargo test -p adze-cli test_parse_static_tree_mode_emits_document_backed_tree -- --exact --nocapture",
+  "cargo test -p adze-cli test_parse_static_non_document_modes_are_explicitly_unimplemented -- --exact --nocapture",
+  "git diff --check",
+]
+
+[[work_item]]
+id = "cli-parse-surface-closeout"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0013-cli-parse-surface-hardening.md"
+spec = "ADZE-SPEC-0011"
+adr = "ADZE-ADR-0001"
+plan = "plans/cli-parse-surface/implementation-plan.md"
+blocked_by = ["static-cli-selected-tree-output"]
+issues = [325]
+prs = [459]
+commands = [
+  "cargo run -q -p xtask -- check-active-goal --mode blocking",
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "git diff --check",
+]

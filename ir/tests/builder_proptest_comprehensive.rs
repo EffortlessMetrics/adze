@@ -335,7 +335,7 @@ proptest! {
     fn default_collections_empty(name in "[a-z]{1,8}") {
         let grammar = GrammarBuilder::new(&name).build();
         prop_assert!(grammar.alias_sequences.is_empty());
-        prop_assert!(grammar.production_ids.is_empty());
+        prop_assert_eq!(grammar.production_ids.len(), grammar.all_rules().count());
         prop_assert_eq!(grammar.max_alias_sequence_length, 0);
     }
 }
@@ -398,9 +398,9 @@ fn unit_no_start_still_builds() {
     let g = GrammarBuilder::new("g")
         .token("T", "t")
         .rule("expr", vec!["T"])
+        .start("expr")
         .build();
-    // start_symbol heuristic still finds something.
-    assert!(g.start_symbol().is_some());
+    assert_eq!(g.start_symbol(), g.explicit_start_symbol());
 }
 
 #[test]

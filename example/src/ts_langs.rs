@@ -3,10 +3,13 @@
 use adze::ts_compat::Language;
 use std::sync::Arc;
 
-/// Build a `Language` from the generated Tree-sitter style tables for arithmetic.
-/// Creates a minimal working parse table that will parse arithmetic expressions.
+/// Build the arithmetic fixture for the `ts_compat` examples and tests.
+///
+/// The generated `LANGUAGE` supplies counts and the end-of-input symbol.
+/// This fixture defines its own symbol IDs, grammar and parse table for
+/// numbers, subtraction and multiplication.
 pub fn arithmetic() -> Arc<Language> {
-    use crate::arithmetic::generated::{LANGUAGE, SMALL_PARSE_TABLE, SMALL_PARSE_TABLE_MAP};
+    use crate::arithmetic::generated::LANGUAGE;
     use adze::adze_glr_core::{Action, GotoIndexing, ParseRule, ParseTable, SymbolMetadata};
     use adze::adze_ir::{Grammar, RuleId, StateId, SymbolId};
     use std::collections::BTreeMap;
@@ -20,15 +23,7 @@ pub fn arithmetic() -> Arc<Language> {
     let mut grammar = Grammar::default();
     grammar.name = "arithmetic".to_string();
 
-    // Populate symbol names - hardcoded for arithmetic grammar
-    // Based on the generated arithmetic grammar symbols:
-    // 0: end (EOF)
-    // 1: number token
-    // 2: "+"
-    // 3: "-"
-    // 4: _whitespace
-    // 5-10: intermediate non-terminals
-    // 11: Expression
+    // These ids match the manual actions and grammar rules below.
     let symbol_names = vec![
         "end",                    // 0
         "*",                      // 1
@@ -54,7 +49,7 @@ pub fn arithmetic() -> Arc<Language> {
     use adze::adze_ir::{Token, TokenPattern};
 
     // Add the basic tokens that the lexer needs
-    // Symbols from generated parser:
+    // Token IDs in this fixture:
     // 1: * (multiplication)
     // 3: - (subtraction)
     // 4: number
@@ -82,7 +77,8 @@ pub fn arithmetic() -> Arc<Language> {
             fragile: false,
         },
     );
-    // Whitespace is handled as extra, not a normal token
+    // The lexer handles _whitespace separately from the three input tokens.
+    grammar.extras.push(SymbolId(2));
 
     // Create symbol metadata
     let mut symbol_metadata = Vec::with_capacity(symbol_count);
@@ -94,14 +90,20 @@ pub fn arithmetic() -> Arc<Language> {
             format!("symbol_{}", i)
         };
         let symbol_id = SymbolId(i as u16);
+        let is_extra = grammar.extras.contains(&symbol_id);
         symbol_metadata.push(SymbolMetadata {
             name,
-            is_visible: true,
-            is_named: !is_token || i == 1, // number is named, operators are not
+            is_visible: !is_extra,
+            // The number regex denotes a named token. Literal operators
+            // stay anonymous, independent of their position in the table.
+            is_named: !is_token
+                || grammar.tokens.get(&symbol_id).is_some_and(|token| {
+                    matches!(token.pattern, TokenPattern::Regex(_)) && !token.name.starts_with('_')
+                }),
             is_supertype: false,
             // Additional fields required by GLR core API contracts
             is_terminal: is_token,
-            is_extra: false,   // TODO: determine if this symbol is extra
+            is_extra,
             is_fragile: false, // Not used in this test case
             symbol_id,
         });
@@ -112,7 +114,7 @@ pub fn arithmetic() -> Arc<Language> {
     let mut goto_table: Vec<Vec<StateId>> = vec![vec![StateId(0); symbol_count]; state_count];
 
     // Create a more complete action table for arithmetic parsing
-    // Symbol IDs from generated parser:
+    // Symbol IDs in this fixture:
     // 0: EOF
     // 1: * (multiplication)
     // 2: whitespace (extra)
@@ -264,7 +266,7 @@ pub fn arithmetic() -> Arc<Language> {
         token_count,
         external_token_count: LANGUAGE.external_token_count as usize,
         lex_modes: vec![],
-        extras: vec![SymbolId(4)], // whitespace
+        extras: grammar.extras.clone(),
         dynamic_prec_by_rule: vec![],
         rule_assoc_by_rule: vec![],
         alias_sequences: vec![],

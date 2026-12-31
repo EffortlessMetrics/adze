@@ -3,10 +3,9 @@
 > **Status:** Internal optimization surface. Use the support-tier ledger and
 > benchmark receipts for product claims.
 
-The arena allocator's historical arena-vs-Box microbenchmarks report
-**3.7x-5.0x faster** parse tree allocation with **99%+ fewer allocations**
-compared to Box-based allocation. Treat these as allocator microbenchmark
-receipts, not parser throughput guarantees.
+Historical arena-vs-Box microbenchmarks existed for this allocator path. Treat
+this page as design context, not as a current parser throughput guarantee or
+product benchmark receipt.
 
 ## Quick Example
 
@@ -27,27 +26,22 @@ assert_eq!(arena.get(child1).value(), 1);
 arena.reset();
 ```
 
-## Performance at a Glance
+## Measurement Boundary
 
-| Metric | Result | Target |
-|--------|--------|--------|
-| Speedup | **3.7x-5.0x** | ≥20% (1.2x) |
-| Allocation Reduction | **99%+** | ≥50% |
-| Memory Reuse | **Zero-cost reset** | N/A |
+Use `cargo bench -p adze-benchmarks --bench arena_vs_box_allocation` when evaluating allocator
+changes. Record the command, commit, hardware, and benchmark output before
+citing concrete allocation speedup or allocation-reduction numbers.
 
-### Benchmark Results (10,000 nodes)
-
-- **Arena**: 80.7 µs, ~10 allocations
-- **Box**: 401 µs, 10,000 allocations
-- **Speedup**: 5.0x
+The public product performance story remains in
+[`docs/perf/baselines.md`](../perf/baselines.md) and
+[`docs/status/SUPPORT_TIERS.md`](../status/SUPPORT_TIERS.md).
 
 ## When to Use
 
 ✅ **Use arena allocation when:**
-- Parsing files (most common case)
-- Building ASTs or parse trees
-- Need predictable performance
-- Want to reuse memory across parses
+- Building ASTs or parse trees in code that already owns the arena lifecycle
+- You want chunked allocation and handle-based references
+- You want to evaluate reuse across repeated parse-like workloads
 
 ❌ **Consider alternatives when:**
 - Nodes need individual lifetimes
@@ -73,49 +67,30 @@ arena.reset();
 arena.len()           // Node count
 arena.capacity()      // Total capacity
 arena.num_chunks()    // Chunk count
-arena.memory_usage()  // Bytes used
+arena.memory_usage()  // Chunk bytes, without child lists stored elsewhere
 ```
 
-## Node Data: TreeNodeData
+## Node data
 
-The arena stores **TreeNodeData** - a 64-byte struct optimized for parse tree nodes:
+Each arena slot holds a `TreeNode`. Its child handles are in a
+[`TreeNodeData`](../../runtime/src/tree_node_data.rs), a record with a symbol,
+a byte range, flags and up to three child handles inline. A test limits
+`TreeNodeData` to 64 bytes.
 
-```rust
-use adze::tree_node_data::TreeNodeData;
+## Handles and safety
 
-// Create node data
-let leaf = TreeNodeData::leaf(5, 0, 10);  // symbol, start, end
-let branch = TreeNodeData::branch(10, 0, 50, children);
-
-// Access data
-node.symbol();        // Symbol/kind ID
-node.byte_range();    // (start, end)
-node.child_count();   // Number of children
-node.children();      // &[NodeHandle]
-node.is_named();      // Node flags
-```
-
-**Key features**:
-- 64 bytes total (cache-friendly)
-- SmallVec children (0-3 inline, heap for more)
-- Handle-based child references
-- Packed flags (8 in 1 byte)
-
-**See**: [`TREE_NODE_DATA_SPEC.md`](specs/TREE_NODE_DATA_SPEC.md)
-
-## Safety Guarantees
-
-✅ **Miri verified** - No undefined behavior
-✅ **ASan verified** - No memory errors
-✅ **Lifetime safe** - Compile-time prevention of use-after-free
-✅ **Handle validation** - Debug assertions catch invalid handles
+References borrow the arena, so the compiler rejects a `reset()` while one is
+in use. Handles don't. A handle used after `reset()` panics if its position is
+empty, and returns the new node if the position was filled again. Discard
+every handle when you reset. The
+[full guide](../guides/ARENA_ALLOCATOR_GUIDE.md#keep-handles-valid) has the
+details.
 
 ## Documentation
 
-- **Full Guide**: [docs/guides/ARENA_ALLOCATOR_GUIDE.md](guides/ARENA_ALLOCATOR_GUIDE.md)
-- **Design Rationale**: [docs/adr/0001-arena-allocator-for-parse-trees.md](adr/0001-arena-allocator-for-parse-trees.md)
-- **Specification**: [docs/specs/ARENA_ALLOCATOR_SPEC.md](specs/ARENA_ALLOCATOR_SPEC.md)
-- **Benchmark Results**: [benchmarks/results/arena_vs_box_summary.md](../benchmarks/results/arena_vs_box_summary.md)
+- **Full Guide**: [docs/guides/ARENA_ALLOCATOR_GUIDE.md](../guides/ARENA_ALLOCATOR_GUIDE.md)
+- **Design Rationale**: [docs/adr/0001-arena-allocator-for-parse-trees.md](../adr/0001-arena-allocator-for-parse-trees.md)
+- **Benchmark Policy**: [docs/perf/baselines.md](../perf/baselines.md)
 
 ## Testing
 
@@ -127,12 +102,10 @@ cargo test -p adze arena_allocator
 cargo +nightly miri test -p adze --test arena_allocator_test
 
 # Benchmarks
-cargo bench --bench arena_vs_box_allocation
+cargo bench -p adze-benchmarks --bench arena_vs_box_allocation
 ```
 
 ## Status
 
-- ✅ **Phase 1**: Core implementation (v0.8.0)
-- 🚧 **Phase 2**: Parser integration (in progress)
-- ⏳ **Phase 3**: Default in v0.9.0
-- ⏳ **Phase 4**: Stabilize in v1.0.0
+`parser_v4` builds its trees in this arena. No product speed or memory claim
+is made for it. That needs a recorded benchmark and a support-tier entry.

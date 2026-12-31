@@ -17,6 +17,10 @@ use adze_ir::{Associativity, Grammar};
 use adze_tool::pure_rust_builder::{BuildOptions, BuildResult, build_parser};
 use tempfile::TempDir;
 
+#[path = "support/private_output.rs"]
+mod private_output;
+use private_output::{assert_artifacts, in_private_directory};
+
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 fn tmp_opts(emit: bool, compress: bool) -> (TempDir, BuildOptions) {
@@ -213,19 +217,16 @@ fn test_no_tokens_error_is_descriptive() {
 // =========================================================================
 
 #[test]
-fn test_no_rules_with_matching_token_succeeds() {
-    // After the improved pattern wrapper heuristic (#92), a grammar with no
-    // explicit rules but a token whose name is contained in the start symbol
-    // name (e.g., token "A" matched by "stArt".contains("a")) gets a wrapper
-    // rule injected automatically, so this now succeeds.
+fn test_no_rules_without_explicit_wrapper_relation_fails() {
+    // Without explicit wrapper metadata, a start symbol with no rules cannot build.
     let g = GrammarBuilder::new("pe_v8_norules")
         .token("A", "a")
         .start("start")
         .build();
     let result = try_build(g);
     assert!(
-        result.is_ok(),
-        "grammar with heuristic-matchable token should succeed: {result:?}"
+        result.is_err(),
+        "grammar without rules or explicit wrapper relation should fail: {result:?}"
     );
 }
 
@@ -360,13 +361,16 @@ fn test_both_flags_false_succeeds() {
 
 #[test]
 fn test_empty_out_dir_succeeds() {
-    let opts = BuildOptions {
-        out_dir: String::new(),
-        emit_artifacts: false,
-        compress_tables: true,
-    };
-    let result = build_parser(minimal("pe_v8_emptydir"), opts);
-    assert!(result.is_ok());
+    in_private_directory(|| {
+        let opts = BuildOptions {
+            out_dir: String::new(),
+            emit_artifacts: false,
+            compress_tables: true,
+        };
+        let result = build_parser(minimal("pe_v8_emptydir"), opts);
+        assert!(result.is_ok());
+        assert_artifacts("", "pe_v8_emptydir", false);
+    });
 }
 
 // =========================================================================

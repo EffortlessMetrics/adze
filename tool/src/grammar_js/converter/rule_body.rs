@@ -1,6 +1,33 @@
-use super::{GrammarJsConverter, JsRule, hidden_pattern_token_name};
-use adze_ir::{Associativity, Grammar, PrecedenceKind, Symbol, SymbolId, TokenPattern};
-use anyhow::Result;
+use super::GrammarJsConverter;
+use super::JsRule;
+use adze_ir::{Associativity, Grammar, PrecedenceKind, Symbol, SymbolId};
+use anyhow::{Context, Result};
+
+/// A level outside the table's range must fail instead of wrapping, because a
+/// wrapped level is negative and reverses the grouping.
+pub(super) fn static_level(value: i32) -> Result<PrecedenceKind> {
+    i16::try_from(value)
+        .map(PrecedenceKind::Static)
+        .with_context(|| {
+            format!(
+                "precedence level {value} is out of range: use a level from {} to {}",
+                i16::MIN,
+                i16::MAX
+            )
+        })
+}
+
+pub(super) fn dynamic_score(value: i32) -> Result<PrecedenceKind> {
+    i8::try_from(value)
+        .map(|score| PrecedenceKind::Dynamic(i16::from(score)))
+        .with_context(|| {
+            format!(
+                "dynamic precedence {value} is out of range: use a score from {} to {}",
+                i8::MIN,
+                i8::MAX
+            )
+        })
+}
 
 impl GrammarJsConverter {
     pub(super) fn convert_rule_body(
@@ -10,8 +37,17 @@ impl GrammarJsConverter {
         lhs: SymbolId,
     ) -> Result<()> {
         match rule {
-            JsRule::String { value } => self.convert_string_rule(grammar, lhs, value),
-            JsRule::Pattern { value } => self.convert_pattern_rule(grammar, lhs, value),
+            JsRule::String { .. }
+            | JsRule::Pattern { .. }
+            | JsRule::Token { .. }
+            | JsRule::ImmediateToken { .. } => {
+                // A lower-level leaf is local to this alternative. Its helper
+                // LHS is never a cache key for another alternative.
+                for token in self.lower_lexical_leaf(grammar, rule)? {
+                    self.add_rule(grammar, lhs, vec![Symbol::Terminal(token)], None, None)?;
+                }
+                Ok(())
+            }
             JsRule::Symbol { name } => self.convert_symbol_rule(grammar, lhs, name),
             JsRule::Seq { members } => self.convert_sequence_rule(grammar, lhs, members),
             JsRule::Choice { members } => self.convert_choice_rule(grammar, lhs, members),
@@ -23,56 +59,41 @@ impl GrammarJsConverter {
                 grammar,
                 lhs,
                 content,
-                Some(PrecedenceKind::Static(*value as i16)),
+                Some(static_level(*value)?),
                 None,
             ),
             JsRule::PrecLeft { value, content } => self.convert_precedence_rule(
                 grammar,
                 lhs,
                 content,
-                Some(PrecedenceKind::Static(*value as i16)),
+                Some(static_level(*value)?),
                 Some(Associativity::Left),
             ),
             JsRule::PrecRight { value, content } => self.convert_precedence_rule(
                 grammar,
                 lhs,
                 content,
-                Some(PrecedenceKind::Static(*value as i16)),
+                Some(static_level(*value)?),
                 Some(Associativity::Right),
             ),
-            _ => {
-                // For other rule types, add a simple rule.
-                self.add_rule(grammar, lhs, vec![], None, None);
+
+            JsRule::Blank => {
+                self.add_rule(grammar, lhs, vec![], None, None)?;
                 Ok(())
             }
+            JsRule::Alias { value, .. } => {
+                anyhow::bail!(
+                    "unsupported ALIAS to '{value}' in rule conversion: alias semantics are not admitted by this converter (#1076)"
+                )
+            }
+            JsRule::PrecDynamic { value, content } => self.convert_precedence_rule(
+                grammar,
+                lhs,
+                content,
+                Some(dynamic_score(*value)?),
+                None,
+            ),
         }
-    }
-
-    fn convert_string_rule(
-        &mut self,
-        grammar: &mut Grammar,
-        lhs: SymbolId,
-        value: &str,
-    ) -> Result<()> {
-        let token_id =
-            self.get_or_create_token(grammar, value, TokenPattern::String(value.to_string()));
-        self.token_symbols.insert(lhs, token_id);
-        self.add_rule(grammar, lhs, vec![Symbol::Terminal(token_id)], None, None);
-        Ok(())
-    }
-
-    fn convert_pattern_rule(
-        &mut self,
-        grammar: &mut Grammar,
-        lhs: SymbolId,
-        value: &str,
-    ) -> Result<()> {
-        let token_name = hidden_pattern_token_name(value);
-        let token_id =
-            self.get_or_create_token(grammar, &token_name, TokenPattern::Regex(value.to_string()));
-        self.token_symbols.insert(lhs, token_id);
-        self.add_rule(grammar, lhs, vec![Symbol::Terminal(token_id)], None, None);
-        Ok(())
     }
 
     fn convert_symbol_rule(
@@ -81,30 +102,25 @@ impl GrammarJsConverter {
         lhs: SymbolId,
         name: &str,
     ) -> Result<()> {
-        let lhs_name = self
-            .symbol_names
-            .iter()
-            .find(|(_, id)| **id == lhs)
-            .map(|(n, _)| n.as_str())
-            .unwrap_or("?");
-        eprintln!("Debug: Converting SYMBOL rule: {} -> {}", lhs_name, name);
+        eprintln!(
+            "Debug: Converting SYMBOL rule: {} -> {}",
+            self.symbol_names
+                .iter()
+                .find(|(_, id)| **id == lhs)
+                .map(|(n, _)| n.as_str())
+                .unwrap_or("?"),
+            name
+        );
 
-        if let Some(&symbol_id) = self.symbol_names.get(name) {
-            eprintln!("Debug: Found symbol {} with ID {}", name, symbol_id.0);
-            eprintln!(
-                "Debug: Creating rule SymbolId({}) -> [NonTerminal(SymbolId({}))]",
-                lhs.0, symbol_id.0
-            );
-            self.add_rule(
-                grammar,
-                lhs,
-                vec![Symbol::NonTerminal(symbol_id)],
-                None,
-                None,
-            );
+        let &symbol_id = self.symbol_names.get(name).ok_or_else(|| {
+            anyhow::anyhow!("Symbol '{name}' referenced but not found in grammar rules")
+        })?;
+        let symbol = if self.grammar_js.is_external(name) {
+            Symbol::External(symbol_id)
         } else {
-            eprintln!("Debug: Symbol {} not found in symbol_names!", name);
-        }
+            Symbol::NonTerminal(symbol_id)
+        };
+        self.add_rule(grammar, lhs, vec![symbol], None, None)?;
         Ok(())
     }
 
@@ -114,8 +130,9 @@ impl GrammarJsConverter {
         lhs: SymbolId,
         members: &[JsRule],
     ) -> Result<()> {
-        let (rhs, fields) = self.seq_to_rhs_and_fields(grammar, members);
-        self.add_rule_with_fields(grammar, lhs, rhs, None, None, fields);
+        let (rhs, fields) = self.seq_to_rhs_and_fields(grammar, members)?;
+
+        self.add_rule_with_fields(grammar, lhs, rhs, None, None, fields)?;
         Ok(())
     }
 
@@ -126,7 +143,7 @@ impl GrammarJsConverter {
         value: &JsRule,
     ) -> Result<()> {
         self.convert_rule_body(grammar, value, lhs)?;
-        self.add_rule(grammar, lhs, vec![], None, None);
+        self.add_rule(grammar, lhs, vec![], None, None)?;
         Ok(())
     }
 
@@ -138,20 +155,28 @@ impl GrammarJsConverter {
         include_empty: bool,
     ) -> Result<()> {
         if include_empty {
-            self.add_rule(grammar, lhs, vec![], None, None);
+            self.add_rule(grammar, lhs, vec![], None, None)?;
         } else {
             self.convert_rule_body(grammar, content, lhs)?;
         }
 
-        if let Some(symbol) = self.rule_to_symbol(grammar, content) {
-            self.add_rule(
-                grammar,
-                lhs,
-                vec![Symbol::NonTerminal(lhs), symbol],
-                None,
-                None,
-            );
-        }
+        let (symbol, field) = self.child_symbol(grammar, content)?;
+        let vector = !include_empty
+            && grammar.rule_names.get(&lhs).is_some_and(|name| {
+                self.plain_vectors.contains(name) && self.symbol_names.get(name) == Some(&lhs)
+            });
+        self.add_rule_with_fields(
+            grammar,
+            lhs,
+            vec![Symbol::NonTerminal(lhs), symbol],
+            None,
+            None,
+            field
+                .filter(|_| !vector)
+                .into_iter()
+                .map(|field| (field, 1))
+                .collect(),
+        )?;
         Ok(())
     }
 
@@ -165,15 +190,191 @@ impl GrammarJsConverter {
     ) -> Result<()> {
         match content {
             JsRule::Seq { members } => {
-                let (rhs, fields) = self.seq_to_rhs_and_fields(grammar, members);
-                self.add_rule_with_fields(grammar, lhs, rhs, precedence, associativity, fields);
+                let (rhs, fields) = self.seq_to_rhs_and_fields(grammar, members)?;
+                self.add_rule_with_fields(grammar, lhs, rhs, precedence, associativity, fields)?;
             }
             _ => {
-                if let Some(symbol) = self.rule_to_symbol(grammar, content) {
-                    self.add_rule(grammar, lhs, vec![symbol], precedence, associativity);
-                }
+                let (symbol, field) = self.child_symbol(grammar, content)?;
+                self.add_rule_with_fields(
+                    grammar,
+                    lhs,
+                    vec![symbol],
+                    precedence,
+                    associativity,
+                    field.into_iter().map(|field| (field, 0)).collect(),
+                )?;
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    use crate::grammar_js::{GrammarJs, Rule as JsRule};
+    use adze_ir::Symbol;
+
+    fn delimited_list(repeat1: bool) -> adze_ir::Grammar {
+        let tail = JsRule::Seq {
+            members: vec![
+                JsRule::String {
+                    value: ",".to_string(),
+                },
+                JsRule::Field {
+                    name: "numbers_vec_element".to_string(),
+                    content: Box::new(JsRule::Symbol {
+                        name: "number".to_string(),
+                    }),
+                },
+            ],
+        };
+        let mut grammar_js = GrammarJs::new("delimited".to_string());
+        grammar_js.rules.insert(
+            "source_file".to_string(),
+            JsRule::Seq {
+                members: vec![
+                    JsRule::Field {
+                        name: "numbers_vec_element".to_string(),
+                        content: Box::new(JsRule::Symbol {
+                            name: "number".to_string(),
+                        }),
+                    },
+                    if repeat1 {
+                        JsRule::Repeat1 {
+                            content: Box::new(tail),
+                        }
+                    } else {
+                        JsRule::Repeat {
+                            content: Box::new(tail),
+                        }
+                    },
+                ],
+            },
+        );
+        grammar_js.rules.insert(
+            "number".to_string(),
+            JsRule::Pattern {
+                value: r"\d+".to_string(),
+            },
+        );
+        GrammarJsConverter::new(grammar_js).convert().unwrap()
+    }
+
+    fn aux_id(grammar: &adze_ir::Grammar, prefix: &str) -> adze_ir::SymbolId {
+        grammar
+            .rule_names
+            .iter()
+            .find_map(|(id, name)| name.starts_with(prefix).then_some(*id))
+            .unwrap_or_else(|| panic!("{prefix} aux should exist"))
+    }
+
+    #[test]
+    fn repeat_of_seq_keeps_delimiter_tail_1095() {
+        let grammar = delimited_list(false);
+        let repeat_aux = aux_id(&grammar, "_repeat_aux_");
+        let rules = &grammar.rules[&repeat_aux];
+        assert!(
+            rules.iter().any(|r| r.rhs.is_empty()),
+            "REPEAT tail keeps empty alternative: {rules:?}"
+        );
+        let recursive = rules
+            .iter()
+            .find(|r| r.rhs.len() == 2 && r.rhs[0] == Symbol::NonTerminal(repeat_aux))
+            .unwrap_or_else(|| panic!("REPEAT of SEQ must recurse via tail: {rules:?}"));
+        let Symbol::NonTerminal(seq_aux) = recursive.rhs[1] else {
+            panic!("tail symbol should be seq aux: {recursive:?}");
+        };
+        let seq_rules = &grammar.rules[&seq_aux];
+        assert_eq!(seq_rules.len(), 1);
+        assert_eq!(seq_rules[0].rhs.len(), 2, "seq tail is [comma, element]");
+        assert!(matches!(seq_rules[0].rhs[0], Symbol::Terminal(_)));
+        assert!(matches!(seq_rules[0].rhs[1], Symbol::Terminal(_)));
+        let element_field = grammar
+            .fields
+            .iter()
+            .find_map(|(id, name)| (name == "numbers_vec_element").then_some(*id))
+            .expect("element field");
+        assert_eq!(seq_rules[0].fields, vec![(element_field, 1)]);
+    }
+
+    #[test]
+    fn repeat_of_seq_with_token_member_keeps_element_1095() {
+        // TOKEN(PATTERN(..)) as the repeated element must convert through
+        // its content instead of being omitted from the tail sequence.
+        let tail = JsRule::Seq {
+            members: vec![
+                JsRule::String {
+                    value: ",".to_string(),
+                },
+                JsRule::Field {
+                    name: "numbers_vec_element".to_string(),
+                    content: Box::new(JsRule::Token {
+                        content: Box::new(JsRule::Pattern {
+                            value: r"\d+".to_string(),
+                        }),
+                    }),
+                },
+            ],
+        };
+        let mut grammar_js = GrammarJs::new("delimited_token".to_string());
+        grammar_js.rules.insert(
+            "source_file".to_string(),
+            JsRule::Seq {
+                members: vec![
+                    JsRule::Field {
+                        name: "numbers_vec_element".to_string(),
+                        content: Box::new(JsRule::Token {
+                            content: Box::new(JsRule::Pattern {
+                                value: r"\d+".to_string(),
+                            }),
+                        }),
+                    },
+                    JsRule::Repeat {
+                        content: Box::new(tail),
+                    },
+                ],
+            },
+        );
+        let grammar = GrammarJsConverter::new(grammar_js).convert().unwrap();
+        let repeat_aux = aux_id(&grammar, "_repeat_aux_");
+        let rules = &grammar.rules[&repeat_aux];
+        let recursive = rules
+            .iter()
+            .find(|r| r.rhs.len() == 2 && r.rhs[0] == Symbol::NonTerminal(repeat_aux))
+            .unwrap_or_else(|| panic!("REPEAT of SEQ must recurse via tail: {rules:?}"));
+        let Symbol::NonTerminal(seq_aux) = recursive.rhs[1] else {
+            panic!("tail symbol should be seq aux: {recursive:?}");
+        };
+        let seq_rules = &grammar.rules[&seq_aux];
+        assert_eq!(seq_rules.len(), 1);
+        assert_eq!(
+            seq_rules[0].rhs.len(),
+            2,
+            "seq tail keeps [comma, token element]: {seq_rules:?}"
+        );
+        assert!(matches!(seq_rules[0].rhs[0], Symbol::Terminal(_)));
+        assert!(matches!(seq_rules[0].rhs[1], Symbol::Terminal(_)));
+    }
+
+    #[test]
+    fn repeat1_of_seq_keeps_delimiter_tail_1095() {
+        let grammar = delimited_list(true);
+        let repeat_aux = aux_id(&grammar, "_repeat_aux_");
+        let rules = &grammar.rules[&repeat_aux];
+        assert!(
+            rules.iter().any(|r| {
+                r.rhs.len() == 2
+                    && matches!(r.rhs[0], Symbol::Terminal(_))
+                    && matches!(r.rhs[1], Symbol::Terminal(_))
+            }),
+            "REPEAT1 tail has a first delimiter+element production: {rules:?}"
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|r| { r.rhs.len() == 2 && r.rhs[0] == Symbol::NonTerminal(repeat_aux) }),
+            "REPEAT1 of SEQ must recurse beyond one tail element: {rules:?}"
+        );
     }
 }

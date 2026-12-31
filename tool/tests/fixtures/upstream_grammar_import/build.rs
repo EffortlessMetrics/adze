@@ -1,0 +1,121 @@
+//! Import each grammar with Adze and generate the reference with Tree-sitter.
+//! The references start from `features.json` and `tokens.json`, which
+//! Tree-sitter's own `dsl.js` wrote, so that they do not depend on Adze's
+//! evaluator.
+use adze_tool::pure_rust_builder::{
+    BuildOptions, BuildResult, build_parser_from_grammar_js, build_parser_from_grammar_json,
+};
+use std::path::{Path, PathBuf};
+
+fn options(out: &Path) -> BuildOptions {
+    BuildOptions {
+        out_dir: out.display().to_string(),
+        emit_artifacts: false,
+        compress_tables: true,
+    }
+}
+
+fn import(grammar: &Path, out: &Path) -> BuildResult {
+    println!("cargo::rerun-if-changed={}", grammar.display());
+    build_parser_from_grammar_js(grammar, options(out)).unwrap()
+}
+
+fn read(path: &str) -> String {
+    println!("cargo::rerun-if-changed={path}");
+    std::fs::read_to_string(path).unwrap()
+}
+
+/// Import the grammar in `comments.js`, once as it is and once with a pair
+/// that only the token after its second word tells from a mark and a call.
+fn comments(name: &str, out: &Path) {
+    let directory = out.join(format!("{name}_source"));
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut grammar = read("comments.js");
+    if name != "comments" {
+        for (old, new) in [
+            ("name: 'comments'", format!("name: '{name}'")),
+            ("$.item, '=', $.item", "$.item, ':', $.item".to_owned()),
+        ] {
+            assert!(grammar.contains(old));
+            grammar = grammar.replace(old, &new);
+        }
+    }
+    let scanner =
+        read("comments.c").replace("tree_sitter_comments", &format!("tree_sitter_{name}"));
+    std::fs::write(directory.join("scanner.c"), scanner).unwrap();
+    let path = directory.join("grammar.js");
+    std::fs::write(&path, &grammar).unwrap();
+    build_parser_from_grammar_js(&path, options(out)).unwrap();
+    let document = adze_tool::grammar_js::evaluate_grammar_js(&grammar).unwrap();
+    reference(name, &document.to_string(), out);
+}
+
+/// Build Tree-sitter's own parser from a `grammar.json` document.
+fn reference(name: &str, document: &str, out: &Path) {
+    let (_, c) =
+        tree_sitter_generate::generate_parser_for_grammar(document, Some((0, 25, 10))).unwrap();
+    std::fs::create_dir_all(out.join("tree_sitter")).unwrap();
+    std::fs::write(out.join("tree_sitter/parser.h"), tree_sitter::PARSER_HEADER).unwrap();
+    let parser = out.join(format!("reference_{name}.c"));
+    std::fs::write(&parser, c).unwrap();
+    cc::Build::new()
+        .std("c11")
+        .include(out)
+        .file(parser)
+        .compile(&format!("reference_{name}"));
+}
+
+fn main() {
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    import(Path::new("features.js"), &out);
+    reference("features", &read("features.json"), &out);
+
+    let tokens = import(Path::new("tokens.js"), &out);
+    reference("tokens", &read("tokens.json"), &out);
+    let from_json =
+        build_parser_from_grammar_json(Path::new("tokens.json"), options(&out.join("json")))
+            .unwrap();
+    assert_eq!(from_json.parser_code, tokens.parser_code);
+
+    import(Path::new("wrapped.js"), &out);
+    import(Path::new("spaces.js"), &out);
+    import(Path::new("trivia.js"), &out);
+    import(Path::new("keywords.js"), &out);
+    import(Path::new("overlap.js"), &out);
+    import(Path::new("helpers.js"), &out);
+    import(Path::new("renamed.js"), &out);
+    import(Path::new("joined.js"), &out);
+    // These also compile and link the scanner beside the grammar.
+    import(Path::new("scanned.js"), &out);
+    import(Path::new("readings/grammar.js"), &out);
+    import(Path::new("marks/grammar.js"), &out);
+    import(Path::new("stacks.js"), &out);
+    for (name, path) in [
+        ("keywords", "keywords.js"),
+        ("overlap", "overlap.js"),
+        ("spaces", "spaces.js"),
+        ("trivia", "trivia.js"),
+        ("helpers", "helpers.js"),
+        ("renamed", "renamed.js"),
+        ("scanned", "scanned.js"),
+        ("wrapped", "wrapped.js"),
+        ("readings", "readings/grammar.js"),
+        ("marks", "marks/grammar.js"),
+        ("stacks", "stacks.js"),
+    ] {
+        let source = read(path);
+        let document = adze_tool::grammar_js::evaluate_grammar_js(&source).unwrap();
+        reference(name, &document.to_string(), &out);
+    }
+
+    comments("comments", &out);
+    comments("forked_comments", &out);
+
+    // The test passes the grammar.js files of the published crates.
+    println!("cargo::rerun-if-env-changed=UPSTREAM_JSON");
+    import(Path::new(&std::env::var_os("UPSTREAM_JSON").unwrap()), &out);
+    if std::env::var_os("CARGO_FEATURE_GO").is_some() {
+        println!("cargo::rerun-if-env-changed=UPSTREAM_GO");
+        import(Path::new(&std::env::var_os("UPSTREAM_GO").unwrap()), &out);
+    }
+}

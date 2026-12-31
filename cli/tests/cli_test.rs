@@ -1,7 +1,4 @@
-//! CLI argument parsing tests for adze.
-//!
-//! These tests validate that clap argument parsing works correctly
-//! without running the actual commands (no end-to-end execution).
+//! End-to-end command tests for adze.
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::*;
@@ -35,11 +32,14 @@ fn test_cli_help_subcommand() {
 
 #[test]
 fn test_cli_version_flag() {
-    let mut cmd = cargo_bin_cmd!("adze");
-    cmd.arg("--version")
-        .assert()
-        .success()
-        .stdout(predicate::str::starts_with("adze"));
+    for flag in ["-V", "--version"] {
+        cargo_bin_cmd!("adze")
+            .arg(flag)
+            .assert()
+            .success()
+            .stdout(concat!("adze ", env!("CARGO_PKG_VERSION"), "\n"))
+            .stderr("");
+    }
 }
 
 #[test]
@@ -48,14 +48,15 @@ fn test_cli_version_subcommand() {
     cmd.arg("version")
         .assert()
         .success()
-        .stdout(predicate::str::starts_with("adze"));
+        .stdout(concat!("adze ", env!("CARGO_PKG_VERSION"), "\n"));
 }
 
 #[test]
 fn test_cli_no_args_shows_help() {
     let mut cmd = cargo_bin_cmd!("adze");
     cmd.assert()
-        .failure()
+        .code(2)
+        .stdout("")
         .stderr(predicate::str::contains("Usage"));
 }
 
@@ -64,8 +65,239 @@ fn test_cli_unknown_command() {
     let mut cmd = cargo_bin_cmd!("adze");
     cmd.arg("nonexistent")
         .assert()
-        .failure()
+        .code(2)
+        .stdout("")
         .stderr(predicate::str::contains("unrecognized subcommand"));
+}
+
+#[test]
+fn test_cli_help_for_every_command() {
+    // Clap includes the invoked file name in Usage, including .exe on Windows.
+    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_adze"))
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    for name in [
+        "init", "build", "parse", "test", "doc", "check", "stats", "version", "doctor",
+    ] {
+        for args in [[name, "-h"], [name, "--help"], ["help", name]] {
+            cargo_bin_cmd!("adze")
+                .args(args)
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(format!("Usage: {binary} {name}")))
+                .stderr("");
+        }
+    }
+}
+
+#[test]
+fn test_cli_usage_errors_exit_two_before_running_commands() {
+    for args in [
+        &["parse", "grammar.rs"][..],
+        &["parse", "grammar.rs", "input.txt", "--output", "unknown"],
+        &["doctor", "--format", "tree"],
+        &["version", "--version"],
+        &["help", "-v"],
+    ] {
+        cargo_bin_cmd!("adze")
+            .args(args)
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(predicate::str::contains("error:"));
+    }
+}
+
+#[test]
+fn test_cli_verbose_respects_rust_log_and_keeps_stdout_clean() {
+    let version = format!("adze {}", env!("CARGO_PKG_VERSION"));
+    for early_exit in ["help", "--help", "--version"] {
+        cargo_bin_cmd!("adze")
+            .env_remove("RUST_LOG")
+            .args(["--verbose", early_exit])
+            .assert()
+            .success()
+            .stderr("");
+    }
+    for (args, filter, debug) in [
+        (&["version"][..], None, false),
+        (&["--verbose", "version"], None, true),
+        (&["version", "-v"], None, true),
+        (&["version", "-v"], Some("off"), false),
+        (&["version"], Some("adze=debug"), true),
+    ] {
+        let mut cmd = cargo_bin_cmd!("adze");
+        cmd.args(args)
+            .env_remove("RUST_LOG")
+            .env("RUST_LOG_STYLE", "never");
+        if let Some(filter) = filter {
+            cmd.env("RUST_LOG", filter);
+        }
+        let output = cmd.assert().success().stdout(format!("{version}\n"));
+        if debug {
+            output.stderr(predicate::str::contains(format!("{version} on ")));
+        } else {
+            output.stderr("");
+        }
+    }
+}
+
+#[test]
+fn test_init_next_step_enters_the_output_project() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let parent = "Alex's [Δ] $projects";
+    let mut init = cargo_bin_cmd!("adze");
+    let result = init
+        .current_dir(temp.path())
+        .args(["init", "my-lang", "--output", parent])
+        .assert()
+        .success();
+    let stdout = std::str::from_utf8(&result.get_output().stdout).unwrap();
+    let step = stdout
+        .lines()
+        .find(|line| {
+            line.trim_start().starts_with("cd ") || line.trim_start().starts_with("Set-Location ")
+        })
+        .expect("copyable directory command")
+        .trim();
+    let expected = temp
+        .path()
+        .join(parent)
+        .join("my-lang")
+        .canonicalize()
+        .unwrap();
+
+    #[cfg(unix)]
+    {
+        let got = Command::new("sh")
+            .current_dir(temp.path())
+            .args(["-c", &format!("{step} && pwd -P")])
+            .output()
+            .expect("run printed command");
+        assert!(
+            got.status.success(),
+            "{step}: {}",
+            String::from_utf8_lossy(&got.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(got.stdout).unwrap().trim_end(),
+            expected.to_str().unwrap()
+        );
+    }
+    #[cfg(windows)]
+    {
+        assert!(step.starts_with("Set-Location -LiteralPath '"));
+        let target = step
+            .strip_prefix("Set-Location -LiteralPath '")
+            .unwrap()
+            .strip_suffix('\'')
+            .unwrap()
+            .replace("''", "'");
+        assert!(step.contains("Alex''s [Δ] $projects"));
+        assert_eq!(std::fs::canonicalize(target).unwrap(), expected);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_init_default_step_stays_local_with_cdpath() {
+    for output in [None, Some(".")] {
+        let temp = tempfile::tempdir().unwrap();
+        let elsewhere = temp.path().join("other");
+        std::fs::create_dir_all(elsewhere.join("calc")).unwrap();
+        let mut init = cargo_bin_cmd!("adze");
+        init.current_dir(temp.path()).args(["init", "calc"]);
+        if let Some(parent) = output {
+            init.args(["--output", parent]);
+        }
+        let result = init.assert().success();
+        let stdout = std::str::from_utf8(&result.get_output().stdout).unwrap();
+        let step = stdout
+            .lines()
+            .map(str::trim)
+            .find(|s| s.starts_with("cd "))
+            .unwrap();
+        let entered = Command::new("sh")
+            .env("CDPATH", elsewhere)
+            .current_dir(temp.path())
+            .args(["-c", &format!("{step} && pwd -P")])
+            .output()
+            .unwrap();
+        assert!(entered.status.success());
+        let expected = temp.path().join("calc").canonicalize().unwrap();
+        assert_eq!(
+            String::from_utf8(entered.stdout).unwrap().lines().last(),
+            expected.to_str()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_init_avoids_suggesting_lossy_or_multiline_commands() {
+    use std::os::unix::ffi::OsStrExt;
+    let temp = tempfile::tempdir().expect("tempdir");
+    for parent in [b"bad\xff".as_slice(), b"two\nlines"] {
+        let parent = std::ffi::OsStr::from_bytes(parent);
+        cargo_bin_cmd!("adze")
+            .current_dir(temp.path())
+            .args(["init", "calc", "--output"])
+            .arg(parent)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Open the calc directory"))
+            .stdout(predicate::str::contains("  cd ").not())
+            .stdout(predicate::str::contains("two\nlines").not());
+        assert!(temp.path().join(parent).join("calc/Cargo.toml").is_file());
+    }
+}
+
+#[test]
+fn test_init_names_produce_consistent_library_and_grammar_paths() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    for (name, library, grammar) in [
+        ("adze", "adze_parser", "adze"),
+        ("std", "std_parser", "std"),
+        ("core", "core_parser", "core"),
+        ("test", "test_parser", "test"),
+        ("grammar", "grammar_parser", "grammar"),
+        ("insta", "insta", "insta"),
+        ("Json-Lang", "json_lang", "json_lang"),
+        ("Type", "type_parser", "type"),
+        ("adze-cli", "adze_cli", "adze_cli"),
+        ("my-lang", "my_lang", "my_lang"),
+    ] {
+        cargo_bin_cmd!("adze")
+            .current_dir(temp.path())
+            .args(["init", name])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!("  cd ./{name}\n")));
+        let project = temp.path().join(name);
+        let read = |path| std::fs::read_to_string(project.join(path)).unwrap();
+        let manifest = read("Cargo.toml").parse::<toml::Table>().unwrap();
+        assert_eq!(manifest["package"]["name"].as_str(), Some(name));
+        let lib = manifest
+            .get("lib")
+            .and_then(|lib| lib.get("name"))
+            .and_then(toml::Value::as_str);
+        let default_lib = name.replace('-', "_");
+        assert_eq!(lib.unwrap_or(&default_lib), library, "{name}");
+        assert!(
+            manifest
+                .get("dev-dependencies")
+                .and_then(|dev| dev.get("insta"))
+                .is_none()
+        );
+        assert!(read("src/grammar.rs").contains(&format!("adze::grammar(\"{grammar}\")")));
+        assert!(read("tests/parse.rs").contains(&format!("use {library}::grammar::")));
+        assert!(read("examples/parse.rs").contains(&format!("use {library}::grammar;")));
+        let readme = read("README.md");
+        assert!(readme.contains(&format!("{library}::grammar::parse(")));
+        assert!(readme.contains(&format!("{library}::grammar::parse_document(")));
+    }
 }
 
 #[test]
@@ -85,6 +317,10 @@ fn test_init_generates_buildable_project() {
     assert!(project_dir.join("src/grammar.rs").exists());
     assert!(project_dir.join("tests/parse.rs").exists());
     assert!(project_dir.join("examples/parse.rs").exists());
+
+    let build = std::fs::read_to_string(project_dir.join("build.rs")).expect("generated build.rs");
+    assert!(build.contains("adze_tool::try_build_parsers("));
+    assert!(!build.contains("adze_tool::build_parsers("));
 
     let status = Command::new("cargo")
         .arg("test")
@@ -125,6 +361,687 @@ fn test_init_generates_buildable_project() {
         .success();
 }
 
+fn write_tiny_project(dir: &std::path::Path, package: &str, test_name: &str, passes: bool) {
+    std::fs::create_dir_all(dir.join("src")).expect("create tiny project src");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!("[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n"),
+    )
+    .expect("write tiny project manifest");
+    let assertion = if passes {
+        "assert_eq!(1 + 1, 2);"
+    } else {
+        "assert_eq!(1 + 1, 3, \"target failure marker\");"
+    };
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        format!(
+            "#[cfg(test)]\nmod tests {{\n    #[test]\n    fn {test_name}() {{ {assertion} }}\n}}\n"
+        ),
+    )
+    .expect("write tiny project lib");
+}
+
+#[test]
+fn test_cli_test_failing_target_from_passing_caller_reports_failure() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let caller = temp.path().join("passing caller");
+    let target = temp.path().join("failing-target");
+    write_tiny_project(&caller, "passing_caller", "passing_caller_test", true);
+    write_tiny_project(&target, "failing_target", "failing_target_test", false);
+
+    let mut cmd = cargo_bin_cmd!("adze");
+    cmd.current_dir(&caller)
+        .arg("test")
+        .arg(&target)
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("failing_target_test"));
+}
+
+#[test]
+fn test_cli_test_passing_target_from_failing_caller_reports_success() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let caller = temp.path().join("failing-caller");
+    let target = temp.path().join("passing target");
+    write_tiny_project(&caller, "failing_caller", "failing_caller_test", false);
+    write_tiny_project(&target, "passing_target", "passing_target_test", true);
+
+    let mut cmd = cargo_bin_cmd!("adze");
+    cmd.current_dir(&caller)
+        .arg("test")
+        .arg(&target)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("All tests passed!"));
+}
+
+fn write_context_project(
+    dir: &std::path::Path,
+    package: &str,
+    marker: &str,
+    expected_marker: &str,
+) {
+    std::fs::create_dir_all(dir.join("src")).expect("create context project src");
+    std::fs::create_dir_all(dir.join(".cargo")).expect("create context project cargo config dir");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n"
+        ),
+    )
+    .expect("write context project manifest");
+    std::fs::write(
+        dir.join(".cargo/config.toml"),
+        format!("[env]\nADZE_AUDIT_CARGO_CONTEXT = {{ value = \"{marker}\", force = true }}\n"),
+    )
+    .expect("write context project cargo config");
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        format!(
+            "#[test]\nfn selected_context() {{\n    assert_eq!(std::env::var(\"ADZE_AUDIT_CARGO_CONTEXT\").unwrap(), \"{expected_marker}\");\n}}\n"
+        ),
+    )
+    .expect("write context project lib");
+}
+
+fn write_snapshot_project(dir: &std::path::Path, package: &str) {
+    std::fs::create_dir_all(dir.join("src")).expect("create snapshot project src");
+    // Use the starter's version range so a locked checkout fetch also
+    // supplies the independent fixture when Cargo runs offline.
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[dev-dependencies]\ninsta = \"1.40\"\n"
+        ),
+    )
+    .expect("write snapshot project manifest");
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        "#[test]\nfn greeting_snapshot() {\n    insta::assert_snapshot!(\"hello adze\");\n}\n",
+    )
+    .expect("write snapshot project lib");
+}
+
+/// Accepted `*.snap` files under a fixture project, excluding build output.
+fn accepted_snapshots(project: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut snaps = Vec::new();
+    let mut stack = vec![project.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).expect("read fixture project dir");
+        for entry in entries {
+            let path = entry.expect("read fixture dir entry").path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|name| name == "target") {
+                    continue;
+                }
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "snap") {
+                snaps.push(path);
+            }
+        }
+    }
+    snaps.sort();
+    snaps
+}
+
+#[test]
+fn test_cli_test_uses_target_cargo_config_not_caller() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let caller = temp.path().join("caller");
+    let target = temp.path().join("target");
+    write_context_project(&caller, "audit_caller", "caller", "caller");
+    write_context_project(&target, "audit_target", "target", "target");
+
+    // Control: a direct cargo invocation from each project directory passes
+    // against that directory's own configuration.
+    for dir in [&caller, &target] {
+        let status = Command::new("cargo")
+            .arg("test")
+            .arg("--quiet")
+            .current_dir(dir)
+            .status()
+            .expect("run direct cargo test control");
+        assert!(
+            status.success(),
+            "direct cargo test in {} should pass against its own config",
+            dir.display()
+        );
+    }
+
+    // The CLI must run the target's test under the target's configuration
+    // even when invoked from the caller's directory.
+    let mut cmd = cargo_bin_cmd!("adze");
+    cmd.current_dir(&caller)
+        .arg("test")
+        .arg(&target)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("selected_context"))
+        .stdout(predicate::str::contains("All tests passed!"));
+}
+
+#[test]
+fn test_cli_test_relative_and_manifest_forms_keep_target_context() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let caller = temp.path().join("caller");
+    let target = temp.path().join("target");
+    write_context_project(&caller, "rel_caller", "caller", "caller");
+    write_context_project(&target, "rel_target", "target", "target");
+
+    // Relative inputs must resolve against the caller's working directory
+    // before the child adopts the target directory.
+    for input in ["../target", "../target/Cargo.toml"] {
+        let mut cmd = cargo_bin_cmd!("adze");
+        cmd.current_dir(&caller)
+            .arg("test")
+            .arg(input)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("All tests passed!"));
+    }
+
+    for input in [target.clone(), target.join("Cargo.toml")] {
+        let mut cmd = cargo_bin_cmd!("adze");
+        cmd.current_dir(&caller)
+            .arg("test")
+            .arg(&input)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("All tests passed!"));
+    }
+
+    // Default `.` still tests the project in the current directory.
+    let mut cmd = cargo_bin_cmd!("adze");
+    cmd.current_dir(&target)
+        .arg("test")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("All tests passed!"));
+}
+
+#[test]
+fn test_cli_test_space_and_unicode_paths_keep_target_context() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let caller = temp.path().join("caller with space");
+    let target = temp.path().join("targét ünïcode");
+    write_context_project(&caller, "space_caller", "caller", "caller");
+    write_context_project(&target, "unicode_target", "target", "target");
+
+    let mut cmd = cargo_bin_cmd!("adze");
+    cmd.current_dir(&caller)
+        .arg("test")
+        .arg(&target)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("All tests passed!"));
+
+    let mut relative = cargo_bin_cmd!("adze");
+    relative
+        .current_dir(&caller)
+        .arg("test")
+        .arg("../targét ünïcode")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("All tests passed!"));
+}
+
+#[test]
+fn test_cli_test_nested_member_matches_direct_invocation() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let elsewhere = temp.path().join("elsewhere-caller");
+    let root = temp.path().join("ws-root");
+    let member = root.join("member-target");
+    let sibling = root.join("member-sibling");
+    for dir in [&elsewhere, &member, &sibling] {
+        std::fs::create_dir_all(dir.join("src")).expect("create workspace fixture src");
+    }
+    std::fs::create_dir_all(elsewhere.join(".cargo")).expect("create caller config dir");
+    std::fs::create_dir_all(root.join(".cargo")).expect("create workspace config dir");
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"member-target\", \"member-sibling\"]\nresolver = \"2\"\n",
+    )
+    .expect("write workspace root manifest");
+    std::fs::write(
+        root.join(".cargo/config.toml"),
+        "[env]\nADZE_AUDIT_CARGO_CONTEXT = { value = \"ws-root\", force = true }\n",
+    )
+    .expect("write workspace cargo config");
+    std::fs::write(
+        elsewhere.join("Cargo.toml"),
+        "[package]\nname = \"ws_caller\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    )
+    .expect("write caller manifest");
+    std::fs::write(
+        elsewhere.join(".cargo/config.toml"),
+        "[env]\nADZE_AUDIT_CARGO_CONTEXT = { value = \"caller\", force = true }\n",
+    )
+    .expect("write caller cargo config");
+    std::fs::write(
+        elsewhere.join("src/lib.rs"),
+        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn ws_caller_test() { assert_eq!(1 + 1, 2); }\n}\n",
+    )
+    .expect("write caller lib");
+    for (dir, package, test_name, body) in [
+        (
+            &member,
+            "member_target",
+            "member_target_test",
+            "assert_eq!(std::env::var(\"ADZE_AUDIT_CARGO_CONTEXT\").unwrap(), \"ws-root\");",
+        ),
+        (
+            &sibling,
+            "member_sibling",
+            "member_sibling_test",
+            "assert_eq!(1 + 1, 2);",
+        ),
+    ] {
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        )
+        .expect("write member manifest");
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            format!("#[test]\nfn {test_name}() {{ {body} }}\n"),
+        )
+        .expect("write member lib");
+    }
+
+    // Baseline: the direct cargo invocation from the member directory.
+    let direct = Command::new("cargo")
+        .arg("test")
+        .current_dir(&member)
+        .output()
+        .expect("run direct cargo test in member dir");
+    assert!(
+        direct.status.success(),
+        "direct cargo test in member dir should pass\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&direct.stdout),
+        String::from_utf8_lossy(&direct.stderr)
+    );
+    let direct_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&direct.stdout),
+        String::from_utf8_lossy(&direct.stderr)
+    );
+    assert!(direct_combined.contains("member_target_test"));
+    let sibling_in_direct = direct_combined.contains("member_sibling_test");
+
+    // The CLI must agree with that baseline instead of inventing its own
+    // workspace scope or inheriting the caller's configuration.
+    let mut cmd = cargo_bin_cmd!("adze");
+    let output = cmd
+        .current_dir(&elsewhere)
+        .arg("test")
+        .arg(&member)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let cli_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        cli_combined.contains("member_target_test"),
+        "CLI should run the selected member's test: {cli_combined}"
+    );
+    assert_eq!(
+        cli_combined.contains("member_sibling_test"),
+        sibling_in_direct,
+        "CLI workspace scope must match the direct cargo invocation from the member dir"
+    );
+}
+
+#[test]
+fn test_cli_test_update_isolated_to_target_snapshots() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let caller = temp.path().join("caller");
+    let target = temp.path().join("target");
+    write_tiny_project(&caller, "snap_caller", "snap_caller_test", true);
+    write_snapshot_project(&target, "snap_target");
+
+    // Caller files that must remain byte-identical no matter what the target
+    // snapshot update does.
+    let caller_sentinel = caller.join("caller-sentinel.txt");
+    let caller_snapshot = caller.join("snapshots").join("caller__snap.snap");
+    std::fs::create_dir_all(caller_snapshot.parent().expect("snapshot parent"))
+        .expect("create caller snapshot dir");
+    std::fs::write(&caller_sentinel, "caller sentinel bytes\n").expect("write caller sentinel");
+    std::fs::write(&caller_snapshot, "caller snapshot bytes\n").expect("write caller snapshot");
+
+    // Shared target cache keeps the repeated fixture builds cheap; the
+    // offline flag keeps the tiny insta fixture on the local registry cache.
+    let cache = temp.path().join("target-cache");
+    let cli = |update: bool| {
+        let mut cmd = cargo_bin_cmd!("adze");
+        cmd.current_dir(&caller)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("CARGO_TARGET_DIR", &cache)
+            .arg("test")
+            .arg(&target);
+        if update {
+            cmd.arg("--update");
+        }
+        cmd
+    };
+
+    // A fresh snapshot fixture fails the normal check without accepting anything.
+    cli(false)
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("greeting_snapshot"));
+    assert!(
+        accepted_snapshots(&target).is_empty(),
+        "normal check must not accept target snapshots"
+    );
+
+    // An INSTA_UPDATE value inherited from the parent environment must not
+    // turn a normal check into a snapshot update.
+    cli(false)
+        .env("INSTA_UPDATE", "always")
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("greeting_snapshot"));
+    assert!(
+        accepted_snapshots(&target).is_empty(),
+        "normal check must not inherit INSTA_UPDATE=always from an earlier call"
+    );
+
+    // --update accepts the target snapshot and passes.
+    cli(true)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("All tests passed!"));
+    let snaps = accepted_snapshots(&target);
+    assert_eq!(
+        snaps.len(),
+        1,
+        "snapshot update should accept exactly the target snapshot: {snaps:?}"
+    );
+    assert!(
+        std::fs::read_to_string(&snaps[0])
+            .expect("read accepted snapshot")
+            .contains("hello adze"),
+        "accepted snapshot should hold the fixture value"
+    );
+
+    // Only the intended target snapshot changed.
+    assert_eq!(
+        std::fs::read_to_string(&caller_sentinel).expect("read caller sentinel"),
+        "caller sentinel bytes\n",
+        "snapshot update must leave caller files byte-identical"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&caller_snapshot).expect("read caller snapshot"),
+        "caller snapshot bytes\n",
+        "snapshot update must leave caller snapshots byte-identical"
+    );
+
+    // The accepted snapshot is stable under a later normal check.
+    cli(false)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("All tests passed!"));
+}
+
+#[test]
+fn test_cli_test_missing_or_nonproject_path_fails_before_cargo() {
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    let mut missing = cargo_bin_cmd!("adze");
+    missing
+        .current_dir(temp.path())
+        .arg("test")
+        .arg(temp.path().join("does-not-exist"))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("does not exist"));
+
+    let not_a_project = temp.path().join("not-a-project");
+    std::fs::create_dir_all(&not_a_project).expect("create non-project dir");
+    let mut cmd = cargo_bin_cmd!("adze");
+    cmd.current_dir(temp.path())
+        .arg("test")
+        .arg(&not_a_project)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("does not contain a Cargo.toml"));
+}
+
+#[test]
+fn test_init_existing_project_refusal_preserves_user_files() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut init = cargo_bin_cmd!("adze");
+    init.arg("init")
+        .arg("calc")
+        .arg("--output")
+        .arg(temp.path())
+        .assert()
+        .success();
+
+    let project_dir = temp.path().join("calc");
+    let manifest = project_dir.join("Cargo.toml");
+    let grammar = project_dir.join("src/grammar.rs");
+    let lib = project_dir.join("src/lib.rs");
+    let build = project_dir.join("build.rs");
+    let tests = project_dir.join("tests/parse.rs");
+    let example = project_dir.join("examples/parse.rs");
+    let readme = project_dir.join("README.md");
+    for (path, marker) in [
+        (&manifest, "sentinel manifest"),
+        (&grammar, "sentinel grammar"),
+        (&lib, "sentinel lib"),
+        (&build, "sentinel build"),
+        (&tests, "sentinel tests"),
+        (&example, "sentinel example"),
+        (&readme, "sentinel readme"),
+    ] {
+        std::fs::write(path, marker).expect("write file sentinel");
+    }
+
+    let mut rerun = cargo_bin_cmd!("adze");
+    rerun
+        .arg("init")
+        .arg("calc")
+        .arg("--output")
+        .arg(temp.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not empty"));
+
+    for (path, marker) in [
+        (&manifest, "sentinel manifest"),
+        (&grammar, "sentinel grammar"),
+        (&lib, "sentinel lib"),
+        (&build, "sentinel build"),
+        (&tests, "sentinel tests"),
+        (&example, "sentinel example"),
+        (&readme, "sentinel readme"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(path).expect("read preserved file"),
+            marker,
+            "refused rerun must leave {} byte-identical",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn test_init_path_like_or_invalid_names_fail_without_effects() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    // Init through a child output directory so a path escape would land on
+    // a sibling of that child (temp/escaped), not inside it.
+    let output = temp.path().join("output");
+    std::fs::create_dir_all(&output).expect("create output child dir");
+    for name in [
+        "../escaped",
+        "a/b",
+        "a\\b",
+        "..",
+        ".",
+        "9bad",
+        "type",
+        "bad name",
+        "",
+        "/abs-path-probe",
+        "C:\\abs-path-probe",
+    ] {
+        let mut cmd = cargo_bin_cmd!("adze");
+        cmd.arg("init")
+            .arg(name)
+            .arg("--output")
+            .arg(&output)
+            .assert()
+            .failure();
+    }
+
+    assert!(
+        !temp.path().join("escaped").exists(),
+        "escaped init must not create a project as a sibling of the output root"
+    );
+    assert!(
+        !output.join("escaped").exists(),
+        "escaped init must not create a project inside the output root either"
+    );
+    let entries = std::fs::read_dir(&output)
+        .expect("read output root")
+        .count();
+    assert_eq!(entries, 0, "rejected names must leave no files behind");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_init_symlinked_target_is_refused_without_effects() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let secret = temp.path().join("outside secret");
+    std::fs::create_dir_all(&secret).expect("create secret dir");
+    std::fs::write(secret.join("keep.txt"), "secret content").expect("write secret sentinel");
+    std::os::unix::fs::symlink(&secret, temp.path().join("calc")).expect("link target to secret");
+
+    let mut cmd = cargo_bin_cmd!("adze");
+    cmd.arg("init")
+        .arg("calc")
+        .arg("--output")
+        .arg(temp.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not an empty directory"));
+
+    assert_eq!(
+        std::fs::read_to_string(secret.join("keep.txt")).expect("read secret sentinel"),
+        "secret content",
+        "refused init must not follow a symlinked target"
+    );
+    assert!(
+        std::fs::symlink_metadata(temp.path().join("calc"))
+            .expect("read target metadata")
+            .file_type()
+            .is_symlink(),
+        "refused init must leave the symlink itself in place"
+    );
+}
+
+#[test]
+fn test_init_unusable_output_root_fails_before_filesystem_effects() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let blocker = temp.path().join("blocker.txt");
+    std::fs::write(&blocker, "blocker").expect("write output blocker");
+
+    let mut cmd = cargo_bin_cmd!("adze");
+    cmd.arg("init")
+        .arg("calc")
+        .arg("--output")
+        .arg(&blocker)
+        .assert()
+        .failure();
+
+    assert_eq!(
+        std::fs::read_to_string(&blocker).expect("read output blocker"),
+        "blocker",
+        "failed init must not disturb the blocking file"
+    );
+    assert!(
+        !temp.path().join("calc").exists(),
+        "failed init must not create a project directory"
+    );
+}
+
+#[test]
+fn test_init_leaves_no_staging_directories_behind() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    for name in ["calc", "other"] {
+        let mut cmd = cargo_bin_cmd!("adze");
+        cmd.arg("init")
+            .arg(name)
+            .arg("--output")
+            .arg(temp.path())
+            .assert()
+            .success();
+    }
+    // A refused rerun must not leave staging behind either.
+    let mut rerun = cargo_bin_cmd!("adze");
+    rerun
+        .arg("init")
+        .arg("calc")
+        .arg("--output")
+        .arg(temp.path())
+        .assert()
+        .failure();
+
+    let leftovers: Vec<_> = std::fs::read_dir(temp.path())
+        .expect("read output root")
+        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+        .filter(|name| name.to_string_lossy().starts_with(".adze-init-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "init must never leave staging directories behind: {leftovers:?}"
+    );
+}
+
+#[test]
+fn test_init_existing_empty_directory_is_filled() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project_dir = temp.path().join("calc");
+    std::fs::create_dir_all(&project_dir).expect("create empty project dir");
+
+    let mut cmd = cargo_bin_cmd!("adze");
+    cmd.arg("init")
+        .arg("calc")
+        .arg("--output")
+        .arg(temp.path())
+        .assert()
+        .success();
+
+    assert!(project_dir.join("Cargo.toml").exists());
+    assert!(project_dir.join("src/grammar.rs").exists());
+}
+
+#[test]
+fn test_init_hyphenated_name_generates_underscore_crate_names() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut cmd = cargo_bin_cmd!("adze");
+    cmd.arg("init")
+        .arg("my-lang")
+        .arg("--output")
+        .arg(temp.path())
+        .assert()
+        .success();
+
+    let project_dir = temp.path().join("my-lang");
+    let manifest = std::fs::read_to_string(project_dir.join("Cargo.toml"))
+        .expect("read hyphenated project manifest");
+    assert!(manifest.contains("name = \"my-lang\""));
+    let grammar = std::fs::read_to_string(project_dir.join("src/grammar.rs"))
+        .expect("read hyphenated project grammar");
+    assert!(grammar.contains("grammar(\"my_lang\")"));
+}
+
 #[test]
 fn test_init_project_supports_cli_stats_and_check_end_to_end() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -142,21 +1059,33 @@ fn test_init_project_supports_cli_stats_and_check_end_to_end() {
 
     let mut check = cargo_bin_cmd!("adze");
     check
+        .env_remove("RUST_LOG")
         .arg("check")
         .arg(&grammar)
         .assert()
         .success()
+        .stderr(predicate::str::contains("Debug:").not())
         .stdout(predicate::str::contains("Grammar syntax is valid"));
 
     let mut stats = cargo_bin_cmd!("adze");
     stats
+        .env_remove("RUST_LOG")
         .arg("stats")
         .arg(&grammar)
         .assert()
         .success()
+        .stderr(predicate::str::contains("Debug:").not())
         .stdout(predicate::str::contains("Grammar statistics"))
         .stdout(predicate::str::contains("States:"))
         .stdout(predicate::str::contains("Conflicts:"));
+
+    cargo_bin_cmd!("adze")
+        .env_remove("RUST_LOG")
+        .arg("build")
+        .arg(temp.path().join(project_name))
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Debug:").not());
 }
 
 #[test]
@@ -224,6 +1153,65 @@ pub mod grammar {
 }
 
 #[test]
+fn test_check_warns_about_every_keyword_declared_below_the_identifier() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let grammar = temp.path().join("grammar.rs");
+    let ident = r#"pub struct Ident { #[adze::leaf(pattern = "[a-z]+")] text: String }"#;
+    let value = r#"
+    #[adze::language]
+    pub enum Value {
+        True(#[adze::leaf(text = "true")] ()),
+        False(#[adze::leaf(text = "false")] ()),
+        Name(Ident),
+    }"#;
+    let check = |first: &str, second: &str| {
+        let source = format!("#[adze::grammar(\"g\")]\nmod grammar {{ {first} {second} }}\n");
+        std::fs::write(&grammar, source).expect("write grammar");
+        cargo_bin_cmd!("adze")
+            .arg("check")
+            .arg(&grammar)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Grammar syntax is valid"))
+    };
+    check(ident, value)
+        .stderr(predicate::str::contains(
+            "warning: grammar 'g': `true` can never match, because `/[a-z]+/` reads the same text",
+        ))
+        .stderr(predicate::str::contains("`false` can never match"));
+    check(value, ident).stderr(predicate::str::contains("can never match").not());
+}
+
+#[test]
+fn test_stats_lists_the_rules_and_token_of_a_conflict() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let grammar = temp.path().join("grammar.rs");
+    std::fs::write(
+        &grammar,
+        r#"
+#[adze::grammar("minus")]
+mod grammar {
+    #[adze::language]
+    pub enum Expr {
+        Name(#[adze::leaf(pattern = "[a-z]+")] String),
+        Sub(Box<Expr>, #[adze::leaf(text = "-")] (), Box<Expr>),
+    }
+}
+"#,
+    )
+    .expect("write grammar");
+
+    cargo_bin_cmd!("adze")
+        .arg("stats")
+        .arg(&grammar)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            r#"`Expr: Expr "-" Expr` can end or go on, at `-`"#,
+        ));
+}
+
+#[test]
 fn test_stats_rejects_file_without_adze_grammar() {
     let temp = tempfile::tempdir().expect("tempdir");
     let not_a_grammar = temp.path().join("not_a_grammar.rs");
@@ -245,12 +1233,123 @@ fn test_stats_rejects_file_without_adze_grammar() {
 }
 
 #[test]
-fn test_parse_static_mode_is_explicitly_unimplemented() {
+fn test_parse_static_tree_mode_emits_document_backed_tree() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let grammar = temp.path().join("grammar.rs");
+    let project_name = "parsetree";
+    let mut init = cargo_bin_cmd!("adze");
+    init.arg("init")
+        .arg(project_name)
+        .arg("--output")
+        .arg(temp.path())
+        .assert()
+        .success();
+
+    let project_dir = temp.path().join(project_name);
+    let grammar = project_dir.join("src/grammar.rs");
     let input = temp.path().join("input.txt");
-    std::fs::write(&grammar, "// dummy grammar").expect("write grammar");
-    std::fs::write(&input, "x").expect("write input");
+    std::fs::write(&input, "123").expect("write input");
+
+    let mut cmd = cargo_bin_cmd!("adze");
+    cmd.arg("parse")
+        .arg(&grammar)
+        .arg(&input)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("source_file"))
+        .stdout(predicate::str::contains("Expr"))
+        .stdout(predicate::str::contains(r"/\d+/"))
+        .stdout(predicate::str::contains("[0..3]"))
+        .stdout(predicate::str::contains("Static parse mode").not())
+        .stdout(predicate::str::contains("compiling temporary parse runner").not())
+        .stderr(predicate::str::contains("compiling temporary parse runner"));
+}
+
+#[test]
+fn test_parse_init_starter_grammar_addition_succeeds() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project_name = "parsestarter";
+    let mut init = cargo_bin_cmd!("adze");
+    init.arg("init")
+        .arg(project_name)
+        .arg("--output")
+        .arg(temp.path())
+        .assert()
+        .success();
+
+    let project_dir = temp.path().join(project_name);
+    let grammar = project_dir.join("src/grammar.rs");
+    let input = temp.path().join("input.txt");
+    std::fs::write(&input, "1 + 2").expect("write input");
+
+    let mut cmd = cargo_bin_cmd!("adze");
+    cmd.arg("parse")
+        .arg(&grammar)
+        .arg(&input)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("source_file"))
+        .stdout(predicate::str::contains("Expr_Add"))
+        .stdout(predicate::str::contains("[0..5]"));
+}
+
+#[test]
+fn test_parse_runner_names_the_missing_grammar_symbol() {
+    let temp = tempfile::tempdir().unwrap();
+    cargo_bin_cmd!("adze")
+        .current_dir(temp.path())
+        .args(["init", "calc"])
+        .assert()
+        .success();
+    let project = temp.path().join("calc");
+    let grammar = project.join("src/grammar.rs");
+    let source = std::fs::read_to_string(&grammar).unwrap();
+    let broken = source.replacen("Box<Expr>", "Box<MissingOperand>", 1);
+    assert_ne!(source, broken);
+    std::fs::write(&grammar, &broken).unwrap();
+    std::fs::write(project.join("input.txt"), "1 + 2").unwrap();
+
+    cargo_bin_cmd!("adze")
+        .current_dir(&project)
+        .env("CARGO_TERM_COLOR", "always")
+        .args([
+            "parse",
+            "src/grammar.rs",
+            "input.txt",
+            "--output",
+            "document-json",
+        ])
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("grammar.rs"))
+        .stderr(predicate::str::contains("MissingOperand"))
+        .stderr(predicate::str::contains("Expr::Add"))
+        .stderr(predicate::str::contains("grammar.rs:12:"))
+        .stderr(predicate::str::contains("adze check"))
+        .stderr(predicate::str::contains("adze-cli-parse-runner-").not())
+        .stderr(predicate::str::contains("panicked").not());
+    assert_eq!(std::fs::read_to_string(grammar).unwrap(), broken);
+}
+
+#[test]
+fn test_parse_runner_failure_surfaces_root_cause_without_warning_noise() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project_name = "parsebroken";
+    let mut init = cargo_bin_cmd!("adze");
+    init.arg("init")
+        .arg(project_name)
+        .arg("--output")
+        .arg(temp.path())
+        .assert()
+        .success();
+
+    let project_dir = temp.path().join(project_name);
+    let grammar = project_dir.join("src/grammar.rs");
+    let mut grammar_source = std::fs::read_to_string(&grammar).expect("read starter grammar");
+    grammar_source.push_str("\nfn broken() -> UndefinedType1099 { todo!() }\n");
+    std::fs::write(&grammar, grammar_source).expect("write broken grammar");
+    let input = temp.path().join("input.txt");
+    std::fs::write(&input, "1 + 2").expect("write input");
 
     let mut cmd = cargo_bin_cmd!("adze");
     cmd.arg("parse")
@@ -258,9 +1357,120 @@ fn test_parse_static_mode_is_explicitly_unimplemented() {
         .arg(&input)
         .assert()
         .failure()
-        .stderr(predicate::str::contains("unimplemented"))
-        .stdout(predicate::str::contains("adze build"))
-        .stdout(predicate::str::contains("cargo test"));
+        .stderr(predicate::str::contains("UndefinedType1099"))
+        .stderr(predicate::str::contains("warning").not())
+        .stderr(predicate::str::contains("static document projection failed").not());
+}
+
+#[test]
+fn test_parse_static_json_mode_emits_document_json() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project_name = "parsejsonstatic";
+    let mut init = cargo_bin_cmd!("adze");
+    init.arg("init")
+        .arg(project_name)
+        .arg("--output")
+        .arg(temp.path())
+        .assert()
+        .success();
+
+    let project_dir = temp.path().join(project_name);
+    let grammar = project_dir.join("src/grammar.rs");
+    let input = temp.path().join("input.txt");
+    std::fs::write(&input, "123").expect("write input");
+
+    let mut cmd = cargo_bin_cmd!("adze");
+    // Even a verbose run must leave a single JSON document on stdout.
+    let output = cmd
+        .env_remove("RUST_LOG")
+        .env("RUST_LOG_STYLE", "never")
+        .arg("parse")
+        .arg("--verbose")
+        .arg(&grammar)
+        .arg(&input)
+        .arg("--output")
+        .arg("json")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "requesting json output from the static parser",
+        ))
+        .get_output()
+        .stdout
+        .clone();
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&output).expect("static json output should be document JSON");
+    assert_eq!(json["schema"].as_str(), Some("adze.document.v1"));
+    assert_eq!(json["language"]["name"].as_str(), Some("parsejsonstatic"));
+    assert_eq!(json["source"]["byte_len"].as_u64(), Some(3));
+    assert_eq!(json["tree"]["root"]["kind"].as_str(), Some("source_file"));
+    assert!(json["diagnostics"].is_array());
+}
+
+#[test]
+fn test_parse_static_dot_mode_emits_document_backed_graph() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project_name = "parsedot";
+    let mut init = cargo_bin_cmd!("adze");
+    init.arg("init")
+        .arg(project_name)
+        .arg("--output")
+        .arg(temp.path())
+        .assert()
+        .success();
+
+    let project_dir = temp.path().join(project_name);
+    let grammar = project_dir.join("src/grammar.rs");
+    let input = temp.path().join("input.txt");
+    std::fs::write(&input, "123").expect("write input");
+
+    let mut cmd = cargo_bin_cmd!("adze");
+    cmd.arg("parse")
+        .arg(&grammar)
+        .arg(&input)
+        .arg("--output")
+        .arg("dot")
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("digraph adze_tree"))
+        .stdout(predicate::str::contains("source_file"))
+        .stdout(predicate::str::contains("Expr"))
+        .stdout(predicate::str::contains(r"/\\d+/"))
+        .stdout(predicate::str::contains("->"))
+        .stdout(predicate::str::contains("Static parse mode").not());
+}
+
+#[test]
+fn test_parse_static_sexp_mode_emits_document_backed_sexp() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project_name = "parsesexp";
+    let mut init = cargo_bin_cmd!("adze");
+    init.arg("init")
+        .arg(project_name)
+        .arg("--output")
+        .arg(temp.path())
+        .assert()
+        .success();
+
+    let project_dir = temp.path().join(project_name);
+    let grammar = project_dir.join("src/grammar.rs");
+    let input = temp.path().join("input.txt");
+    std::fs::write(&input, "123").expect("write input");
+
+    let mut cmd = cargo_bin_cmd!("adze");
+    cmd.arg("parse")
+        .arg(&grammar)
+        .arg(&input)
+        .arg("--output")
+        .arg("sexp")
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("(source_file"))
+        .stdout(predicate::str::contains("Expr"))
+        .stdout(predicate::str::contains(r"/\d+/"))
+        .stdout(predicate::str::contains("[0..3]").not())
+        .stdout(predicate::str::contains("Static parse mode").not());
 }
 
 #[test]
@@ -301,6 +1511,9 @@ fn test_parse_document_projection_modes_emit_schema_envelopes() {
 
         let json: serde_json::Value = serde_json::from_slice(&output)
             .unwrap_or_else(|err| panic!("{mode} output should be JSON: {err}"));
+        let mut expected = serde_json::to_vec_pretty(&json).unwrap();
+        expected.push(b'\n');
+        assert_eq!(output, expected, "{mode} pretty JSON with one final LF");
         assert_eq!(json["schema"].as_str(), Some(schema), "{mode} schema");
         assert_eq!(json["language"]["name"].as_str(), Some("parsejson"));
         assert!(
@@ -321,9 +1534,17 @@ fn test_parse_document_projection_modes_emit_schema_envelopes() {
     }
 }
 
+#[path = "support/streaming_recovery.rs"]
+mod streaming_recovery;
+#[path = "support/tree_diagnostics.rs"]
+mod tree_diagnostics;
+
 #[test]
 fn parse_document_json_modes_emit_recovery_diagnostics() {
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = tempfile::Builder::new()
+        .prefix("adze λ ")
+        .tempdir()
+        .expect("tempdir");
     let project_name = "parsejsonrecovery";
     let mut init = cargo_bin_cmd!("adze");
     init.arg("init")
@@ -338,7 +1559,7 @@ fn parse_document_json_modes_emit_recovery_diagnostics() {
     let input = temp.path().join("bad-input.txt");
     std::fs::write(&input, "1 + @").expect("write bad input");
 
-    let document = parse_projection(&grammar, &input, "document-json");
+    let document = parse_projection(&project_dir, &grammar, &input, "document-json");
     assert_eq!(document["schema"].as_str(), Some("adze.document.v1"));
     assert!(
         document["metadata"]["error_count"].as_u64().unwrap_or(0) > 0,
@@ -351,7 +1572,7 @@ fn parse_document_json_modes_emit_recovery_diagnostics() {
     );
     assert_bad_input_diagnostic(&document["diagnostics"][0]);
 
-    let tree = parse_projection(&grammar, &input, "tree-json");
+    let tree = parse_projection(&project_dir, &grammar, &input, "tree-json");
     assert_eq!(tree["schema"].as_str(), Some("adze.tree.v1"));
     assert_eq!(tree["document_schema"].as_str(), Some("adze.document.v1"));
     assert_eq!(
@@ -360,22 +1581,27 @@ fn parse_document_json_modes_emit_recovery_diagnostics() {
         "tree-json should project selected-tree error facts from the document: {tree:?}"
     );
 
-    let diagnostics = parse_projection(&grammar, &input, "diagnostics-json");
+    let diagnostics = parse_projection(&project_dir, &grammar, &input, "diagnostics-json");
     assert_eq!(diagnostics["schema"].as_str(), Some("adze.diagnostics.v1"));
     assert_eq!(
         diagnostics["document_schema"].as_str(),
         Some("adze.document.v1")
     );
     assert_bad_input_diagnostic(&diagnostics["diagnostics"][0]);
+    streaming_recovery::check(&project_dir);
 }
 
 fn parse_projection(
+    project: &std::path::Path,
     grammar: &std::path::Path,
     input: &std::path::Path,
     mode: &str,
 ) -> serde_json::Value {
     let mut cmd = cargo_bin_cmd!("adze");
     let output = cmd
+        .current_dir(project)
+        .env("CARGO_TARGET_DIR", project.join("target"))
+        .env("CARGO_BUILD_BUILD_DIR", project.join("target"))
         .arg("parse")
         .arg(grammar)
         .arg(input)
@@ -383,12 +1609,18 @@ fn parse_projection(
         .arg(mode)
         .assert()
         .success()
+        .stderr(predicate::str::contains("Parse failed,").not())
+        .stderr(predicate::str::contains("Parse recovered,").not())
         .get_output()
         .stdout
         .clone();
 
-    serde_json::from_slice(&output)
-        .unwrap_or_else(|err| panic!("{mode} output should be JSON: {err}"))
+    let projection = serde_json::from_slice(&output)
+        .unwrap_or_else(|err| panic!("{mode} output should be JSON: {err}"));
+    if mode == "document-json" {
+        tree_diagnostics::check(project, grammar, input, &projection);
+    }
+    projection
 }
 
 fn assert_bad_input_diagnostic(diagnostic: &serde_json::Value) {
@@ -399,12 +1631,13 @@ fn assert_bad_input_diagnostic(diagnostic: &serde_json::Value) {
         diagnostic["point_range"]["start"]["column"].as_u64(),
         Some(4)
     );
+    assert_eq!(diagnostic["found"].as_str(), Some("@"));
     assert!(
         diagnostic["expected"]
             .as_array()
             .is_some_and(|expected| expected
                 .iter()
-                .any(|token| token.as_str() == Some(r"/\d+/"))),
+                .any(|token| token.as_str() == Some("number"))),
         "diagnostics projection should preserve expected-token names: {diagnostic:?}"
     );
     assert!(
@@ -412,6 +1645,18 @@ fn assert_bad_input_diagnostic(diagnostic: &serde_json::Value) {
             .as_str()
             .is_some_and(|message| message.contains("expected one of:")),
         "diagnostics projection should preserve useful parser context: {diagnostic:?}"
+    );
+    assert!(
+        diagnostic["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("@;")),
+        "diagnostics projection should start with the offending byte: {diagnostic:?}"
+    );
+    assert!(
+        diagnostic["message"]
+            .as_str()
+            .is_some_and(|message| !message.starts_with("end;")),
+        "diagnostics projection should name the offending byte instead of EOF: {diagnostic:?}"
     );
 }
 
@@ -461,6 +1706,10 @@ fn test_init_generated_cargo_toml_is_valid() {
     assert!(
         cargo_toml.contains("pure-rust"),
         "Cargo.toml must include pure-rust feature"
+    );
+    assert!(
+        cargo_toml.contains("[workspace]"),
+        "Cargo.toml must make generated starters standalone workspace roots"
     );
 }
 
@@ -522,6 +1771,49 @@ fn test_init_generated_project_passes_check() {
     assert!(
         status.success(),
         "generated project should pass cargo check"
+    );
+}
+
+#[test]
+fn test_init_generated_project_under_parent_workspace_passes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let parent_dir = temp.path().join("parent-workspace");
+    let output_dir = parent_dir.join("scratch");
+    std::fs::create_dir_all(&output_dir).expect("create parent scratch dir");
+    std::fs::write(
+        parent_dir.join("Cargo.toml"),
+        "[workspace]\nmembers = []\nresolver = \"3\"\n",
+    )
+    .expect("write parent workspace manifest");
+
+    let project_name = "nestedlang";
+    let mut init = cargo_bin_cmd!("adze");
+    init.arg("init")
+        .arg(project_name)
+        .arg("--output")
+        .arg(&output_dir)
+        .assert()
+        .success();
+
+    let project_dir = output_dir.join(project_name);
+    let cargo_toml =
+        std::fs::read_to_string(project_dir.join("Cargo.toml")).expect("read generated Cargo.toml");
+    assert!(
+        cargo_toml.contains("[workspace]"),
+        "generated nested starter should opt out of the parent workspace"
+    );
+
+    let output = Command::new("cargo")
+        .arg("test")
+        .arg("--quiet")
+        .current_dir(&project_dir)
+        .output()
+        .expect("run cargo test for nested generated project");
+    assert!(
+        output.status.success(),
+        "nested generated project should build outside the parent workspace\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
@@ -605,6 +1897,31 @@ fn test_init_cargo_toml_references_adze_dependency() {
 }
 
 #[test]
+fn test_init_cargo_toml_has_no_verbatim_path_prefix() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project_name = "verbatimtest";
+    let mut init = cargo_bin_cmd!("adze");
+    init.arg("init")
+        .arg(project_name)
+        .arg("--output")
+        .arg(temp.path())
+        .assert()
+        .success();
+
+    let cargo_toml = std::fs::read_to_string(temp.path().join(project_name).join("Cargo.toml"))
+        .expect("read Cargo.toml");
+
+    assert!(
+        !cargo_toml.contains(r"\\?"),
+        "Cargo.toml must not leak Windows verbatim path prefixes: {cargo_toml}"
+    );
+    assert!(
+        cargo_toml.contains("adze = {") && cargo_toml.contains("adze-tool = {"),
+        "Cargo.toml must still declare working adze dependencies: {cargo_toml}"
+    );
+}
+
+#[test]
 fn test_init_readme_teaches_parse_and_parse_document() {
     let temp = tempfile::tempdir().expect("tempdir");
     let project_name = "readmepath";
@@ -624,12 +1941,20 @@ fn test_init_readme_teaches_parse_and_parse_document() {
         "generated README should teach the typed parser path"
     );
     assert!(
+        readme.contains("Which API Should I Use?"),
+        "generated README should make the API choice explicit"
+    );
+    assert!(
         readme.contains("grammar::parse_document(\"1 +\")"),
         "generated README should teach the document parser path"
     );
     assert!(
         readme.contains("document.diagnostics()"),
         "generated README should point diagnostics users at document facts"
+    );
+    assert!(
+        readme.contains("renders parse errors"),
+        "generated README should explain the runnable error example"
     );
     assert!(
         readme.contains("cargo test"),
@@ -656,256 +1981,243 @@ fn test_parse_help_documents_available_modes() {
         .stdout(predicate::str::contains("tree-json"))
         .stdout(predicate::str::contains("diagnostics-json"))
         .stdout(predicate::str::contains("ambiguity-json"))
-        .stdout(predicate::str::contains("experimental"));
+        .stdout(predicate::str::contains("adze.document.v1"))
+        .stdout(predicate::str::contains("adze.tree.v1"))
+        .stdout(predicate::str::contains("adze.diagnostics.v1"))
+        .stdout(predicate::str::contains("adze.ambiguity.v1"))
+        .stdout(predicate::str::contains("Ignored during static parsing"))
+        .stdout(predicate::str::contains("unavailable"))
+        .stdout(predicate::str::contains("experimental load-check").not());
 }
 
-// ---------------------------------------------------------------------------
-// Unit tests for CLI argument parsing (no binary execution)
-// ---------------------------------------------------------------------------
+#[test]
+fn test_parse_dynamic_rejected_before_loading_any_library() {
+    // Both files exist, so the failure must be the capability rejection
+    // itself: no library is loaded and no resolved symbol is ever called,
+    // with or without the `dynamic` feature enabled.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let grammar = temp.path().join("grammar.so");
+    let input = temp.path().join("input.txt");
+    std::fs::write(&grammar, "not a shared library").expect("write grammar");
+    std::fs::write(&input, "1").expect("write input");
 
-// Import the CLI types directly for parsing tests.
-// The types are pub(crate) so we use `try_parse_from` on the binary's types
-// via the clap trait. We re-derive a minimal mirror here to avoid exposing
-// internal types outside the crate.
-mod parsing {
-    use clap::Parser;
+    let mut cmd = cargo_bin_cmd!("adze");
+    cmd.arg("parse")
+        .arg(&grammar)
+        .arg(&input)
+        .arg("--dynamic")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains(
+            "Dynamic parse mode is unavailable",
+        ))
+        .stderr(predicate::str::contains("no grammar library was loaded"))
+        .stderr(predicate::str::contains("currently unimplemented").not())
+        .stderr(predicate::str::contains("dynamic grammar not found").not());
+}
 
-    /// Minimal mirror of the real CLI struct for argument parsing tests.
-    #[derive(Parser, Debug)]
-    #[command(name = "adze")]
-    #[command(about = "Adze CLI - Tools for grammar development")]
-    #[command(author, version, long_about = None)]
-    struct Cli {
-        #[arg(short, long, global = true)]
-        verbose: bool,
-
-        #[command(subcommand)]
-        command: Commands,
+#[test]
+fn test_parse_dynamic_refusal_ignores_paths_symbol_and_format() {
+    // Nothing named here exists. A refusal that inspected a path, or tried to
+    // open a library, would report that path instead of the capability.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let missing_library = temp.path().join("libmissing.so");
+    let missing_input = temp.path().join("missing.txt");
+    // Written out here, not read from the binary's source or the guide.
+    let expected = "Error: Dynamic parse mode is unavailable: `adze parse --dynamic` is not implemented and no grammar library was loaded. Parse statically with `adze parse <grammar.rs> <input>` instead.\n";
+    for extra in [
+        &[][..],
+        &["--symbol", "tree_sitter_missing"][..],
+        &["--format", "document-json"][..],
+    ] {
+        let output = cargo_bin_cmd!("adze")
+            .arg("parse")
+            .arg(&missing_library)
+            .arg(&missing_input)
+            .arg("--dynamic")
+            .args(extra)
+            // The comparison below is byte-exact, so the child must not
+            // inherit settings that add log lines, a backtrace or color.
+            .env("RUST_LOG", "off")
+            .env("RUST_BACKTRACE", "0")
+            .env("RUST_LIB_BACKTRACE", "0")
+            .env("NO_COLOR", "1")
+            .env("CLICOLOR", "0")
+            .env_remove("CLICOLOR_FORCE")
+            .env_remove("FORCE_COLOR")
+            .output()
+            .expect("run adze");
+        assert_eq!(output.status.code(), Some(1), "{extra:?}");
+        assert!(output.stdout.is_empty(), "{extra:?}");
+        let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+        // The whole stream: no path, symbol, loader error or second message.
+        assert_eq!(stderr.replace("\r\n", "\n"), expected, "{extra:?}");
     }
+}
 
-    #[derive(clap::Subcommand, Debug)]
-    enum Commands {
-        Init {
-            name: String,
-            #[arg(short, long)]
-            output: Option<std::path::PathBuf>,
-        },
-        Build {
-            #[arg(default_value = ".")]
-            path: std::path::PathBuf,
-            #[arg(short, long)]
-            watch: bool,
-        },
-        Parse {
-            grammar: std::path::PathBuf,
-            input: std::path::PathBuf,
-            #[arg(short, long, visible_alias = "output", default_value = "tree")]
-            format: OutputFormat,
-            #[arg(long)]
-            dynamic: bool,
-            #[arg(long, default_value = "language")]
-            symbol: String,
-        },
-        Test {
-            #[arg(default_value = ".")]
-            path: std::path::PathBuf,
-            #[arg(short, long)]
-            update: bool,
-        },
-        Doc {
-            grammar: std::path::PathBuf,
-            #[arg(short, long)]
-            output: Option<std::path::PathBuf>,
-        },
-        Check {
-            grammar: std::path::PathBuf,
-        },
-        Stats {
-            grammar: std::path::PathBuf,
-        },
-        Version,
-    }
+#[test]
+fn test_cli_build_without_out_dir_dir_and_file_forms() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let caller = temp.path().join("caller");
+    std::fs::create_dir_all(&caller).expect("create caller dir");
+    // An ancestor component contains "grammar"; discovery must use the
+    // project entrypoint, not every path whose full name contains it.
+    let ancestor = temp.path().join("grammar-ancestor");
+    let mut init = cargo_bin_cmd!("adze");
+    init.arg("init")
+        .arg("buildlang")
+        .arg("--output")
+        .arg(&ancestor)
+        .assert()
+        .success();
+    let project = ancestor.join("buildlang");
+    let grammar = project.join("src/grammar.rs");
+    let grammar_before = std::fs::read(&grammar).expect("read grammar");
+    std::fs::write(project.join("src/grammar_notes.rs"), "not rust !!!\n")
+        .expect("write unrelated decoy");
 
-    #[derive(clap::ValueEnum, Clone, Debug)]
-    enum OutputFormat {
-        Tree,
-        Json,
-        Sexp,
-        Dot,
-        #[value(name = "document-json")]
-        DocumentJson,
-        #[value(name = "tree-json")]
-        TreeJson,
-        #[value(name = "diagnostics-json")]
-        DiagnosticsJson,
-        #[value(name = "ambiguity-json")]
-        AmbiguityJson,
-    }
+    let mut dir_build = cargo_bin_cmd!("adze");
+    dir_build
+        .current_dir(&caller)
+        .env_remove("OUT_DIR")
+        .env_remove("CARGO_FEATURE_PURE_RUST")
+        .env_remove("ADZE_USE_PURE_RUST")
+        .arg("build")
+        .arg(&project)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Grammar built successfully"));
+    let artifact = project.join("target/adze-build/grammar_buildlang/parser_buildlang.rs");
+    let code = std::fs::read_to_string(&artifact).expect("read dir-form artifact");
+    assert!(code.contains("GRAMMAR_NAME"), "artifact: {artifact:?}");
+    assert!(!code.is_empty());
 
-    // --- argument parsing unit tests ---
+    let custom = temp.path().join("custom-out");
+    let mut file_build = cargo_bin_cmd!("adze");
+    file_build
+        .current_dir(&caller)
+        .env_remove("OUT_DIR")
+        .env_remove("CARGO_FEATURE_PURE_RUST")
+        .env_remove("ADZE_USE_PURE_RUST")
+        .arg("build")
+        .arg(&grammar)
+        .arg("--output")
+        .arg(&custom)
+        .assert()
+        .success();
+    assert!(
+        custom
+            .join("grammar_buildlang/parser_buildlang.rs")
+            .is_file(),
+        "file form must emit into the declared --output directory"
+    );
 
-    #[test]
-    fn parse_check_subcommand() {
-        let cli = Cli::try_parse_from(["adze", "check", "grammar.rs"]).unwrap();
-        assert!(!cli.verbose);
-        match cli.command {
-            Commands::Check { grammar } => {
-                assert_eq!(grammar.to_str().unwrap(), "grammar.rs");
-            }
-            _ => panic!("expected Check command"),
+    // Relative directory target resolves against the caller, outputs stay
+    // under the selected project.
+    let mut rel_build = cargo_bin_cmd!("adze");
+    rel_build
+        .current_dir(temp.path())
+        .env_remove("OUT_DIR")
+        .arg("build")
+        .arg("grammar-ancestor/buildlang")
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read(&grammar).expect("read grammar after builds"),
+        grammar_before,
+        "build must preserve user grammar source"
+    );
+}
+
+#[test]
+fn test_cli_build_without_out_dir_errors_without_panic() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let empty = temp.path().join("empty");
+    std::fs::create_dir_all(&empty).expect("create empty dir");
+    let broken = temp.path().join("broken.rs");
+    std::fs::write(&broken, "fn broken( {\n").expect("write broken fixture");
+    let plain = temp.path().join("plain.rs");
+    std::fs::write(&plain, "pub struct Plain;\n").expect("write plain fixture");
+    let blocker = temp.path().join("blocker.txt");
+    std::fs::write(&blocker, "blocker").expect("write blocker");
+
+    for (args, extra) in [
+        (vec![temp.path().join("missing")], None),
+        (vec![empty.clone()], None),
+        (vec![broken.clone()], None),
+        (vec![plain.clone()], None),
+        (vec![plain.clone()], Some(blocker.clone())),
+    ] {
+        let mut cmd = cargo_bin_cmd!("adze");
+        cmd.current_dir(temp.path())
+            .env_remove("OUT_DIR")
+            .env_remove("CARGO_FEATURE_PURE_RUST")
+            .env_remove("ADZE_USE_PURE_RUST")
+            .arg("build")
+            .args(&args);
+        if let Some(output) = &extra {
+            cmd.arg("--output").arg(output);
         }
+        cmd.assert()
+            .failure()
+            .stderr(predicate::str::contains("panicked").not())
+            .stdout(predicate::str::contains("built successfully").not());
     }
+    assert_eq!(
+        std::fs::read_to_string(&blocker).expect("read blocker"),
+        "blocker",
+        "unwritable-output failure must leave the blocking file untouched"
+    );
+}
 
-    #[test]
-    fn parse_stats_subcommand() {
-        let cli = Cli::try_parse_from(["adze", "stats", "my_grammar.rs"]).unwrap();
-        match cli.command {
-            Commands::Stats { grammar } => {
-                assert_eq!(grammar.to_str().unwrap(), "my_grammar.rs");
-            }
-            _ => panic!("expected Stats command"),
-        }
+#[test]
+fn test_static_parse_builds_a_c_scanner_beside_the_grammar() {
+    let temp = tempfile::tempdir().unwrap();
+    let grammar = temp.path().join("grammar.rs");
+    std::fs::write(
+        &grammar,
+        r#"#[adze::grammar("lines")]
+pub mod grammar {
+    #[adze::language]
+    pub struct Lines {
+        #[adze::repeat(non_empty = true)]
+        pub lines: Vec<Line>,
     }
-
-    #[test]
-    fn parse_version_subcommand() {
-        let cli = Cli::try_parse_from(["adze", "version"]).unwrap();
-        assert!(matches!(cli.command, Commands::Version));
+    pub struct Line {
+        #[adze::leaf(pattern = r"[a-z]+")]
+        _word: (),
+        pub end: LineEnd,
     }
-
-    #[test]
-    fn parse_verbose_flag_global() {
-        let cli = Cli::try_parse_from(["adze", "-v", "version"]).unwrap();
-        assert!(cli.verbose);
-    }
-
-    #[test]
-    fn parse_init_with_output() {
-        let cli = Cli::try_parse_from(["adze", "init", "my-lang", "-o", "/tmp/out"]).unwrap();
-        match cli.command {
-            Commands::Init { name, output } => {
-                assert_eq!(name, "my-lang");
-                assert_eq!(output.unwrap().to_str().unwrap(), "/tmp/out");
-            }
-            _ => panic!("expected Init command"),
-        }
-    }
-
-    #[test]
-    fn parse_build_defaults() {
-        let cli = Cli::try_parse_from(["adze", "build"]).unwrap();
-        match cli.command {
-            Commands::Build { path, watch } => {
-                assert_eq!(path.to_str().unwrap(), ".");
-                assert!(!watch);
-            }
-            _ => panic!("expected Build command"),
-        }
-    }
-
-    #[test]
-    fn parse_build_with_watch() {
-        let cli = Cli::try_parse_from(["adze", "build", "src/", "--watch"]).unwrap();
-        match cli.command {
-            Commands::Build { path, watch } => {
-                assert_eq!(path.to_str().unwrap(), "src/");
-                assert!(watch);
-            }
-            _ => panic!("expected Build command"),
-        }
-    }
-
-    #[test]
-    fn parse_parse_command_full() {
-        let cli = Cli::try_parse_from([
-            "adze",
-            "parse",
-            "gram.rs",
-            "input.txt",
-            "--format",
-            "json",
-            "--dynamic",
-            "--symbol",
-            "my_lang",
-        ])
-        .unwrap();
-        match cli.command {
-            Commands::Parse {
-                grammar,
-                input,
-                dynamic,
-                symbol,
-                ..
-            } => {
-                assert_eq!(grammar.to_str().unwrap(), "gram.rs");
-                assert_eq!(input.to_str().unwrap(), "input.txt");
-                assert!(dynamic);
-                assert_eq!(symbol, "my_lang");
-            }
-            _ => panic!("expected Parse command"),
-        }
-    }
-
-    #[test]
-    fn parse_parse_command_accepts_output_alias_and_document_json() {
-        let cli = Cli::try_parse_from([
-            "adze",
-            "parse",
-            "gram.rs",
-            "input.txt",
-            "--output",
-            "document-json",
-        ])
-        .unwrap();
-        match cli.command {
-            Commands::Parse { format, .. } => {
-                assert!(matches!(format, OutputFormat::DocumentJson));
-            }
-            _ => panic!("expected Parse command"),
-        }
-    }
-
-    #[test]
-    fn parse_test_with_update() {
-        let cli = Cli::try_parse_from(["adze", "test", "--update"]).unwrap();
-        match cli.command {
-            Commands::Test { path, update } => {
-                assert_eq!(path.to_str().unwrap(), ".");
-                assert!(update);
-            }
-            _ => panic!("expected Test command"),
-        }
-    }
-
-    #[test]
-    fn parse_doc_subcommand() {
-        let cli = Cli::try_parse_from(["adze", "doc", "grammar.rs", "-o", "docs.md"]).unwrap();
-        match cli.command {
-            Commands::Doc { grammar, output } => {
-                assert_eq!(grammar.to_str().unwrap(), "grammar.rs");
-                assert_eq!(output.unwrap().to_str().unwrap(), "docs.md");
-            }
-            _ => panic!("expected Doc command"),
-        }
-    }
-
-    #[test]
-    fn parse_check_missing_arg_fails() {
-        assert!(Cli::try_parse_from(["adze", "check"]).is_err());
-    }
-
-    #[test]
-    fn parse_stats_missing_arg_fails() {
-        assert!(Cli::try_parse_from(["adze", "stats"]).is_err());
-    }
-
-    #[test]
-    fn parse_unknown_subcommand_fails() {
-        assert!(Cli::try_parse_from(["adze", "foobar"]).is_err());
-    }
-
-    #[test]
-    fn parse_no_subcommand_fails() {
-        assert!(Cli::try_parse_from(["adze"]).is_err());
-    }
+    #[adze::external]
+    pub struct LineEnd;
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        temp.path().join("scanner.c"),
+        r#"#include "tree_sitter/parser.h"
+void *tree_sitter_lines_external_scanner_create(void) { return NULL; }
+void tree_sitter_lines_external_scanner_destroy(void *payload) {}
+unsigned tree_sitter_lines_external_scanner_serialize(void *payload, char *buffer) { return 0; }
+void tree_sitter_lines_external_scanner_deserialize(void *payload, const char *buffer, unsigned length) {}
+bool tree_sitter_lines_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid) {
+  if (lexer->lookahead == '\n') lexer->advance(lexer, false);
+  else if (!lexer->eof(lexer)) return false;
+  lexer->result_symbol = 0;
+  return true;
+}
+"#,
+    )
+    .unwrap();
+    let input = temp.path().join("input.txt");
+    std::fs::write(&input, "one\ntwo").unwrap();
+    cargo_bin_cmd!("adze")
+        .arg("parse")
+        .arg(&grammar)
+        .arg(&input)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("LineEnd"));
 }

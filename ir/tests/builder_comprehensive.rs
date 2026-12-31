@@ -79,6 +79,21 @@ fn token_explicit_regex_delimiters() {
     assert_eq!(tok.pattern, TokenPattern::Regex("[a-z]+".to_string()));
 }
 
+#[test]
+fn token_explicit_regex_wins_over_punctuation_name_equality() {
+    // Name == pattern and both are punctuation-only: explicit /pattern/
+    // syntax must still select regex, while a bare operator stays literal.
+    let g = GrammarBuilder::new("t")
+        .token(r"/\+/", r"/\+/")
+        .token("+", "+")
+        .build();
+
+    let re = g.tokens.values().find(|t| t.name == r"/\+/").unwrap();
+    assert_eq!(re.pattern, TokenPattern::Regex(r"\+".to_string()));
+    let plus = g.tokens.values().find(|t| t.name == "+").unwrap();
+    assert_eq!(plus.pattern, TokenPattern::String("+".to_string()));
+}
+
 // ── 3. .fragile_token — keyword tokens ─────────────────────────────────────
 
 #[test]
@@ -360,7 +375,7 @@ fn build_sets_default_fields() {
     assert!(g.supertypes.is_empty());
     assert!(g.inline_rules.is_empty());
     assert!(g.alias_sequences.is_empty());
-    assert!(g.production_ids.is_empty());
+    assert_eq!(g.production_ids.len(), g.all_rules().count());
     assert_eq!(g.max_alias_sequence_length, 0);
     assert!(g.symbol_registry.is_none());
 }

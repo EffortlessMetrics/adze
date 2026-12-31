@@ -1,8 +1,6 @@
 name: CI Policy
 
 on:
-  pull_request:
-    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
@@ -22,10 +20,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6.0.2
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install Tree-sitter development libraries
+      - name: Verify policy tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libtree-sitter-dev pkg-config
+          set -euo pipefail
+          command -v cargo
+          command -v rustc
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: adze-xtask-${{ hashFiles('Cargo.lock') }}
@@ -43,7 +42,7 @@ jobs:
           exit $status
       - name: Upload whitelist receipt
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.0
         with:
           name: ci-lane-whitelist-receipt
           path: |
@@ -61,17 +60,68 @@ jobs:
             echo '```';
           } >> "$GITHUB_STEP_SUMMARY"
 
+  no-panic:
+    name: No-Panic Policy
+    # #867: the authoritative blocking invocation lives in `just ci-supported`
+    # (the required `Rust Small Result` path). This job gives the policy its own
+    # named receipt on main and manual dispatch, including policy-only changes
+    # that never select a Rust lane.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6.0.2
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify policy tools
+        run: |
+          set -euo pipefail
+          command -v cargo
+          command -v rustc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: adze-xtask-${{ hashFiles('Cargo.lock') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build xtask
+        run: cargo build -p xtask --bin xtask
+      - name: Run no-panic production gate (blocking-ceiling)
+        run: |
+          set -o pipefail
+          mkdir -p target/policy
+          cargo run -q -p xtask -- check-no-panic-family --mode blocking-ceiling 2>&1 | tee target/policy/no-panic.log
+      - name: Upload no-panic receipts
+        if: always()
+        uses: actions/upload-artifact@v7.0.0
+        with:
+          name: no-panic-receipts
+          path: |
+            target/policy/no-panic.json
+            target/policy/no-panic.md
+            target/policy/no-panic.log
+          if-no-files-found: warn
+      - name: Append to step summary
+        if: always()
+        run: |
+          {
+            echo "## No-Panic Policy (blocking-ceiling)";
+            echo "";
+            echo '```';
+            cat target/policy/no-panic.log || true;
+            echo '```';
+          } >> "$GITHUB_STEP_SUMMARY"
+
   source-of-truth:
     name: Source of Truth
+    needs: ci-lane-whitelist
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6.0.2
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install Tree-sitter development libraries
+      - name: Verify policy tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libtree-sitter-dev pkg-config
+          set -euo pipefail
+          command -v cargo
+          command -v rustc
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: adze-xtask-${{ hashFiles('Cargo.lock') }}
@@ -83,18 +133,20 @@ jobs:
           set -o pipefail
           mkdir -p target/policy
           cargo run -q -p xtask -- check-doc-artifacts --mode blocking 2>&1 | tee target/policy/doc-artifacts.log
-      - name: Check active goal manifest
+      # #920: the registries must stay identical, and neither goal layout may
+      # hold a repository-wide manifest. No step selects one current work item.
+      - name: Check current-v2 bootstrap and retired goal manifest
         run: |
           set -o pipefail
-          cargo run -q -p xtask -- check-active-goal --mode blocking 2>&1 | tee target/policy/active-goal.log
+          cargo run -q -p xtask -- check-spec-system --mode blocking 2>&1 | tee target/policy/spec-system-bootstrap.log
       - name: Upload source-of-truth receipts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.0
         with:
           name: source-of-truth-receipts
           path: |
             target/policy/doc-artifacts.log
-            target/policy/active-goal.log
+            target/policy/spec-system-bootstrap.log
           if-no-files-found: warn
       - name: Append to step summary
         if: always()
@@ -107,14 +159,85 @@ jobs:
             cat target/policy/doc-artifacts.log || true;
             echo '```';
             echo "";
-            echo "### Active Goal";
+            echo "### Current-v2 Bootstrap";
             echo '```';
-            cat target/policy/active-goal.log || true;
+            cat target/policy/spec-system-bootstrap.log || true;
             echo '```';
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Compare pinned spec-system and native ledgers (advisory)
+        id: spec_review
+        if: always()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          directory=$(mktemp -d "$RUNNER_TEMP/adze-spec-review-XXXXXXXX")
+          echo "directory=$directory" >> "$GITHUB_OUTPUT"
+          python3 -B scripts/review_spec_system.py --out "$directory"
+      - name: Upload advisory source comparison
+        if: ${{ always() && steps.spec_review.outputs.directory != '' }}
+        uses: actions/upload-artifact@v7.0.0
+        with:
+          name: spec-system-review
+          path: ${{ steps.spec_review.outputs.directory }}
+          if-no-files-found: error
+      - name: Summarize advisory source comparison
+        if: always()
+        env:
+          REVIEW: ${{ steps.spec_review.outputs.directory }}
+        run: |
+          if [[ -n "$REVIEW" && -s "$REVIEW/review.md" ]]; then
+            cat "$REVIEW/review.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Spec-system comparison unavailable. Inspect the advisory step log." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # #919: the comparison above stays advisory. Only the rules rehearsed
+      # below can fail this step, and so can a missing or partial comparison.
+      - name: Enforce rehearsed structural rules
+        if: always()
+        env:
+          REVIEW: ${{ steps.spec_review.outputs.directory }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/test_enforce_spec_system.py
+          python3 -B scripts/enforce_spec_system.py "${REVIEW:-missing-comparison}"
+
+      # #919: shows that each enforced rule still fails and clears. The rehearsal
+      # edits a scratch copy and leaves the checked-in profile advisory.
+      - name: Rehearse candidate blocking rules (advisory)
+        id: spec_rehearsal
+        if: always()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          directory=$(mktemp -d "$RUNNER_TEMP/adze-spec-rehearsal-XXXXXXXX")
+          echo "directory=$directory" >> "$GITHUB_OUTPUT"
+          python3 -B scripts/rehearse_spec_system.py --out "$directory"
+      - name: Upload rule rehearsal
+        continue-on-error: true
+        if: ${{ always() && steps.spec_rehearsal.outputs.directory != '' }}
+        uses: actions/upload-artifact@v7.0.0
+        with:
+          name: spec-system-rehearsal
+          path: ${{ steps.spec_rehearsal.outputs.directory }}
+          if-no-files-found: error
+      - name: Summarize rule rehearsal
+        continue-on-error: true
+        if: always()
+        env:
+          REHEARSAL: ${{ steps.spec_rehearsal.outputs.directory }}
+        run: |
+          if [[ -n "$REHEARSAL" && -s "$REHEARSAL/rehearsal.md" ]]; then
+            cat "$REHEARSAL/rehearsal.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Rule rehearsal unavailable. Inspect the advisory step log." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   glr-invariants:
     name: GLR Invariants
+    needs: source-of-truth
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -140,11 +263,12 @@ jobs:
           echo "GLR invariant guard selected: $run_invariants"
       - uses: dtolnay/rust-toolchain@stable
         if: steps.paths.outputs.run_invariants == 'true'
-      - name: Install Tree-sitter development libraries
+      - name: Verify policy tools
         if: steps.paths.outputs.run_invariants == 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libtree-sitter-dev pkg-config
+          set -euo pipefail
+          command -v cargo
+          command -v rustc
       - uses: Swatinem/rust-cache@v2
         if: steps.paths.outputs.run_invariants == 'true'
         with:
@@ -163,7 +287,7 @@ jobs:
           cargo test -p xtask goto_indexing -- --nocapture 2>&1 | tee target/policy/goto-indexing-tests.log
       - name: Upload GLR invariant receipts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.0
         with:
           name: glr-invariant-receipts
           path: |

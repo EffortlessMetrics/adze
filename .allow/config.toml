@@ -1,0 +1,12 @@
+schema_version = "1.0"
+
+# The native Adze registry stays lossless during the #916 migration.
+# Only the derived view uses cargo-allow's one-link-per-kind dialect.
+[[ledgers]]
+id = "doc-artifacts"
+path = ".allow/artifacts/cargo-allow.toml"
+dialect = "cargo-allow-doc-artifacts"
+role = "canonical"
+lanes = ["spec-system"]
+mode = "advisory"
+priority = 20

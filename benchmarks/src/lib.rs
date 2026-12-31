@@ -1,4 +1,5 @@
 // Benchmarks library
 
+pub mod arithmetic;
 pub mod fixtures;
-pub mod test_grammars;
+pub mod perf_timing;

@@ -1,4 +1,5 @@
-// Simple test to debug GLR parse table generation
+// Public token 0 must still be consumed by both drivers. Only table
+// column 0 is reserved for EOF.
 
 use adze_glr_core::{ConflictResolver, FirstFollowSets, build_lr1_automaton};
 use adze_ir::{Grammar, ProductionId, Rule, Symbol, SymbolId, Token, TokenPattern};
@@ -28,6 +29,8 @@ fn test_minimal_grammar() {
         production_id: ProductionId(0),
     });
 
+    grammar.set_start_symbol(s_id);
+
     println!(
         "Grammar created with {} rules and {} tokens",
         grammar.rules.len(),
@@ -42,6 +45,11 @@ fn test_minimal_grammar() {
     match build_lr1_automaton(&grammar, &first_follow) {
         Ok(table) => {
             println!("Parse table built successfully!");
+            assert!(table.is_terminal(SymbolId(0)));
+            assert_ne!(table.eof_symbol, SymbolId(0));
+            adze_glr_core::Driver::new(&table)
+                .parse_tokens([(0, 0, 1)])
+                .expect("minimal input");
             println!("  States: {}", table.state_count);
             println!("  Symbols: {}", table.symbol_count);
             println!(
@@ -111,6 +119,8 @@ fn test_simple_expression() {
         production_id: ProductionId(1),
     });
 
+    grammar.set_start_symbol(expr_id);
+
     println!("\nExpression grammar:");
     println!("  Rules: {}", grammar.rules.len());
     println!("  Tokens: {}", grammar.tokens.len());
@@ -120,6 +130,9 @@ fn test_simple_expression() {
     match build_lr1_automaton(&grammar, &first_follow) {
         Ok(table) => {
             println!("Parse table built!");
+            adze_glr_core::Driver::new(&table)
+                .parse_tokens([(0, 0, 1), (1, 1, 2), (0, 2, 3)])
+                .expect("num + num");
             println!("  States: {}", table.state_count);
 
             // Check for conflicts
@@ -139,8 +152,6 @@ fn test_simple_expression() {
                 }
             }
         }
-        Err(e) => {
-            eprintln!("Failed to build parse table: {:?}", e);
-        }
+        Err(e) => panic!("expression table: {e}"),
     }
 }

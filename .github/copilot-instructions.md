@@ -1,13 +1,17 @@
 # Copilot Instructions — Adze
 
-Adze is an AST-first grammar toolchain for Rust. Rust 2024 edition, MSRV 1.95.0, 28-crate workspace.
+Adze is an AST-first grammar toolchain for Rust. Read [AGENTS.md](../AGENTS.md)
+for the execution contract and [Cargo.toml](../Cargo.toml) for workspace scope.
+Use [directed review](../.agents/skills/adze-directed-review/SKILL.md) for
+successive review questions in one thread.
 
 ## Code Conventions
 
 ### Edition and Language
-- Rust 2024 edition — use `gen` keyword awareness, `unsafe_op_in_unsafe_fn` is denied
-- All crates inherit `edition = "2024"` and `rust-version = "1.95.0"` from workspace
-- Dependencies use `workspace = true` in per-crate Cargo.toml:
+- Target Rust 2024 and MSRV 1.95.0. The edition reserves `gen` as a keyword.
+- Check the member manifest for explicit values and inherited workspace settings.
+- Use shared workspace dependencies in member manifests.
+
   ```toml
   [dependencies]
   serde = { workspace = true }
@@ -45,10 +49,12 @@ Adze is an AST-first grammar toolchain for Rust. Rust 2024 edition, MSRV 1.95.0,
 
 ## Naming Conventions
 
-- **Crate names**: `kebab-case` (e.g., `adze-glr-core`, `concurrency-caps-core`)
+- **Crate names**: `kebab-case` (e.g., `adze-glr-core`, `adze-common-type-ops-core`)
 - **Modules**: `snake_case`
 - **Types**: `PascalCase` with purpose suffix — `SymbolId`, `ParseTable`, `ActionCell`
-- **Features**: `kebab-case` (e.g., `test-api`, `glr-core`, `external-scanners`)
+- Use the feature spelling in each package manifest. The [runtime](../runtime/Cargo.toml)
+  declares `glr`, `external_scanners` and `ts-compat`. The [GLR core](../glr-core/Cargo.toml)
+  declares `test-api`.
 - **Test functions**: `test_<what>_<condition>_<expected>` (e.g., `test_parse_empty_input_returns_error`)
 - **Newtype IDs**: `pub struct SymbolId(pub u16)` — numeric newtypes for type safety
 
@@ -94,19 +100,15 @@ Default test thread count is 2 (`RUST_TEST_THREADS=2`). Do not spawn unbounded t
 
 ## Workspace Lints
 
-These are enforced workspace-wide via `[workspace.lints.rust]`:
-```toml
-unsafe_op_in_unsafe_fn = "deny"
-unused_must_use = "deny"
-missing_docs = "warn"
-unused_extern_crates = "deny"
-```
+See [workspace lints](../AGENTS.md#workspace-lints) for the declared levels.
+Check the member's `[lints]` opt-in, crate attributes and flags before
+claiming a lint is enforced.
 
 ## Common Imports
 
 ```rust
 // Grammar IR
-use adze_ir::{Grammar, Rule, Symbol, SymbolId, SymbolKind};
+use adze_ir::{Grammar, Rule, Symbol, SymbolId};
 
 // GLR core
 use adze_glr_core::{ParseTable, ActionCell, Action, FirstFollowSets};
@@ -134,12 +136,19 @@ Core pipeline crates: `adze`, `adze-macro`, `adze-tool`, `adze-common`, `adze-ir
 ## Key Commands
 
 ```bash
-just ci-supported          # Required PR gate
+just ci-supported          # Local supported/product proof
 cargo t2                   # Test with 2 threads
 just clippy                # Lint core crates
 cargo fmt --all --check    # Check formatting
 cargo insta review         # Review snapshots
 ```
+
+## GitHub PR Gate
+
+For `EffortlessMetrics/adze-swarm` check both `Rust Small Result` and
+`Product Proof Result`. Distinguish PR admission from selected integration
+qualification in the protected queue. Follow [the operating model](../docs/reference/adze-swarm-operating-model.md)
+for evidence and landing. `just ci-supported` is the local supported-core proof.
 
 ## Do NOT
 

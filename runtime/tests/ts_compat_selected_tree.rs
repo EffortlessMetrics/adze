@@ -5,7 +5,8 @@
 use adze::{
     adze_glr_core::SymbolMetadata,
     adze_ir::{RuleId, SymbolId},
-    ts_compat::{Language, Node, Parser, Point},
+    parser_v4::Parser as CoreParser,
+    ts_compat::{InputEdit, Language, Node, Parser, Point, Tree},
 };
 use std::sync::Arc;
 
@@ -100,7 +101,7 @@ fn arithmetic_with_nested_expression_aliases() -> (Language, SymbolId, SymbolId,
 
 fn collect_missing_nodes<'tree>(node: Node<'tree>, missing: &mut Vec<Node<'tree>>) {
     if node.is_missing() {
-        missing.push(node.clone());
+        missing.push(node);
     }
 
     for index in 0..node.child_count() {
@@ -140,7 +141,7 @@ fn selected_tree_matrix_covers_traversal_fields_ranges_identity_and_sexp() {
     assert_eq!(expression.text(source.as_bytes()), source);
     assert_eq!(
         expression.to_sexp(),
-        "(expression left: (expression) right: (expression))"
+        "(expression left: (expression (number)) right: (expression (number)))"
     );
 
     assert_eq!(expression.start_byte(), 0);
@@ -278,6 +279,65 @@ fn selected_tree_matrix_covers_traversal_fields_ranges_identity_and_sexp() {
 }
 
 #[test]
+fn selected_tree_matrix_covers_document_backed_projection_entry() {
+    let lang = Arc::new(arithmetic_with_fields());
+    let mut parser = CoreParser::new(lang.grammar.clone(), lang.table.clone(), lang.name.clone());
+
+    let source = "1-2";
+    let document = parser
+        .parse_document(source)
+        .expect("core parser should return an AdzeDocument for clean arithmetic input");
+    let tree = Tree::from_document(Arc::clone(&lang), &document);
+    let root = tree.root_node();
+    let expression = root
+        .child(0)
+        .expect("document-backed selected tree should expose expression child");
+
+    assert_eq!(tree.language().name, lang.name);
+    assert_eq!(tree.error_count(), document.metadata().error_count);
+    assert!(!tree.has_errors());
+    assert_eq!(root.kind(), "source_file");
+    assert_eq!(
+        root.to_sexp(),
+        "(source_file (expression left: (expression (number)) right: (expression (number))))"
+    );
+    assert_eq!(expression.text(source.as_bytes()), source);
+    assert_eq!(
+        expression
+            .child_by_field_name("left")
+            .expect("left field should project from document edges")
+            .text(source.as_bytes()),
+        "1"
+    );
+    assert_eq!(
+        expression
+            .child_by_field_name("operator")
+            .expect("operator field should project from document edges")
+            .text(source.as_bytes()),
+        "-"
+    );
+    assert_eq!(
+        expression
+            .child_by_field_name("right")
+            .expect("right field should project from document edges")
+            .text(source.as_bytes()),
+        "2"
+    );
+
+    // An edit is recorded. Unlike Tree-sitter, it doesn't move the nodes.
+    let mut edited = tree.clone();
+    edited.edit(&InputEdit {
+        start_byte: 0,
+        old_end_byte: 0,
+        new_end_byte: 1,
+        start_position: point(0, 0),
+        old_end_position: point(0, 0),
+        new_end_position: point(0, 1),
+    });
+    assert_eq!(edited.root_node().byte_range(), 0..3);
+}
+
+#[test]
 fn selected_tree_matrix_covers_alias_visible_and_raw_grammar_identity() {
     let (lang, expression_symbol, outer_alias, inner_alias) =
         arithmetic_with_nested_expression_aliases();
@@ -305,7 +365,7 @@ fn selected_tree_matrix_covers_alias_visible_and_raw_grammar_identity() {
     assert_eq!(left.grammar_id(), expression_symbol.0);
     assert_eq!(
         root.to_sexp(),
-        "(source_file (outer_expression (inner_expression) (inner_expression)))"
+        "(source_file (outer_expression (inner_expression (number)) (inner_expression (number))))"
     );
 }
 

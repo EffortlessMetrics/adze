@@ -1,4 +1,7 @@
-//! GLR (Generalized LR) Parser Implementation
+//! Legacy GLR parser for direct and incremental callers.
+//!
+//! Generated `parse()` and `parse_document()` use `adze_glr_core::Driver`
+//! instead.
 //!
 //! This module implements a GLR parser that can handle ambiguous grammars by maintaining
 //! multiple parse stacks simultaneously. When the parser encounters a shift/reduce or
@@ -18,7 +21,7 @@
 //! ### Phase 2: Token Processing  
 //! After all reductions are complete, the parser:
 //! - Processes shift actions for the current token
-//! - Handles fork actions (creating new stacks for conflicts)
+//! - Splits conflicting shifts into independent stacks
 //! - Processes error recovery if no valid actions exist
 //!
 //! ## Fork/Merge Strategy
@@ -26,7 +29,7 @@
 //! When conflicts occur, the parser:
 //! 1. Forks the current stack into multiple stacks (one per conflicting action)
 //! 2. Processes each fork independently
-//! 3. Merges stacks that reach the same state with the same parse tree structure
+//! 3. Bounds wide conflicts by retaining representatives with distinct stack tops
 //! 4. Uses dynamic precedence to resolve ambiguities when possible
 //!
 //! ## Error Recovery
@@ -44,42 +47,48 @@
 //! for larger sets where duplicate stacks could impact performance.
 //! Default: 10. Override with env var ADZE_SAFE_DEDUP_N for testing.
 //!
-//! ## Example Usage
+//! ## Feeding tokens to the legacy parser
 //!
-//! ```rust,ignore
-//! use adze::glr_parser::GLRParser;
+//! This low-level path takes a grammar and a table built from the same
+//! rules. For an application using an annotated Rust grammar, call its
+//! generated `parse` or `parse_document` function instead.
+//!
+//! Here `adze-ir` defines a language accepting the single letter `a`.
+//! `adze-glr-core` constructs its table. Token offsets and the end of
+//! input are measured in bytes.
+//!
+//! ```
 //! use adze::glr_lexer::GLRLexer;
-//! use adze_ir::{Grammar, SymbolId};
-//! use adze_glr_core::ParseTable;
+//! use adze::glr_parser::GLRParser;
+//! use adze_glr_core::{FirstFollowSets, build_lr1_automaton};
+//! use adze_ir::builder::GrammarBuilder;
 //!
-//! // Create parser with grammar and parse table (grammar and parse_table provided by your app)
-//! # fn example(grammar: Grammar, parse_table: ParseTable) {
-//! let mut parser = GLRParser::new(parse_table, grammar);
+//! let mut grammar = GrammarBuilder::new("letter")
+//!     .token("a", "a")
+//!     .rule("start", vec!["a"])
+//!     .start("start")
+//!     .build();
+//! grammar.normalize();
+//! let sets = FirstFollowSets::compute_normalized(&mut grammar).unwrap();
+//! let table = build_lr1_automaton(&grammar, &sets).unwrap();
 //!
-//! // Create lexer and tokenize input
-//! let mut lexer = GLRLexer::new(&grammar);
-//! let tokens = lexer.tokenize("1 + 2 * 3").unwrap();
-//!
-//! // Process each token
-//! for token in tokens {
-//!     parser.process_token(token.symbol, &token.text, token.start_byte);
+//! let input = "a";
+//! let mut lexer = GLRLexer::new(&grammar, input.to_owned()).unwrap();
+//! let mut parser = GLRParser::new(table, grammar);
+//! while let Some(token) = lexer.next_token() {
+//!     parser.process_token(token.symbol_id, &token.text, token.byte_offset);
 //! }
-//!
-//! // Process EOF and get result
-//! parser.process_eof();
-//! match parser.finish() {
-//!     Ok(tree) => println!("Parse successful!"),
-//!     Err(e) => println!("Parse failed: {}", e),
-//! }
-//! # }
+//! assert!(lexer.invalid_span().is_none());
+//! parser.process_eof(input.len());
+//! let tree = parser.finish().expect("the start rule accepts a");
+//! assert_eq!(tree.node.byte_range, 0..1);
 //! ```
 
 use crate::error_recovery::{ErrorRecoveryConfig, ErrorRecoveryState, RecoveryAction};
 use crate::subtree::{Subtree, SubtreeNode};
-use adze_glr_core::{Action, CompareResult, ParseTable, compare_versions};
-use adze_glr_core::{FirstFollowSets, VecWrapperResolver};
-use adze_ir::{Grammar, PrecedenceKind, Rule, Symbol};
-use adze_ir::{RuleId, StateId, SymbolId};
+use adze_glr_core::{Action, ActionCell, CompareResult, ParseTable, compare_versions};
+use adze_ir::Grammar;
+use adze_ir::{StateId, SymbolId};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -130,6 +139,8 @@ macro_rules! debug_glr {
     ($($arg:tt)*) => {};
 }
 
+#[path = "glr_parser/actions.rs"]
+mod actions;
 #[path = "glr_parser/ambiguity.rs"]
 mod ambiguity;
 #[path = "glr_parser/config.rs"]
@@ -138,30 +149,42 @@ mod config;
 mod parse_stack;
 #[path = "glr_parser/recovery.rs"]
 mod recovery;
+#[path = "glr_parser/reductions.rs"]
+mod reductions;
 #[path = "glr_parser/telemetry.rs"]
 mod telemetry;
 
+#[cfg(all(feature = "glr", feature = "pure-rust"))]
+pub(crate) use ambiguity::compare_subtrees;
 pub use ambiguity::{AlternativeSummary, AmbiguitySummary, SelectionReason};
+pub(crate) use ambiguity::{
+    canonicalize_alternative_entries, canonicalize_alternatives, subtree_node_count,
+    subtree_selection_key,
+};
 #[allow(unused_imports)]
 pub use config::{DEFAULT_SAFE_DEDUP_THRESHOLD, safe_dedup_threshold};
 pub use parse_stack::ParseStack;
 #[cfg(feature = "glr_telemetry")]
 use telemetry::TelemetryCounters;
 
-use ambiguity::{
-    SelectedCompleteStack, subtree_node_count, subtree_selection_key, version_selection_reason,
-};
+use ambiguity::{SelectedCompleteStack, version_selection_reason};
 
 /// Recovery event for tracking what recovery actions were taken
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 enum RecoveryEvent {
     /// Synthesized a token (zero-width insertion)
     Insert(SymbolId),
     /// Dropped the current lookahead
-    Delete(SymbolId),
+    Delete,
     /// Popped N symbols from stacks
     Pop(usize),
+}
+
+/// Parser state between two tokens. The subtrees are shared, not copied.
+#[cfg(feature = "pure-rust")]
+pub(crate) struct Checkpoint {
+    stacks: Vec<ParseStack>,
+    next_stack_id: usize,
 }
 
 /// GLR parser engine
@@ -187,12 +210,11 @@ pub struct GLRParser {
     /// Error recovery state
     recovery_state: Option<ErrorRecoveryState>,
 
-    /// Conflict resolver for vec wrapper conflicts
-    #[allow(dead_code)]
-    vec_wrapper_resolver: Option<VecWrapperResolver>,
-
     /// Total input length in bytes (set when process_eof is called)
     input_length: usize,
+    /// Only an Accept on this input's EOF establishes completion. A stack of
+    /// length one can also be a terminal awaiting the next lookahead.
+    accepted_eof: bool,
 
     /// Number of tokens deleted in a row for recovery
     deleted_in_row: usize,
@@ -208,7 +230,6 @@ pub struct GLRParser {
     telemetry: TelemetryCounters,
 }
 
-#[allow(dead_code)]
 impl GLRParser {
     /// Calculate priority for an action based on precedence
     #[inline]
@@ -254,28 +275,37 @@ impl GLRParser {
         0 // Error/other
     }
 
-    /// Get a rule by its ID
-    #[allow(dead_code)]
-    fn get_rule(&self, rule_id: RuleId) -> Option<&Rule> {
-        let mut rule_counter = 0;
-        for rules in self.grammar.rules.values() {
-            for rule in rules {
-                if rule_counter == rule_id.0 as usize {
-                    return Some(rule);
-                }
-                rule_counter += 1;
-            }
-        }
-        None
+    /// Bounds-checked ACTION cell for a `(state, column)` pair.
+    ///
+    /// Parse tables are generated artifacts that may be decoded or
+    /// deserialized from untrusted bytes; a malformed table can reference
+    /// states, columns, or rules that do not exist. Such cells are treated
+    /// as empty (no action) so the parse fails through `finish()` instead
+    /// of panicking on an out-of-bounds index.
+    fn action_cell(&self, state: StateId, column: usize) -> &[Action] {
+        self.table
+            .action_table
+            .get(state.0 as usize)
+            .and_then(|row| row.get(column))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Bounds-checked ACTION row for `state`; empty for unknown states.
+    fn action_row(&self, state: StateId) -> &[ActionCell] {
+        self.table
+            .action_table
+            .get(state.0 as usize)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub fn new(table: ParseTable, grammar: Grammar) -> Self {
+        #[cfg(all(feature = "runtime-e2e", feature = "pure-rust"))]
+        crate::__private::engine_observation::record(
+            crate::__private::engine_observation::Event::LegacyCreated,
+        );
         let initial_stack = ParseStack::new(StateId(0), 0);
-
-        // Compute FIRST/FOLLOW sets for the resolver
-        let vec_wrapper_resolver = FirstFollowSets::compute(&grammar)
-            .ok()
-            .map(|first_follow| VecWrapperResolver::new(&grammar, &first_follow));
 
         Self {
             table,
@@ -285,8 +315,8 @@ impl GLRParser {
             pending_stacks: VecDeque::from([0]),
             error_recovery: None,
             recovery_state: None,
-            vec_wrapper_resolver,
             input_length: 0,
+            accepted_eof: false,
             deleted_in_row: 0,
             inserted_in_row: 0,
             pending_synthetic_tokens: VecDeque::new(),
@@ -298,20 +328,19 @@ impl GLRParser {
     /// Get the goto state for a nonterminal after a reduction
     #[inline]
     fn goto_next_state(&self, state: StateId, lhs: SymbolId) -> Option<StateId> {
-        let row = self.table.goto_table.get(state.0 as usize)?;
-        let col = match self.table.goto_indexing {
-            adze_glr_core::GotoIndexing::NonterminalMap => {
-                *self.table.nonterminal_to_index.get(&lhs)?
-            }
-            adze_glr_core::GotoIndexing::DirectSymbolId => lhs.0 as usize,
-        };
-        row.get(col).copied().filter(|&s| s.0 != 0)
+        self.table.goto(state, lhs).filter(|s| s.0 != 0)
     }
 
     /// Get the start symbol from the grammar
     /// This is the LHS of the first production (production_id 0), or the grammar's start symbol
     #[inline]
     pub fn start_symbol_id(&self) -> SymbolId {
+        if let Some(explicit) = self.grammar.explicit_start_symbol() {
+            return explicit;
+        }
+        if self.table.start_symbol.0 != 0 {
+            return self.table.start_symbol;
+        }
         self.grammar
             .rules
             .values()
@@ -360,7 +389,14 @@ impl GLRParser {
     /// * `text` - The text content of the token
     /// * `byte_offset` - The byte position of the token in the input
     pub fn process_token(&mut self, token: SymbolId, text: &str, byte_offset: usize) {
-        // Processing token
+        self.accepted_eof = false;
+        let Some(byte_end) = byte_offset.checked_add(text.len()) else {
+            // An impossible input range cannot be repaired by skipping it.
+            self.stacks.clear();
+            self.pending_stacks.clear();
+            self.pending_synthetic_tokens.clear();
+            return;
+        };
 
         // First process any pending synthetic tokens from recovery
         while let Some(synthetic) = self.pending_synthetic_tokens.pop_front() {
@@ -371,8 +407,7 @@ impl GLRParser {
         let mut stacks_to_process = std::mem::take(&mut self.stacks);
         self.pending_stacks.clear();
 
-        stacks_to_process =
-            self.reduce_until_saturated(stacks_to_process, token, byte_offset + text.len());
+        stacks_to_process = self.reduce_until_saturated(stacks_to_process, token, byte_offset);
 
         // In true GLR, we may have both shift and reduce actions in the same cell
         // This is expected behavior for handling ambiguous grammars
@@ -389,7 +424,7 @@ impl GLRParser {
                 // Recovery performed: it modified stacks and/or input
                 debug_glr!("Recovery performed: {:?}", evt);
                 // For deletion, we should just skip this token and continue
-                if matches!(evt, RecoveryEvent::Delete(_)) {
+                if matches!(evt, RecoveryEvent::Delete) {
                     // Mark all stacks as having encountered an error
                     for stack in &mut self.stacks {
                         stack.version.enter_error();
@@ -420,6 +455,21 @@ impl GLRParser {
         let mut accepted_any = false;
         let mut accept_stacks = Vec::new();
 
+        let shift = |mut stack: ParseStack, state| {
+            stack.push(
+                state,
+                Arc::new(Subtree::new(
+                    SubtreeNode {
+                        symbol_id: token,
+                        is_error: false,
+                        byte_range: byte_offset..byte_end,
+                    },
+                    vec![],
+                )),
+            );
+            stack
+        };
+
         for stack in stacks_to_process {
             let state = stack.current_state();
 
@@ -432,172 +482,36 @@ impl GLRParser {
             );
 
             if let Some(symbol_idx) = self.table.symbol_to_index.get(&token) {
-                let action_cell = self.table.action_table[state.0 as usize][*symbol_idx].clone();
-
-                // Debug: Print action cell contents
-                if action_cell.len() > 1 {
-                    debug_glr!(
-                        "DEBUG: Found multi-action cell at state {} for token {}: {} actions",
-                        state.0,
-                        token.0,
-                        action_cell.len()
-                    );
-                    #[cfg(feature = "debug_glr")]
-                    for (i, act) in action_cell.iter().enumerate() {
-                        debug_glr!("  Action {}: {:?}", i, act);
-                    }
+                // Closure has already explored every reduction for this
+                // lookahead. Only a shift consumes the real token.
+                let action_cell = actions::choices(self.action_cell(state, *symbol_idx));
+                if let [Action::Shift(next)] = action_cell.as_slice() {
+                    // A deterministic shift owns the stack. Cloning its entire
+                    // prefix for every item makes a right-recursive list quadratic.
+                    new_stacks.push(shift(stack, *next));
+                    continue;
                 }
-
-                // Process ALL actions in the cell without collapsing
-                // This ensures true GLR behavior by exploring all alternatives
-                let mut processed_any = false;
-
                 for action in &action_cell {
                     match action {
-                        Action::Shift(new_state) => {
-                            let mut new_stack = stack.clone();
-                            new_stack.push(
-                                *new_state,
-                                Arc::new(Subtree::new(
-                                    SubtreeNode {
-                                        symbol_id: token,
-                                        is_error: false,
-                                        byte_range: byte_offset..byte_offset + text.len(),
-                                    },
-                                    vec![],
-                                )),
-                            );
-                            new_stacks.push(new_stack);
-                            processed_any = true;
+                        Action::Shift(next) => {
+                            let fork = stack.fork(self.next_stack_id);
+                            self.next_stack_id += 1;
+                            self.record_runtime_fork();
+                            new_stacks.push(shift(fork, *next));
                         }
 
                         Action::Accept => {
+                            if token != self.table.eof_symbol {
+                                continue;
+                            }
                             // Collect accepting stacks for aggregation
                             accepted_any = true;
                             accept_stacks.push(stack.clone());
-                            processed_any = true;
                         }
 
-                        Action::Reduce(rule_id) => {
-                            // Apply the reduction directly
-                            let mut reduced_stack = stack.clone();
-                            self.perform_reduction_on_stack(
-                                &mut reduced_stack,
-                                *rule_id,
-                                byte_offset + text.len(),
-                            );
-
-                            // Re-saturate with the SAME lookahead to reach fixed point
-                            // This ensures cascaded reduces and accepts are discovered
-                            let closed = self.reduce_until_saturated(
-                                vec![reduced_stack],
-                                token,
-                                byte_offset + text.len(),
-                            );
-                            new_stacks.extend(closed);
-                            processed_any = true;
-                        }
-
-                        Action::Fork(actions) => {
-                            // TRUE GLR FORKING! Always fork for ambiguity preservation
-                            // Note: we ignore the conflict resolver to maintain all parse alternatives
-                            // This is the critical part where we maintain ambiguity by forking stacks
-                            debug_glr!(
-                                "DEBUG: GLR Fork! Creating {} stacks for state {} with token {}",
-                                actions.len(),
-                                state.0,
-                                token.0
-                            );
-
-                            // Fork the stack for EACH action to explore all parse paths
-                            #[allow(unused_variables)]
-                            for (i, fork_action) in actions.iter().enumerate() {
-                                match fork_action {
-                                    Action::Shift(new_state) => {
-                                        let mut forked = stack.fork(self.next_stack_id);
-                                        self.next_stack_id += 1;
-                                        self.record_runtime_fork();
-
-                                        forked.push(
-                                            *new_state,
-                                            Arc::new(Subtree::new(
-                                                SubtreeNode {
-                                                    symbol_id: token,
-                                                    is_error: false,
-                                                    byte_range: byte_offset
-                                                        ..byte_offset + text.len(),
-                                                },
-                                                vec![],
-                                            )),
-                                        );
-                                        debug_glr!("  Fork {}: Shift to state {}", i, new_state.0);
-                                        new_stacks.push(forked);
-                                    }
-
-                                    Action::Reduce(rule_id) => {
-                                        // Reductions should have been handled in phase 1, but if not, handle them
-                                        let mut forked = stack.fork(self.next_stack_id);
-                                        self.next_stack_id += 1;
-                                        self.record_runtime_fork();
-                                        self.perform_reduction_on_stack(
-                                            &mut forked,
-                                            *rule_id,
-                                            byte_offset + text.len(),
-                                        );
-                                        debug_glr!("  Fork {}: Reduce by rule {}", i, rule_id.0);
-                                        new_stacks.push(forked);
-                                    }
-
-                                    Action::Fork(nested_actions) => {
-                                        // Handle nested Fork recursively
-                                        debug_glr!(
-                                            "  Fork {}: Nested fork with {} actions",
-                                            i,
-                                            nested_actions.len()
-                                        );
-                                        for nested_action in nested_actions {
-                                            let mut nested_fork = stack.fork(self.next_stack_id);
-                                            self.next_stack_id += 1;
-                                            self.record_runtime_fork();
-
-                                            match nested_action {
-                                                Action::Shift(new_state) => {
-                                                    nested_fork.push(
-                                                        *new_state,
-                                                        Arc::new(Subtree::new(
-                                                            SubtreeNode {
-                                                                symbol_id: token,
-                                                                is_error: false,
-                                                                byte_range: byte_offset
-                                                                    ..byte_offset + text.len(),
-                                                            },
-                                                            vec![],
-                                                        )),
-                                                    );
-                                                    new_stacks.push(nested_fork);
-                                                }
-                                                Action::Reduce(rule_id) => {
-                                                    self.perform_reduction_on_stack(
-                                                        &mut nested_fork,
-                                                        *rule_id,
-                                                        byte_offset + text.len(),
-                                                    );
-                                                    new_stacks.push(nested_fork);
-                                                }
-                                                _ => {
-                                                    new_stacks.push(nested_fork);
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    _ => {
-                                        debug_glr!("  Fork {}: Other action", i);
-                                    }
-                                }
-                            }
-
-                            processed_any = true;
+                        Action::Reduce(_) => continue,
+                        Action::Error | Action::Recover if self.error_recovery.is_none() => {
+                            continue;
                         }
 
                         Action::Recover => {
@@ -606,7 +520,6 @@ impl GLRParser {
                             let mut error_stack = stack.clone();
                             error_stack.version.enter_error();
                             new_stacks.push(error_stack);
-                            processed_any = true;
                         }
 
                         Action::Error => {
@@ -627,8 +540,8 @@ impl GLRParser {
                                         if let Some(&missing_idx) =
                                             self.table.symbol_to_index.get(&missing_token)
                                         {
-                                            let missing_action_cell = &self.table.action_table
-                                                [state.0 as usize][missing_idx];
+                                            let missing_action_cell =
+                                                self.action_cell(state, missing_idx);
                                             // Find shift action in cell
                                             let shift_action = missing_action_cell
                                                 .iter()
@@ -652,8 +565,8 @@ impl GLRParser {
                                                 if let Some(&token_idx) =
                                                     self.table.symbol_to_index.get(&token)
                                                 {
-                                                    let new_action_cell = &self.table.action_table
-                                                        [new_state_id.0 as usize][token_idx];
+                                                    let new_action_cell =
+                                                        self.action_cell(new_state_id, token_idx);
 
                                                     // Try processing each action in the cell
                                                     for action in new_action_cell {
@@ -702,7 +615,7 @@ impl GLRParser {
                                             SubtreeNode {
                                                 symbol_id: token,
                                                 is_error: true,
-                                                byte_range: byte_offset..byte_offset + text.len(),
+                                                byte_range: byte_offset..byte_end,
                                             },
                                             vec![], // No children for deleted token
                                         ));
@@ -716,7 +629,7 @@ impl GLRParser {
                                             node: SubtreeNode {
                                                 symbol_id: token,
                                                 is_error: true,
-                                                byte_range: byte_offset..byte_offset + text.len(),
+                                                byte_range: byte_offset..byte_end,
                                             },
                                             dynamic_prec: 0,
                                             children: vec![],
@@ -737,36 +650,21 @@ impl GLRParser {
                             let mut error_stack = stack.clone();
                             error_stack.version.enter_error();
                             new_stacks.push(error_stack);
-                            processed_any = true;
                         }
 
-                        _ => {
-                            // Unknown action type // Expected: V for Recover
-                            let mut error_stack = stack.clone();
-                            error_stack.version.enter_error();
-                            new_stacks.push(error_stack);
-                            processed_any = true;
-                        }
+                        // Unknown actions cannot consume input.
+                        _ => continue,
                     }
                 }
-
-                // If no actions were processed, keep the original stack
-                if !processed_any {
-                    new_stacks.push(stack);
-                }
-            } else {
-                // No symbol in index - keep the stack
-                new_stacks.push(stack);
             }
+            // An unmapped token or empty cell is a blocked branch. Carrying
+            // the unchanged stack forward silently discards input.
         }
-
-        // Skip merging to preserve all forks for true GLR behavior
-        // This allows maintaining multiple parse paths even if they reach the same state
-        // self.merge_stacks(&mut new_stacks);
 
         // If we have accepting stacks, use only those
         // This aggregates all accepts for the current token
         if accepted_any {
+            self.accepted_eof = true;
             self.stacks = accept_stacks;
             // Don't process further for this token - we've accepted
             self.pending_stacks.clear();
@@ -830,308 +728,14 @@ impl GLRParser {
         self.pending_stacks = (0..self.stacks.len()).collect();
     }
 
-    /// Perform all possible reductions on the given stacks until no more reductions apply
-    ///
-    /// This method implements the reduction saturation phase of GLR parsing using a
-    /// fixed-point worklist algorithm. It repeatedly applies all possible reductions
-    /// until no new stack states are reachable for the given lookahead.
-    ///
-    /// This is essential for correctness because:
-    ///
-    /// 1. **Cascading Reductions**: One reduction may enable another. After a reduction
-    ///    and GOTO, the new state may have additional reductions for the same lookahead.
-    ///
-    /// 2. **Completeness**: We must reach a fixed point where no new reductions are
-    ///    possible before shifting, to ensure we don't miss valid parses.
-    ///
-    /// 3. **Fork Handling**: When a fork action contains both reduce and shift actions,
-    ///    we process all reductions in this phase and defer shifts to phase 2.
-    ///
-    /// # Arguments
-    /// * `stacks` - The parse stacks to process
-    /// * `token` - The lookahead token (used to determine which reductions apply)
-    ///
-    /// # Returns
-    /// A vector of stacks with all reductions applied to fixed point
-    fn reduce_until_saturated(
-        &mut self,
-        stacks: Vec<ParseStack>,
-        token: SymbolId,
-        lookahead_end: usize,
-    ) -> Vec<ParseStack> {
-        use std::collections::{HashSet, VecDeque};
-
-        // Track which reductions we've already applied at a given position
-        // to avoid infinite epsilon loops
-        #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
-        struct RedStamp {
-            state: StateId,
-            rule: RuleId,
-            start: usize, // start byte position for precise stamping
-            end: usize,   // end byte position to prevent epsilon re-fires at same position
-        }
-        let mut seen_reductions = HashSet::<RedStamp>::new();
-
-        // Track which (stack_id, state_id) tops we've already expanded for this lookahead.
-        // This bounds the worklist and prevents infinite exploration.
-        let mut seen_tops = HashSet::<(u16, usize)>::new(); // (state, top_ptr)
-
-        // Worklist of stacks to try reduces from
-        let mut worklist = VecDeque::new();
-
-        // Result stacks that are fully saturated (no more reductions possible)
-        let mut saturated_stacks = Vec::new();
-
-        // Stacks that have shift actions (need to be preserved for phase 2)
-        let mut shift_stacks = Vec::new();
-
-        // Initialize worklist with input stacks
-        for stack in stacks {
-            let state = stack.current_state();
-            // For empty stacks, use stack ID as discriminator to avoid collapsing all empty stacks
-            let top_ptr = stack
-                .nodes
-                .last()
-                .map(|n| Arc::as_ptr(n) as usize)
-                .unwrap_or(stack.id);
-            if seen_tops.insert((state.0, top_ptr)) {
-                worklist.push_back(stack);
-            }
-        }
-
-        // Get the column index for the lookahead token
-        // For epsilon reductions, we still need to process even if token is not in table
-        let symbol_idx = self.table.symbol_to_index.get(&token).copied();
-
-        // Fixed-point iteration: process stacks until no new tops appear
-        // Add iteration cap to prevent pathological grammars from hanging
-        let mut steps = 0usize;
-        const MAX_STEPS: usize = 64; // very conservative; never reached in sane grammars
-        while let Some(stack) = worklist.pop_front() {
-            if steps >= MAX_STEPS {
-                debug_glr!(
-                    "  Warning: Reached max epsilon closure steps ({})",
-                    MAX_STEPS
-                );
-                break;
-            }
-            steps += 1;
-            let state = stack.current_state();
-
-            // Get actions for this state and lookahead
-            // If symbol_idx is None (e.g. EOF not in table), still check for epsilon reductions
-            let action_cell = if let Some(idx) = symbol_idx {
-                self.table.action_table[state.0 as usize][idx].clone()
-            } else {
-                // No specific lookahead - check for epsilon reductions across all columns
-                // This handles EOF and other unmapped symbols
-                let mut all_reduces = Vec::new();
-                for actions in &self.table.action_table[state.0 as usize] {
-                    for action in actions {
-                        if let Action::Reduce(rid) = action {
-                            // Check if this is an epsilon reduction
-                            let rhs_len = self.table.rules[rid.0 as usize].rhs_len as usize;
-                            if rhs_len == 0 && !all_reduces.contains(action) {
-                                all_reduces.push(action.clone());
-                            }
-                        }
-                    }
-                }
-                all_reduces
-            };
-
-            debug_glr!(
-                "DEBUG reduce_closure: Processing state {} for token {} ({} actions)",
-                state.0,
-                token.0,
-                action_cell.len()
-            );
-
-            // Extract reduce actions from the specific column
-            let mut reduces: Vec<(Action, i32)> = action_cell
-                .iter()
-                .filter_map(|a| match a {
-                    Action::Reduce(_rid) => Some((a.clone(), self.action_priority(a))),
-                    _ => None,
-                })
-                .collect();
-
-            // At EOF, if column lacks epsilon reductions, also pull them from entire row
-            // This ensures cascading epsilon reductions complete to the start symbol
-            let is_eof = token == self.table.eof_symbol;
-            if is_eof {
-                let has_eps_in_col = reduces.iter().any(|(a, _)| {
-                    matches!(a, Action::Reduce(rid) if self.table.rules[rid.0 as usize].rhs_len == 0)
-                });
-
-                if !has_eps_in_col {
-                    // Include row-wide epsilon reductions, dedup by rule id
-                    let mut _added_count = 0;
-                    for actions in &self.table.action_table[state.0 as usize] {
-                        for a in actions {
-                            if let Action::Reduce(rid) = a
-                                && self.table.rules[rid.0 as usize].rhs_len == 0
-                                && !reduces
-                                    .iter()
-                                    .any(|(b, _)| matches!(b, Action::Reduce(r2) if r2.0 == rid.0))
-                            {
-                                reduces.push((a.clone(), self.action_priority(a)));
-                                _added_count += 1;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Sort by priority (highest first)
-            reduces.sort_by_key(|(_, prio)| -prio);
-
-            // Check if this stack also has shift actions (needs to be preserved)
-            let has_shift = action_cell.iter().any(|a| matches!(a, Action::Shift(_)));
-            if has_shift {
-                debug_glr!("  Stack has shift action - preserving for phase 2");
-                shift_stacks.push(stack.clone());
-            }
-
-            // Check for other non-reduce actions
-            let has_accept = action_cell.iter().any(|a| matches!(a, Action::Accept));
-            if has_accept {
-                debug_glr!("  Stack has accept action - preserving");
-                saturated_stacks.push(stack.clone());
-            }
-
-            if reduces.is_empty() {
-                // No reduces available - this stack is saturated
-                if !has_shift && !has_accept {
-                    saturated_stacks.push(stack);
-                }
-                continue;
-            }
-
-            // Apply each reduce action
-            let mut any_reduction_applied = false;
-            for (reduce_action, _) in reduces {
-                let rule_id = match reduce_action {
-                    Action::Reduce(rid) => rid,
-                    _ => continue,
-                };
-
-                // Guard against repeated application at same position (epsilon loop prevention)
-                // Use the parse table to check if this is an epsilon reduction
-                let rhs_len = self.table.rules[rule_id.0 as usize].rhs_len as usize;
-
-                // Only stamp epsilon reductions to prevent loops
-                if rhs_len == 0 {
-                    let (start_byte, end_byte) = if let Some(n) = stack.nodes.last() {
-                        (n.node.byte_range.start, n.node.byte_range.end)
-                    } else {
-                        (lookahead_end, lookahead_end)
-                    };
-                    let stamp = RedStamp {
-                        state: stack.current_state(),
-                        rule: rule_id,
-                        start: start_byte,
-                        end: end_byte,
-                    };
-
-                    if !seen_reductions.insert(stamp) {
-                        debug_glr!(
-                            "  Skipping epsilon re-fire: state {} rule {} at {}..{}",
-                            stamp.state.0,
-                            rule_id.0,
-                            stamp.start,
-                            stamp.end
-                        );
-                        continue;
-                    }
-                }
-                // No stamping for non-epsilon reductions
-
-                debug_glr!("  Applying reduction: rule {}", rule_id.0);
-
-                // Fork the stack for this reduction
-                let mut reduced_stack = stack.fork(self.next_stack_id);
-                self.next_stack_id += 1;
-                self.record_runtime_fork();
-
-                // Apply the reduction (this will pop symbols and push via GOTO)
-                self.perform_reduction_on_stack(&mut reduced_stack, rule_id, lookahead_end);
-
-                // The new top state after GOTO might have more reduces for the same lookahead
-                let new_state = reduced_stack.current_state();
-
-                // Use pointer-based key to match closure-local dedup
-                // For empty stacks, use stack ID to avoid collapsing them
-                let top_ptr = reduced_stack
-                    .nodes
-                    .last()
-                    .map(|n| Arc::as_ptr(n) as usize)
-                    .unwrap_or(reduced_stack.id);
-                let key = (new_state.0, top_ptr);
-
-                if seen_tops.insert(key) {
-                    // This is a new top we haven't explored - add to worklist for cascading
-                    debug_glr!(
-                        "  New top reached: state {} - adding to worklist",
-                        new_state.0
-                    );
-                    worklist.push_back(reduced_stack);
-                    any_reduction_applied = true;
-                } else {
-                    // We've already processed this top - it's saturated
-                    debug_glr!("  Top already seen: state {} - saturated", new_state.0);
-                    saturated_stacks.push(reduced_stack);
-                }
-            }
-
-            // If no reductions were applied from this stack and it has no shift/accept,
-            // then this stack is fully saturated
-            if !any_reduction_applied && !has_shift && !has_accept {
-                saturated_stacks.push(stack);
-            }
-        }
-
-        // Combine saturated stacks and shift stacks
-        let mut result = saturated_stacks;
-        result.extend(shift_stacks);
-
-        // Skip merging to preserve all reduction paths for true GLR behavior
-        // self.merge_stacks(&mut result);
-
-        // Closure-local deduplication: drop exact duplicates by (state, top-node pointer)
-        // This prevents epsilon chains from blowing up
-        use std::ptr;
-        // Don't remove stacks with no nodes - they may be valid initial states
-        result.sort_by_key(|s| {
-            (
-                s.current_state().0,
-                s.nodes.last().map(|n| Arc::as_ptr(n) as usize).unwrap_or(0),
-            )
-        });
-        result.dedup_by(|a, b| {
-            // Only dedup if both stacks have the same state AND the same top node
-            a.current_state() == b.current_state()
-                && match (a.nodes.last(), b.nodes.last()) {
-                    (Some(node_a), Some(node_b)) => ptr::eq(node_a.as_ref(), node_b.as_ref()),
-                    (None, None) => true, // Two stacks with no nodes and same state are duplicates
-                    _ => false,           // Different node counts means different stacks
-                }
-        });
-
-        debug_glr!(
-            "DEBUG reduce_closure: Fixed point reached with {} stacks",
-            result.len()
-        );
-
-        result
-    }
-
     // ================================================================================
     // Stack compression to prevent explosion
     // ================================================================================
 
-    /// Compress stacks with identical tops to prevent explosion
-    /// This preserves all derivations by packing alternatives at the top
+    /// Bound wide conflicts by choosing a representative for each top.
+    /// Equal shifted terminals cannot encode differences in earlier states.
+    /// For tied versions prefer a prefix with fewer pending reductions, so
+    /// a long conflict chain can still close within the reduction budget.
     fn compress_identical_tops(&mut self, mut stacks: Vec<ParseStack>) -> Vec<ParseStack> {
         use std::collections::HashMap;
 
@@ -1180,6 +784,25 @@ impl GLRParser {
                 // We already have a stack with this top - merge ambiguity
                 let kept = &mut out[idx];
 
+                let take_new = match compare_versions(&kept.version, &stack.version) {
+                    CompareResult::TakeRight | CompareResult::PreferRight => true,
+                    CompareResult::Tie => stack.nodes.len() < kept.nodes.len(),
+                    _ => false,
+                };
+                if take_new {
+                    std::mem::swap(kept, &mut stack);
+                }
+                // Packing a duplicate terminal would only retain more copies
+                // of the same token, not the competing stack prefix.
+                if kept.nodes.last().is_some_and(|top| top.children.is_empty())
+                    && stack
+                        .nodes
+                        .last()
+                        .is_some_and(|top| top.children.is_empty())
+                {
+                    continue;
+                }
+
                 // Pop the tops from both stacks
                 if let (Some(new_top), Some(kept_top)) = (stack.nodes.pop(), kept.nodes.pop()) {
                     // Merge the two tops, preserving all alternatives
@@ -1224,200 +847,6 @@ impl GLRParser {
         );
 
         out
-    }
-
-    /// Perform a reduction on a specific stack
-    fn perform_reduction_on_stack(
-        &mut self,
-        stack: &mut ParseStack,
-        rule_id: RuleId,
-        lookahead_end: usize,
-    ) {
-        debug_glr!(
-            "DEBUG: Performing reduction with rule {} on stack in state {}",
-            rule_id.0,
-            stack.current_state().0
-        );
-        debug_glr!("  Stack has {} nodes before reduction", stack.nodes.len());
-
-        // Perform reduction
-        // Find the rule in the grammar
-        if let Some(rule) = self
-            .grammar
-            .rules
-            .values()
-            .flat_map(|rules| rules.iter())
-            .find(|r| r.production_id.0 == rule_id.0)
-        {
-            debug_glr!(
-                "  Rule: {:?} -> {:?} ({} symbols)",
-                rule.lhs,
-                rule.rhs,
-                rule.rhs.len()
-            );
-            let children = stack.pop(rule.rhs.len());
-            debug_glr!(
-                "  Popped {} children, stack now has {} nodes",
-                children.len(),
-                stack.nodes.len()
-            );
-
-            // Create new subtree for the reduction
-            // For epsilon reductions (empty RHS), use lookahead_end as the position
-            let byte_range = if let (Some(first), Some(last)) = (children.first(), children.last())
-            {
-                // Normal: span from first child start to last child end
-                first.node.byte_range.start..last.node.byte_range.end
-            } else {
-                // Epsilon: zero-width span at the current lookahead end
-                lookahead_end..lookahead_end
-            };
-
-            let node = SubtreeNode {
-                symbol_id: rule.lhs,
-                is_error: false,
-                byte_range,
-            };
-
-            // Apply field mappings to children
-            let children_with_fields = if rule.fields.is_empty() {
-                // No fields, use FIELD_NONE for all children
-                children
-                    .into_iter()
-                    .map(crate::subtree::ChildEdge::new_without_field)
-                    .collect()
-            } else {
-                // Apply field mappings based on rule.fields
-                let mut result = Vec::with_capacity(children.len());
-                for (idx, child) in children.into_iter().enumerate() {
-                    // Find field ID for this child position
-                    let field_id = rule
-                        .fields
-                        .iter()
-                        .find(|(_, pos)| *pos == idx)
-                        .map(|(field_id, _)| field_id.0)
-                        .unwrap_or(crate::subtree::FIELD_NONE);
-
-                    result.push(crate::subtree::ChildEdge::new(child, field_id));
-                }
-                result
-            };
-
-            // Check if this rule has precedence (static or dynamic)
-            let dynamic_prec = match &rule.precedence {
-                Some(adze_ir::PrecedenceKind::Dynamic(prec)) => *prec as i32,
-                Some(adze_ir::PrecedenceKind::Static(prec)) => *prec as i32, // Add support for static precedence
-                None => 0,
-            };
-
-            let subtree = Arc::new(Subtree::with_dynamic_prec_and_fields(
-                node,
-                children_with_fields,
-                dynamic_prec,
-            ));
-
-            // Look up goto state for the nonterminal after reduction
-            let current_state = stack.current_state();
-            if let Some(new_state) = self.goto_next_state(current_state, rule.lhs) {
-                debug_glr!(
-                    "  GOTO: state {} -> state {} for symbol {}",
-                    current_state.0,
-                    new_state.0,
-                    rule.lhs.0
-                );
-                stack.push(new_state, subtree);
-            } else {
-                debug_glr!(
-                    "  ERROR: No GOTO found for symbol {} from state {}",
-                    rule.lhs.0,
-                    current_state.0
-                );
-                // Can't continue with this reduction path
-            }
-        } else {
-            debug_glr!("  ERROR: Rule {} not found in grammar", rule_id.0);
-        }
-    }
-
-    /// Merge stacks that have reached the same state
-    ///
-    /// In GLR parsing, multiple parse stacks can reach the same parser state through
-    /// different paths. When this happens, we can merge these stacks to avoid exponential
-    /// growth in the number of stacks.
-    ///
-    /// The merging process:
-    /// 1. Identifies stacks with identical state sequences
-    /// 2. Compares their parse trees using dynamic precedence and other criteria
-    /// 3. Keeps the best parse according to the comparison rules
-    /// 4. Handles ambiguity by potentially keeping multiple parses if they're equally valid
-    ///
-    /// This is a key optimization that makes GLR parsing practical for real grammars.
-    #[allow(dead_code)]
-    fn merge_stacks(&mut self, stacks: &mut Vec<ParseStack>) {
-        let mut merged = Vec::new();
-        let mut processed = vec![false; stacks.len()];
-
-        for i in 0..stacks.len() {
-            if processed[i] {
-                continue;
-            }
-
-            let mut best_stack = stacks[i].clone();
-            processed[i] = true;
-
-            // Find all stacks with the same state and node count
-            for j in (i + 1)..stacks.len() {
-                if processed[j] {
-                    continue;
-                }
-
-                if stacks[j].states == best_stack.states {
-                    // NEW: Check if parse trees are structurally equivalent
-                    if stacks[j].has_equivalent_parse_tree(&best_stack) {
-                        // Trees are identical - safe to merge using version comparison
-                        match compare_versions(&best_stack.version, &stacks[j].version) {
-                            CompareResult::TakeLeft => {
-                                // Keep best_stack
-                            }
-                            CompareResult::TakeRight => {
-                                best_stack = stacks[j].clone();
-                            }
-                            CompareResult::PreferLeft => {
-                                // Keep the preferred one
-                            }
-                            CompareResult::PreferRight => {
-                                best_stack = stacks[j].clone();
-                            }
-                            CompareResult::Tie => {
-                                // Keep the first one
-                            }
-                        }
-                        processed[j] = true;
-                    }
-                    // If parse trees differ, DON'T merge - keep both stacks!
-                    // This preserves ambiguity in GLR parsing
-                }
-            }
-
-            merged.push(best_stack);
-        }
-
-        // Add any unprocessed stacks (those with different parse trees)
-        for (i, stack) in stacks.iter().enumerate() {
-            if !processed[i] {
-                merged.push(stack.clone());
-            }
-        }
-
-        if merged.len() > 1 && merged.len() != stacks.len() {
-            debug_glr!(
-                "DEBUG merge_stacks: {} stacks -> {} stacks after conservative merge",
-                stacks.len(),
-                merged.len()
-            );
-        }
-
-        *stacks = merged;
     }
 
     /// Get the best parse tree from active stacks
@@ -1526,12 +955,18 @@ impl GLRParser {
     }
 
     fn complete_stack_indices(&self) -> Vec<usize> {
+        if !self.accepted_eof {
+            return Vec::new();
+        }
+        let start = self.start_symbol_id();
         self.stacks
             .iter()
             .enumerate()
             .filter_map(|(index, stack)| {
                 let node = stack.nodes.first()?;
-                (stack.nodes.len() == 1 && node.node.byte_range.end == self.input_length)
+                (stack.nodes.len() == 1
+                    && node.node.symbol_id == start
+                    && node.node.byte_range.end == self.input_length)
                     .then_some(index)
             })
             .collect()
@@ -1567,7 +1002,6 @@ impl GLRParser {
         complete_stacks: &[usize],
     ) -> Option<SelectedCompleteStack> {
         let mut best_stack_idx = *complete_stacks.first()?;
-        let mut best_tree_key = subtree_selection_key(&self.stacks[best_stack_idx].nodes[0]);
         let mut reason = if complete_stacks.len() == 1 {
             SelectionReason::SingleParse
         } else {
@@ -1585,15 +1019,15 @@ impl GLRParser {
                         &self.stacks[stack_idx],
                     );
                     best_stack_idx = stack_idx;
-                    best_tree_key = subtree_selection_key(&self.stacks[best_stack_idx].nodes[0]);
                 }
-                CompareResult::Tie => {
-                    let tree_key = subtree_selection_key(&self.stacks[stack_idx].nodes[0]);
-                    if tree_key < best_tree_key {
-                        best_stack_idx = stack_idx;
-                        best_tree_key = tree_key;
-                        reason = SelectionReason::StableStructuralTieBreak;
-                    }
+                CompareResult::Tie
+                    if ambiguity::precedes(
+                        &self.stacks[stack_idx].nodes[0],
+                        &self.stacks[best_stack_idx].nodes[0],
+                    ) =>
+                {
+                    best_stack_idx = stack_idx;
+                    reason = SelectionReason::StableStructuralTieBreak;
                 }
                 _ => {}
             }
@@ -1630,25 +1064,30 @@ impl GLRParser {
 
         let mut span_start = usize::MAX;
         let mut span_end = 0usize;
-        let alternatives = complete_stacks
-            .iter()
-            .enumerate()
-            .map(|(index, stack_index)| {
-                let stack = &self.stacks[*stack_index];
-                let node = &stack.nodes[0];
-                span_start = span_start.min(node.node.byte_range.start);
-                span_end = span_end.max(node.node.byte_range.end);
-                AlternativeSummary {
-                    index,
-                    root_symbol: node.node.symbol_id,
-                    span: node.node.byte_range.clone(),
-                    dynamic_precedence: stack.version.dynamic_prec,
-                    in_error: stack.version.in_error,
-                    cost: stack.version.cost,
-                    node_count: subtree_node_count(node),
-                }
-            })
-            .collect();
+        let mut alternatives = Vec::with_capacity(complete_stacks.len());
+        let mut structural_keys = Vec::with_capacity(complete_stacks.len());
+        for (index, stack_index) in complete_stacks.iter().enumerate() {
+            let stack = &self.stacks[*stack_index];
+            let node = &stack.nodes[0];
+            span_start = span_start.min(node.node.byte_range.start);
+            span_end = span_end.max(node.node.byte_range.end);
+            structural_keys.push(subtree_selection_key(node));
+            alternatives.push(AlternativeSummary {
+                index,
+                root_symbol: node.node.symbol_id,
+                span: node.node.byte_range.clone(),
+                dynamic_precedence: stack.version.dynamic_prec,
+                in_error: stack.version.in_error,
+                cost: stack.version.cost,
+                node_count: subtree_node_count(node),
+            });
+        }
+        let (alternatives, selected_index) =
+            canonicalize_alternatives(alternatives, structural_keys, selected_index);
+        if alternatives.len() < 2 {
+            // Every retained stack described the same distinct parse.
+            return Ok(None);
+        }
 
         Ok(Some(AmbiguitySummary {
             span: span_start..span_end,
@@ -1681,239 +1120,105 @@ impl GLRParser {
     /// tie-break. Use [`Self::finish_all_alternatives`] to inspect all complete
     /// parse alternatives retained by the runtime.
     pub fn finish(&self) -> Result<Arc<Subtree>, String> {
-        // Find a successfully parsed stack
-        // Success criteria:
-        // 1. Has exactly one node (the root of the parse tree)
-        // 2. That node represents the start symbol (we'll accept any non-terminal for now)
-
-        // Debug: Print all available stacks before choosing
-        debug_glr!("finish: have {} stacks to consider", self.stacks.len());
-        #[allow(unused_variables)]
-        for (i, stack) in self.stacks.iter().enumerate() {
-            debug_glr!("Debug stack index: {}", i);
-            debug_glr!(
-                "Stack {}: {} nodes, state {}",
-                i,
-                stack.nodes.len(),
-                stack.current_state().0
-            );
-            if stack.nodes.len() == 1 {
-                #[allow(unused_variables)]
-                let node = &stack.nodes[0];
-                debug_glr!("Debug stack node symbol: {:?}", node.node.symbol_id);
-                debug_glr!(
-                    "  Node: symbol={:?}, range={:?}",
-                    node.node.symbol_id,
-                    node.node.byte_range
-                );
-            }
-        }
-
-        // Collect all complete stacks (same logic as finish_all_alternatives)
-        let mut complete_stacks = Vec::new();
-        #[allow(unused_variables)]
-        for (i, stack) in self.stacks.iter().enumerate() {
-            debug_glr!("Debug stack index: {}", i);
-            debug_glr!("finish: stack has {} nodes", stack.nodes.len());
-            if stack.nodes.len() == 1 {
-                #[allow(unused_variables)]
-                let node = &stack.nodes[0];
-                debug_glr!("Debug stack node symbol: {:?}", node.node.symbol_id);
-
-                // CRITICAL: Check that the parse consumed all input
-                // This fix ensures we don't return incomplete parses like "1+2" when input is "1+2*3"
-                if node.node.byte_range.end == self.input_length {
-                    debug_glr!("finish: Stack {} is complete (spans full input)", i);
-                    complete_stacks.push(i);
-                } else {
-                    debug_glr!(
-                        "finish: Rejecting incomplete stack {} - ends at byte {} but input is {} bytes",
-                        i,
-                        node.node.byte_range.end,
-                        self.input_length
-                    );
-                }
-            }
-        }
-
-        if complete_stacks.is_empty() {
-            // No complete stacks, check for error recovery cases
-            for stack in &self.stacks {
-                if !stack.nodes.is_empty() {
-                    // If we have multiple nodes but error recovery was used,
-                    // return a partial tree wrapped in an error node
-                    let has_error =
-                        stack.nodes.iter().any(|n| n.node.is_error) || stack.version.in_error;
-                    if has_error && self.error_recovery.is_some() {
-                        // Create an error node containing all remaining nodes
-                        let error_node = Arc::new(Subtree::new(
-                            SubtreeNode {
-                                symbol_id: SymbolId(u16::MAX), // Special error symbol
-                                is_error: true,
-                                byte_range: 0..self.input_length,
-                            },
-                            stack.nodes.clone(),
-                        ));
-                        return Ok(error_node);
-                    }
-                }
-            }
-        } else {
-            // We have complete stacks! Choose the best one using version comparison
-            debug_glr!(
-                "finish: Found {} complete stacks, choosing best",
-                complete_stacks.len()
-            );
-
-            let mut best_stack_idx = complete_stacks[0];
-            let mut best_tree_key = subtree_selection_key(&self.stacks[best_stack_idx].nodes[0]);
-            for &stack_idx in &complete_stacks[1..] {
-                match compare_versions(
-                    &self.stacks[best_stack_idx].version,
-                    &self.stacks[stack_idx].version,
-                ) {
-                    CompareResult::TakeRight | CompareResult::PreferRight => {
-                        debug_glr!(
-                            "finish: Stack {} is better than stack {}",
-                            stack_idx,
-                            best_stack_idx
-                        );
-                        best_stack_idx = stack_idx;
-                        best_tree_key =
-                            subtree_selection_key(&self.stacks[best_stack_idx].nodes[0]);
-                    }
-                    CompareResult::Tie => {
-                        let tree_key = subtree_selection_key(&self.stacks[stack_idx].nodes[0]);
-                        if tree_key < best_tree_key {
-                            debug_glr!(
-                                "finish: Stack {} wins stable structural tie-break over stack {}",
-                                stack_idx,
-                                best_stack_idx
-                            );
-                            best_stack_idx = stack_idx;
-                            best_tree_key = tree_key;
-                        }
-                    }
-                    _ => {
-                        debug_glr!(
-                            "finish: Stack {} is not better than stack {}",
-                            stack_idx,
-                            best_stack_idx
-                        );
-                    }
-                }
-            }
-
-            let best_stack = &self.stacks[best_stack_idx];
-            let node = &best_stack.nodes[0];
-
-            debug_glr!(
-                "finish: Choosing stack {} with dynamic_prec={}",
-                best_stack_idx,
-                best_stack.version.dynamic_prec
-            );
-
-            // Check if we encountered errors during parsing (e.g., deleted tokens)
-            if best_stack.version.in_error && self.error_recovery.is_some() {
-                // Wrap in error node to indicate parse had errors
-                let error_node = Arc::new(Subtree::new(
+        let complete = self.complete_stack_indices();
+        if let Some(selection) = self.select_best_complete_stack(&complete) {
+            let stack = &self.stacks[selection.stack_index];
+            let root = &stack.nodes[0];
+            if stack.version.in_error && self.error_recovery.is_some() {
+                return Ok(Arc::new(Subtree::new(
                     SubtreeNode {
-                        symbol_id: SymbolId(u16::MAX), // Special error symbol
+                        symbol_id: SymbolId(u16::MAX),
                         is_error: true,
-                        byte_range: node.node.byte_range.clone(),
+                        byte_range: root.node.byte_range.clone(),
                     },
-                    vec![node.clone()],
-                ));
-                return Ok(error_node);
+                    vec![root.clone()],
+                )));
             }
-            return Ok(node.clone());
+            return Ok(root.clone());
         }
 
-        // If no accepted stack, return error with debugging info
-        let states: Vec<_> = self
-            .stacks
-            .iter()
-            .map(|s| {
-                let state = s.states.last().copied().unwrap_or(StateId(0));
-                (
-                    state,
-                    s.nodes.len(),
-                    s.nodes.iter().map(|n| n.node.symbol_id).collect::<Vec<_>>(),
-                )
+        // An incomplete recovered parse may still expose its partial tree.
+        if self.error_recovery.is_some()
+            && let Some(stack) = self.stacks.iter().find(|stack| {
+                !stack.nodes.is_empty()
+                    && (stack.version.in_error || stack.nodes.iter().any(|node| node.node.is_error))
             })
-            .collect();
-        Err(format!("Parse incomplete. Stack states: {:?}", states))
+        {
+            return Ok(Arc::new(Subtree::new(
+                SubtreeNode {
+                    symbol_id: SymbolId(u16::MAX),
+                    is_error: true,
+                    byte_range: 0..self.input_length,
+                },
+                stack.nodes.clone(),
+            )));
+        }
+        Err(self.incomplete_parse_message())
     }
 
     /// Get all successful parse alternatives (for ambiguous grammars)
     pub fn finish_all_alternatives(&self) -> Result<Vec<Arc<Subtree>>, String> {
-        debug_glr!(
-            "DEBUG finish_all_alternatives: have {} stacks",
-            self.stacks.len()
-        );
-        #[allow(unused_variables)]
-        #[allow(unused_variables)]
-        for (i, stack) in self.stacks.iter().enumerate() {
-            debug_glr!("Debug stack index: {}", i);
-            debug_glr!(
-                "  Stack {}: {} nodes, state {}",
-                i,
-                stack.nodes.len(),
-                stack.current_state().0
-            );
-            // Print parse tree structure for debugging
-            if stack.nodes.len() == 1 {
-                ParseStack::print_tree_structure(&stack.nodes[0], 0);
-            }
+        let complete = self.complete_stack_indices();
+        if complete.is_empty() {
+            return Err(self.incomplete_parse_message());
+        }
+        // No sorting, key materialization or tree traversal is necessary
+        // when only one tree survived.
+        if let [only] = complete.as_slice() {
+            return Ok(vec![self.stacks[*only].nodes[0].clone()]);
+        }
+        let mut entries = Vec::with_capacity(complete.len());
+        for index in complete {
+            let stack = &self.stacks[index];
+            let node = &stack.nodes[0];
+            entries.push((
+                AlternativeSummary {
+                    index: entries.len(),
+                    root_symbol: node.node.symbol_id,
+                    span: node.node.byte_range.clone(),
+                    dynamic_precedence: stack.version.dynamic_prec,
+                    in_error: stack.version.in_error,
+                    cost: stack.version.cost,
+                    node_count: subtree_node_count(node),
+                },
+                subtree_selection_key(node),
+                node.clone(),
+            ));
         }
 
-        let mut alternatives = Vec::new();
+        // Report alternatives in the same canonical order (and with the
+        // same exact-duplicate removal) as the ambiguity summary, so a
+        // summary `selected` index addresses the same alternative here.
+        let (canonical, _) = canonicalize_alternative_entries(entries, None);
+        Ok(canonical.into_iter().map(|(_, tree)| tree).collect())
+    }
 
-        // Collect all successfully parsed stacks
-        for stack in &self.stacks {
-            if stack.nodes.len() == 1 {
-                // Accept if we have exactly one node after EOF processing
-                // This should be the root of the parse tree (the start symbol)
-                #[allow(unused_variables)]
-                let node = &stack.nodes[0];
-                debug_glr!("Debug stack node symbol: {:?}", node.node.symbol_id);
-
-                // CRITICAL: Check that the parse consumed all input
-                if node.node.byte_range.end == self.input_length {
-                    alternatives.push(node.clone());
-                } else {
-                    debug_glr!(
-                        "DEBUG: Rejecting incomplete stack - ends at byte {} but input is {} bytes",
-                        node.node.byte_range.end,
-                        self.input_length
-                    );
-                }
-            }
+    /// Capture everything the tokens so far decided. Without error recovery
+    /// the parser carries nothing else from one token to the next.
+    #[cfg(feature = "pure-rust")]
+    pub(crate) fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            stacks: self.stacks.clone(),
+            next_stack_id: self.next_stack_id,
         }
+    }
 
-        if alternatives.is_empty() {
-            // If no accepted stack, return error with debugging info
-            let states: Vec<_> = self
-                .stacks
-                .iter()
-                .map(|s| {
-                    let state = s.states.last().copied().unwrap_or(StateId(0));
-                    (
-                        state,
-                        s.nodes.len(),
-                        s.nodes.iter().map(|n| n.node.symbol_id).collect::<Vec<_>>(),
-                    )
-                })
-                .collect();
-            Err(format!("Parse incomplete. Stack states: {:?}", states))
-        } else {
-            debug_glr!("DEBUG: Found {} parse alternatives", alternatives.len());
-            Ok(alternatives)
-        }
+    /// Continue as if only the tokens before `checkpoint` had been processed.
+    #[cfg(feature = "pure-rust")]
+    pub(crate) fn resume(&mut self, checkpoint: &Checkpoint) {
+        self.reset();
+        self.stacks.clone_from(&checkpoint.stacks);
+        self.next_stack_id = checkpoint.next_stack_id;
+        self.pending_stacks = (0..self.stacks.len()).collect();
     }
 
     /// Reset parser state for reuse
     pub fn reset(&mut self) {
+        self.input_length = 0;
+        self.accepted_eof = false;
+        self.pending_synthetic_tokens.clear();
+        self.deleted_in_row = 0;
+        self.inserted_in_row = 0;
         self.stacks.clear();
         let initial_stack = ParseStack::new(StateId(0), self.next_stack_id);
         self.next_stack_id += 1;
@@ -1928,24 +1233,32 @@ impl GLRParser {
         }
     }
 
-    /// Get expected symbols at current parse state
+    /// Get the symbols that at least one live stack has an action for.
+    ///
+    /// The result is sorted by symbol ID.
     pub fn expected_symbols(&self) -> Vec<SymbolId> {
-        let mut symbols = Vec::new();
-
-        for stack in &self.stacks {
-            let state = stack.current_state();
-
-            // Check all possible actions from this state
-            for symbol in self.table.symbol_to_index.keys() {
-                if let Some(_action) = self.get_action(state, *symbol)
-                    && !symbols.contains(symbol)
-                {
-                    symbols.push(*symbol);
-                }
-            }
-        }
-
+        let mut symbols: Vec<SymbolId> = self
+            .table
+            .symbol_to_index
+            .iter()
+            .filter(|&(_, &column)| {
+                self.stacks.iter().any(|stack| {
+                    self.table
+                        .action_table
+                        .get(stack.current_state().0 as usize)
+                        .and_then(|row| row.get(column))
+                        .is_some_and(|cell| cell.iter().any(Action::uses_lookahead))
+                })
+            })
+            .map(|(&symbol, _)| symbol)
+            .collect();
+        symbols.sort_unstable();
         symbols
+    }
+
+    /// Whether the parse table has an action column for `symbol`.
+    pub(crate) fn knows_symbol(&self, symbol: SymbolId) -> bool {
+        self.table.symbol_to_index.contains_key(&symbol)
     }
 
     /// Return the grammar name for a symbol when one is available.
@@ -1974,224 +1287,6 @@ impl GLRParser {
         symbols
     }
 
-    /// Perform all possible reductions on a stack until no more are possible
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GLRError::ComplexSymbolNotNormalized`] if any rule contains unnormalized complex symbols.
-    #[allow(dead_code)]
-    fn perform_all_reductions(&self, stack: ParseStack) -> GLRResult<Vec<ParseStack>> {
-        let mut result_stacks = vec![];
-        let mut work_list = vec![stack];
-
-        while let Some(current_stack) = work_list.pop() {
-            let _state = current_stack.current_state();
-            let mut has_reduction = false;
-
-            // Check all possible reductions in this state
-            for (_symbol_id, rules) in &self.grammar.rules {
-                for rule in rules {
-                    // Check if we can reduce by this rule
-                    match self.can_reduce(&current_stack, rule) {
-                        Ok(true) => {
-                            // After reduction, we need to find the goto state
-                            // First get the state we'll be in after popping the RHS symbols
-                            let base_state_idx = if current_stack.states.len() > rule.rhs.len() {
-                                current_stack.states
-                                    [current_stack.states.len() - rule.rhs.len() - 1]
-                                    .0 as usize
-                            } else {
-                                0
-                            };
-
-                            // Get the nonterminal index for the LHS non-terminal
-                            if let Some(&lhs_idx) = self.table.nonterminal_to_index.get(&rule.lhs) {
-                                // Look up the goto state
-                                if base_state_idx < self.table.goto_table.len()
-                                    && lhs_idx < self.table.goto_table[base_state_idx].len()
-                                {
-                                    let goto_state = self.table.goto_table[base_state_idx][lhs_idx];
-                                    if goto_state.0 != 0 {
-                                        // Valid goto state
-                                        has_reduction = true;
-
-                                        // Perform the reduction
-                                        let mut reduced_stack = current_stack.clone();
-                                        let children: Vec<Arc<Subtree>> = (0..rule.rhs.len())
-                                            .filter_map(|_| reduced_stack.nodes.pop())
-                                            .collect::<Vec<_>>()
-                                            .into_iter()
-                                            .rev()
-                                            .collect();
-
-                                        // Also pop the corresponding states
-                                        for _ in 0..rule.rhs.len() {
-                                            reduced_stack.states.pop();
-                                        }
-
-                                        // Create new subtree for the reduction
-                                        let byte_range = if let (Some(first), Some(last)) =
-                                            (children.first(), children.last())
-                                        {
-                                            first.node.byte_range.start..last.node.byte_range.end
-                                        } else {
-                                            0..0 // Empty production
-                                        };
-
-                                        let node = SubtreeNode {
-                                            symbol_id: rule.lhs,
-                                            is_error: false,
-                                            byte_range,
-                                        };
-
-                                        let dynamic_prec = rule
-                                            .precedence
-                                            .map(|p| match p {
-                                                PrecedenceKind::Static(prec) => prec as i32,
-                                                PrecedenceKind::Dynamic(idx) => {
-                                                    // For dynamic precedence, use child's precedence
-                                                    let idx_usize = idx as usize;
-                                                    if idx_usize < children.len() {
-                                                        children[idx_usize].dynamic_prec
-                                                    } else {
-                                                        0
-                                                    }
-                                                }
-                                            })
-                                            .unwrap_or(0);
-
-                                        let parent = Arc::new(Subtree::with_dynamic_prec(
-                                            node,
-                                            children,
-                                            dynamic_prec,
-                                        ));
-
-                                        // Push the new subtree
-                                        reduced_stack.push(goto_state, parent);
-
-                                        // Continue reducing from this new state
-                                        work_list.push(reduced_stack);
-                                    }
-                                }
-                            }
-                        }
-                        Ok(false) => {
-                            // Cannot reduce with this rule, continue to next rule
-                        }
-                        Err(err) => {
-                            // Return error immediately if normalization check fails
-                            return Err(err);
-                        }
-                    }
-                }
-            }
-
-            // If no reductions were possible, this stack is done
-            if !has_reduction {
-                result_stacks.push(current_stack);
-            }
-        }
-
-        Ok(result_stacks)
-    }
-
-    /// Check if we can reduce by a rule
-    ///
-    /// This function validates that all symbols in the rule are normalized (Terminal, NonTerminal, or External)
-    /// and checks if the stack contents match the rule's right-hand side.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GLRError::ComplexSymbolNotNormalized`] if any symbol in the rule's RHS is not normalized.
-    /// Complex symbols (Optional, Repeat, RepeatOne, Choice, Sequence, Epsilon) must be preprocessed
-    /// and normalized before GLR parsing.
-    #[allow(dead_code)]
-    fn can_reduce(&self, stack: &ParseStack, rule: &Rule) -> GLRResult<bool> {
-        if stack.nodes.len() < rule.rhs.len() {
-            return Ok(false);
-        }
-
-        // Check if the top of the stack matches the rule's RHS
-        let start_idx = stack.nodes.len() - rule.rhs.len();
-        for (i, symbol) in rule.rhs.iter().enumerate() {
-            let node_symbol = match symbol {
-                Symbol::Terminal(id) | Symbol::NonTerminal(id) => *id,
-                Symbol::External(id) => *id,
-                Symbol::Optional(_) => {
-                    return Err(GLRError::ComplexSymbolNotNormalized {
-                        symbol_type: "Optional".to_string(),
-                        production_id: rule.production_id,
-                        position: i,
-                    });
-                }
-                Symbol::Repeat(_) => {
-                    return Err(GLRError::ComplexSymbolNotNormalized {
-                        symbol_type: "Repeat".to_string(),
-                        production_id: rule.production_id,
-                        position: i,
-                    });
-                }
-                Symbol::RepeatOne(_) => {
-                    return Err(GLRError::ComplexSymbolNotNormalized {
-                        symbol_type: "RepeatOne".to_string(),
-                        production_id: rule.production_id,
-                        position: i,
-                    });
-                }
-                Symbol::Choice(_) => {
-                    return Err(GLRError::ComplexSymbolNotNormalized {
-                        symbol_type: "Choice".to_string(),
-                        production_id: rule.production_id,
-                        position: i,
-                    });
-                }
-                Symbol::Sequence(_) => {
-                    return Err(GLRError::ComplexSymbolNotNormalized {
-                        symbol_type: "Sequence".to_string(),
-                        production_id: rule.production_id,
-                        position: i,
-                    });
-                }
-                Symbol::Epsilon => {
-                    return Err(GLRError::ComplexSymbolNotNormalized {
-                        symbol_type: "Epsilon".to_string(),
-                        production_id: rule.production_id,
-                        position: i,
-                    });
-                }
-            };
-            if stack.nodes[start_idx + i].node.symbol_id != node_symbol {
-                return Ok(false);
-            }
-        }
-
-        Ok(true)
-    }
-
-    /// Get action from parse table for state and symbol
-    fn get_action(&self, state: StateId, symbol: SymbolId) -> Option<Action> {
-        let state_idx = state.0 as usize;
-
-        if state_idx < self.table.action_table.len()
-            && let Some(&symbol_idx) = self.table.symbol_to_index.get(&symbol)
-            && symbol_idx < self.table.action_table[state_idx].len()
-        {
-            let action_cell = &self.table.action_table[state_idx][symbol_idx];
-            if action_cell.is_empty() {
-                return Some(Action::Error);
-            } else if action_cell.len() == 1 {
-                return Some(action_cell[0].clone());
-            } else {
-                // Multiple actions - create a Fork with sorted actions
-                let mut sorted_actions = action_cell.clone();
-                sorted_actions.sort_by_key(|a| -self.action_priority(a));
-                return Some(Action::Fork(sorted_actions));
-            }
-        }
-
-        None
-    }
-
     // Methods for incremental parsing state management
 
     /// Get the current GSS (Graph-Structured Stack) state for snapshots
@@ -2201,6 +1296,7 @@ impl GLRParser {
 
     /// Restore the GSS state from a snapshot
     pub fn set_gss_state(&mut self, stacks: Vec<ParseStack>) {
+        self.accepted_eof = false;
         self.stacks = stacks;
         self.pending_stacks.clear();
         // Re-populate pending stacks with all current stack indices
@@ -2212,6 +1308,7 @@ impl GLRParser {
     /// Restore GSS state selectively - only restore the most promising stacks
     /// This is a performance optimization for incremental parsing
     pub fn set_gss_state_selective(&mut self, stacks: Vec<ParseStack>) {
+        self.accepted_eof = false;
         if stacks.is_empty() {
             self.stacks = stacks;
             self.pending_stacks.clear();
@@ -2295,6 +1392,7 @@ impl GLRParser {
             return Err("Cannot inject any subtrees in current state".to_string());
         }
 
+        self.accepted_eof = false;
         self.stacks = new_stacks;
         Ok(())
     }
@@ -2345,6 +1443,7 @@ impl GLRParser {
             ));
         }
 
+        self.accepted_eof = false;
         self.stacks = new_stacks;
         Ok(())
     }
@@ -2353,6 +1452,7 @@ impl GLRParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use adze_ir::{Rule, RuleId, Symbol};
 
     #[test]
     fn test_parse_stack_creation() {
@@ -2412,5 +1512,303 @@ mod tests {
         ));
         stack.push(StateId(2), node2);
         assert_eq!(stack.version.dynamic_prec, 5); // 3 + 2
+    }
+
+    /// #1031 regression for one manually tokenized ambiguous arithmetic fixture.
+    /// Pin both exact trees and the selected summary before comparing 25 fresh
+    /// parses. This exercises GLRParser's finish APIs; generated lexing,
+    /// document/streaming projections and clean-after-failure remain separate
+    /// acceptance rows rather than claims established by this probe.
+    #[test]
+    fn test_glr_consumer_selection_repeated_ambiguous_parses_stable() {
+        use adze_glr_core::{FirstFollowSets, build_lr1_automaton};
+        use adze_ir::{ProductionId, Rule, Symbol, Token, TokenPattern};
+
+        fn ambiguous_grammar() -> Grammar {
+            let mut grammar = Grammar::new("probe_ambiguous_expr".to_string());
+            let number_id = SymbolId(1);
+            grammar.tokens.insert(
+                number_id,
+                Token {
+                    name: "number".to_string(),
+                    pattern: TokenPattern::Regex(r"\d+".to_string()),
+                    fragile: false,
+                },
+            );
+            let plus_id = SymbolId(2);
+            grammar.tokens.insert(
+                plus_id,
+                Token {
+                    name: "plus".to_string(),
+                    pattern: TokenPattern::String("+".to_string()),
+                    fragile: false,
+                },
+            );
+            let expr_id = SymbolId(10);
+            grammar.rule_names.insert(expr_id, "expression".to_string());
+            grammar.rules.entry(expr_id).or_default().push(Rule {
+                lhs: expr_id,
+                rhs: vec![Symbol::Terminal(number_id)],
+                precedence: None,
+                associativity: None,
+                production_id: ProductionId(0),
+                fields: vec![],
+            });
+            grammar.rules.entry(expr_id).or_default().push(Rule {
+                lhs: expr_id,
+                rhs: vec![
+                    Symbol::NonTerminal(expr_id),
+                    Symbol::Terminal(plus_id),
+                    Symbol::NonTerminal(expr_id),
+                ],
+                precedence: None,
+                associativity: None,
+                production_id: ProductionId(1),
+                fields: vec![],
+            });
+            grammar.set_start_symbol(expr_id);
+            grammar
+        }
+
+        // `1+2+3` without precedence is genuinely ambiguous (`(1+2)+3`
+        // versus `1+(2+3)`); tokens are fed manually with exact byte
+        // offsets so the probe covers only the GLRParser consumer path.
+        let tokens: Vec<(SymbolId, &str, usize)> = vec![
+            (SymbolId(1), "1", 0),
+            (SymbolId(2), "+", 1),
+            (SymbolId(1), "2", 2),
+            (SymbolId(2), "+", 3),
+            (SymbolId(1), "3", 4),
+        ];
+        let input_len = 5;
+
+        // Build the two mathematical parses independently of parser output.
+        fn node(
+            symbol: u16,
+            start: usize,
+            end: usize,
+            children: Vec<Arc<Subtree>>,
+        ) -> Arc<Subtree> {
+            Arc::new(Subtree::new(
+                SubtreeNode {
+                    symbol_id: SymbolId(symbol),
+                    is_error: false,
+                    byte_range: start..end,
+                },
+                children,
+            ))
+        }
+        fn number(start: usize) -> Arc<Subtree> {
+            node(
+                10,
+                start,
+                start + 1,
+                vec![node(1, start, start + 1, vec![])],
+            )
+        }
+        fn plus(start: usize) -> Arc<Subtree> {
+            node(2, start, start + 1, vec![])
+        }
+        fn assert_tree(actual: &Subtree, expected: &Subtree) {
+            assert_eq!(actual.node.symbol_id, expected.node.symbol_id);
+            assert_eq!(actual.node.byte_range, expected.node.byte_range);
+            assert!(!actual.node.is_error);
+            assert_eq!(actual.dynamic_prec, 0);
+            assert_eq!(actual.children.len(), expected.children.len());
+            for (actual, expected) in actual.children.iter().zip(&expected.children) {
+                assert_eq!(actual.field_id, crate::subtree::FIELD_NONE);
+                assert_tree(&actual.subtree, &expected.subtree);
+            }
+        }
+        let right_associated = node(
+            10,
+            0,
+            5,
+            vec![
+                number(0),
+                plus(1),
+                node(10, 2, 5, vec![number(2), plus(3), number(4)]),
+            ],
+        );
+        let left_associated = node(
+            10,
+            0,
+            5,
+            vec![
+                node(10, 0, 3, vec![number(0), plus(1), number(2)]),
+                plus(3),
+                number(4),
+            ],
+        );
+        // Structural order compares the first expression child's end: 1 < 3.
+        // This pins a fixture's stable tie-break, not a language associativity rule.
+        let expected_trees = [right_associated, left_associated];
+        let expected_keys: Vec<_> = expected_trees
+            .iter()
+            .map(|tree| subtree_selection_key(tree))
+            .collect();
+        assert!(
+            expected_keys[0] < expected_keys[1],
+            "the two exact trees must remain distinct"
+        );
+        // Three number/token pairs, two operator leaves and two additions: ten nodes.
+        let expected_summary = AmbiguitySummary {
+            span: 0..5,
+            selected: Some(0),
+            selection_reason: SelectionReason::StableStructuralTieBreak,
+            alternatives: (0..2)
+                .map(|index| AlternativeSummary {
+                    index,
+                    root_symbol: SymbolId(10),
+                    span: 0..5,
+                    dynamic_precedence: 0,
+                    in_error: false,
+                    cost: 0,
+                    node_count: 10,
+                })
+                .collect(),
+        };
+
+        for run in 0..if cfg!(miri) { 2 } else { 25 } {
+            let grammar = ambiguous_grammar();
+            let first_follow = FirstFollowSets::compute(&grammar).expect("fixture FIRST/FOLLOW");
+            let parse_table =
+                build_lr1_automaton(&grammar, &first_follow).expect("fixture LR(1) table");
+            let mut parser = GLRParser::new(parse_table, grammar);
+            for (symbol, text, offset) in &tokens {
+                parser.process_token(*symbol, text, *offset);
+            }
+            parser.process_eof(input_len);
+            let winner = parser.finish().expect("ambiguous parse should succeed");
+            let winner_key = subtree_selection_key(&winner);
+            let alternatives = parser
+                .finish_all_alternatives()
+                .expect("retain both arithmetic parses");
+            let alternative_keys: Vec<_> = alternatives
+                .iter()
+                .map(|tree| subtree_selection_key(tree))
+                .collect();
+            let summary = parser
+                .finish_ambiguity_summary()
+                .expect("ambiguity summary should not error");
+
+            assert_eq!(
+                alternative_keys, expected_keys,
+                "run {run}: exact canonical alternatives"
+            );
+            for (actual, expected) in alternatives.iter().zip(&expected_trees) {
+                assert_tree(actual, expected);
+            }
+            assert_tree(&winner, &expected_trees[0]);
+            assert_eq!(
+                winner_key, expected_keys[0],
+                "run {run}: independent winner"
+            );
+            assert_eq!(
+                summary.as_ref(),
+                Some(&expected_summary),
+                "run {run}: exact ambiguity metadata"
+            );
+            let selected = summary
+                .unwrap()
+                .selected
+                .expect("selected alternative is known");
+            assert_eq!(
+                winner_key, alternative_keys[selected],
+                "run {run}: selected index identifies winner"
+            );
+        }
+    }
+
+    /// Regression (#879/#1071): a generated parse table that was decoded or
+    /// deserialized from untrusted bytes can reference states, columns, or
+    /// rules that do not exist. Feeding such a table to `GLRParser` must fail
+    /// through `finish()` instead of panicking on an out-of-bounds index
+    /// (previously panicked at the ACTION lookup in the reduce closure).
+    #[test]
+    fn test_glr_malformed_table_references_return_error_not_panic() {
+        fn malformed_table(action: Action) -> ParseTable {
+            let mut table = ParseTable::default();
+            table.symbol_to_index.insert(SymbolId(1), 0);
+            table.action_table = vec![vec![vec![action]]];
+            table
+        }
+
+        for table in [
+            // Shift into a state with no ACTION row.
+            malformed_table(Action::Shift(StateId(999))),
+            // Reduce by a rule the table does not contain.
+            malformed_table(Action::Reduce(RuleId(999))),
+        ] {
+            let mut parser = GLRParser::new(table, Grammar::new("malformed".to_string()));
+            parser.process_token(SymbolId(1), "1", 0);
+            parser.process_token(SymbolId(1), "1", 1);
+            parser.process_eof(2);
+            assert!(parser.finish().is_err());
+        }
+
+        // Symbol map present but no ACTION rows at all, with recovery enabled.
+        let mut empty = ParseTable::default();
+        empty.symbol_to_index.insert(SymbolId(1), 0);
+        let mut parser = GLRParser::new(empty, Grammar::new("empty".to_string()));
+        parser.enable_error_recovery(crate::error_recovery::ErrorRecoveryConfig::default());
+        parser.process_token(SymbolId(1), "1", 0);
+        parser.process_eof(1);
+        assert!(parser.finish().is_err());
+    }
+
+    /// Adversarial review probe: wider malformed references than the
+    /// committed regression above (huge columns/states, forked bad actions,
+    /// oversized RHS, GOTO into a nonexistent state).
+    #[test]
+    fn test_glr_adversarial_malformed_tables_do_not_panic() {
+        fn run(table: ParseTable, grammar: Grammar) {
+            let mut parser = GLRParser::new(table, grammar);
+            parser.enable_error_recovery(crate::error_recovery::ErrorRecoveryConfig::default());
+            parser.process_token(SymbolId(1), "1", 0);
+            parser.process_token(SymbolId(1), "1", 1);
+            parser.process_eof(2);
+            let _ = parser.finish();
+        }
+        let plain = || Grammar::new("adv".to_string());
+        // Column index far beyond the row width.
+        let mut t = ParseTable::default();
+        t.symbol_to_index.insert(SymbolId(1), 999);
+        t.action_table = vec![vec![vec![Action::Shift(StateId(1))]]];
+        run(t, plain());
+        // Shift to the largest state id.
+        let mut t = ParseTable::default();
+        t.symbol_to_index.insert(SymbolId(1), 0);
+        t.action_table = vec![vec![vec![Action::Shift(StateId(u16::MAX))]]];
+        run(t, plain());
+        // Fork of two bad actions.
+        let mut t = ParseTable::default();
+        t.symbol_to_index.insert(SymbolId(1), 0);
+        t.action_table = vec![vec![vec![
+            Action::Shift(StateId(999)),
+            Action::Reduce(RuleId(999)),
+        ]]];
+        run(t, plain());
+        // Reduce whose table RHS length is huge and whose GOTO targets 999.
+        let mut grammar = Grammar::new("adv-goto".to_string());
+        grammar.rules.entry(SymbolId(2)).or_default().push(Rule {
+            lhs: SymbolId(2),
+            rhs: vec![Symbol::Terminal(SymbolId(1))],
+            precedence: None,
+            associativity: None,
+            production_id: adze_ir::ProductionId(0),
+            fields: vec![],
+        });
+        grammar.set_start_symbol(SymbolId(2));
+        let mut t = ParseTable::default();
+        t.symbol_to_index.insert(SymbolId(1), 0);
+        t.action_table = vec![vec![vec![Action::Reduce(RuleId(0))]]];
+        t.rules = vec![adze_glr_core::ParseRule {
+            lhs: SymbolId(2),
+            rhs_len: u16::MAX,
+        }];
+        t.goto_table = vec![vec![StateId(999)]];
+        t.nonterminal_to_index.insert(SymbolId(2), 0);
+        run(t, grammar);
     }
 }

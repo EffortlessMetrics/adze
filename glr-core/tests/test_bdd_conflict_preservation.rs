@@ -1,7 +1,7 @@
 //! BDD Scenario Tests: GLR Conflict Preservation
 //!
-//! This test suite validates that shift/reduce conflicts are properly preserved
-//! with precedence ordering instead of being eliminated during table generation.
+//! This test suite validates that declared precedence selects one action and
+//! that shift/reduce conflicts it does not settle stay in the parse table.
 //!
 //! Reference: docs/plans/BDD_GLR_CONFLICT_PRESERVATION.md
 
@@ -43,22 +43,22 @@ fn scenario_1_detect_shift_reduce_conflicts() {
     // THEN shift/reduce conflicts are detected in the parse table
     let analysis = analyze_conflicts(&parse_table);
 
-    println!("\n=== Scenario 1: Conflict Detection ===");
-    println!("Total conflicts: {}", analysis.total_conflicts);
-    println!(
+    eprintln!("\n=== Scenario 1: Conflict Detection ===");
+    eprintln!("Total conflicts: {}", analysis.total_conflicts);
+    eprintln!(
         "Shift/reduce conflicts: {}",
         analysis.shift_reduce_conflicts
     );
-    println!(
+    eprintln!(
         "Reduce/reduce conflicts: {}",
         analysis.reduce_reduce_conflicts
     );
 
     // AND the conflicts are reported with state and symbol information
     for (state, sym, actions) in &analysis.conflict_details {
-        println!("\nConflict in state {}, symbol {}:", state, sym);
+        eprintln!("\nConflict in state {}, symbol {}:", state, sym);
         for (i, action) in actions.iter().enumerate() {
-            println!("  [{}] {:?}", i, action);
+            eprintln!("  [{}] {:?}", i, action);
         }
     }
 
@@ -123,7 +123,7 @@ fn scenario_6_multi_action_cells_generated() {
 
 //
 // ============================================================================
-// Scenario 2: Preserve Conflicts with Precedence Ordering (PreferShift)
+// Scenario 2: Resolve Conflicts by Declared Precedence (PreferShift)
 // ============================================================================
 //
 
@@ -141,7 +141,7 @@ fn scenario_2_prefer_shift_resolution() {
 
 //
 // ============================================================================
-// Scenario 3: Preserve Conflicts with Precedence Ordering (PreferReduce)
+// Scenario 3: Resolve Conflicts by Declared Precedence (PreferReduce)
 // ============================================================================
 //
 

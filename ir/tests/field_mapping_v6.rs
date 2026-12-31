@@ -102,7 +102,7 @@ fn test_no_fields_alias_sequences_empty_by_default() {
 #[test]
 fn test_no_fields_production_ids_empty_by_default() {
     let g = minimal_grammar();
-    assert!(g.production_ids.is_empty());
+    assert_eq!(g.production_ids.len(), g.all_rules().count());
 }
 
 #[test]
@@ -247,9 +247,9 @@ fn test_normalize_preserves_alias_sequences() {
 #[test]
 fn test_normalize_preserves_production_ids_map() {
     let mut g = grammar_with_production_ids();
-    let pids_before = g.production_ids.len();
     let _ = g.normalize();
-    assert_eq!(g.production_ids.len(), pids_before);
+    // #980: production_ids is a derived total map, rebuilt at this boundary.
+    assert_eq!(g.production_ids.len(), g.all_rules().count());
 }
 
 #[test]
@@ -323,9 +323,9 @@ fn test_optimize_preserves_alias_sequences() {
 #[test]
 fn test_optimize_preserves_production_ids() {
     let mut g = grammar_with_production_ids();
-    let pids_before = g.production_ids.len();
     g.optimize();
-    assert_eq!(g.production_ids.len(), pids_before);
+    // #980: production_ids is a derived total map, rebuilt at this boundary.
+    assert_eq!(g.production_ids.len(), g.all_rules().count());
 }
 
 #[test]
@@ -428,7 +428,7 @@ fn test_production_id_map_overwrite() {
     g.production_ids.insert(RuleId(0), ProductionId(1));
     g.production_ids.insert(RuleId(0), ProductionId(2));
     assert_eq!(g.production_ids[&RuleId(0)], ProductionId(2));
-    assert_eq!(g.production_ids.len(), 1);
+    assert_eq!(g.production_ids.len(), g.all_rules().count());
 }
 
 // ===========================================================================
@@ -691,28 +691,40 @@ fn test_edge_combined_fields_aliases_productions() {
 
     assert_eq!(g.fields.len(), 2);
     assert_eq!(g.alias_sequences.len(), 1);
-    assert_eq!(g.production_ids.len(), 1);
+    assert_eq!(g.production_ids[&RuleId(0)], ProductionId(0));
     assert_eq!(g.max_alias_sequence_length, 3);
 }
 
 #[test]
 fn test_edge_fields_survive_normalize_then_optimize() {
     let mut g = grammar_with_fields();
+    // Positional over `expr -> expr PLUS expr` (production 0, three
+    // children): a real alias followed by trailing unaliased children.
+    // #981 requires the remapped vector to stay exactly RHS-length so it
+    // keeps describing the normalized children and `max` agrees with it,
+    // instead of truncating the trailing `None`s (which stales the
+    // sequence and fails validation).
     g.alias_sequences.insert(
         ProductionId(0),
         AliasSequence {
-            aliases: vec![Some("x".to_string())],
+            aliases: vec![Some("x".to_string()), None, None],
         },
     );
     g.production_ids.insert(RuleId(0), ProductionId(0));
-    g.max_alias_sequence_length = 1;
+    g.max_alias_sequence_length = 3;
 
     let _ = g.normalize();
+    g.validate()
+        .expect("remapped alias must stay positional and valid");
     g.optimize();
 
     assert_eq!(g.fields.len(), 3);
     assert_eq!(g.fields[&FieldId(0)], "left");
     assert_eq!(g.alias_sequences.len(), 1);
-    assert_eq!(g.production_ids.len(), 1);
-    assert_eq!(g.max_alias_sequence_length, 1);
+    assert_eq!(
+        g.alias_sequences[&ProductionId(0)].aliases,
+        vec![Some("x".to_string()), None, None]
+    );
+    assert_eq!(g.production_ids[&RuleId(0)], ProductionId(0));
+    assert_eq!(g.max_alias_sequence_length, 3);
 }

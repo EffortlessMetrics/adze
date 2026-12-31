@@ -200,8 +200,8 @@ pub fn normalize_table_for_ts(table: &mut ParseTable) {
     }
 }
 
-/// Build a stable action set and return a flat parse_table (indices into `ts_actions`)
-/// GLR cells may contain multiple actions; we export the first one to the TS surface.
+/// Build the dense ABI table. Only terminal columns index the action pool.
+/// Nonterminal columns store GOTO target state IDs directly.
 pub fn encode_actions(parse_table: &ParseTable) -> (Vec<TSParseAction>, Vec<u16>) {
     // 0 = Error
     let mut ts_actions: Vec<TSParseAction> = vec![TSParseAction {
@@ -234,6 +234,13 @@ pub fn encode_actions(parse_table: &ParseTable) -> (Vec<TSParseAction>, Vec<u16>
 
     for s in 0..parse_table.state_count {
         for c in 0..parse_table.index_to_symbol.len() {
+            if c >= parse_table.token_count + parse_table.external_token_count {
+                // The fixture's normalized GOTO rows use the same dense columns.
+                // A missing transition has value zero in the encoded table.
+                let next = parse_table.goto_table[s][c].0;
+                flat.push(if next == u16::MAX { 0 } else { next });
+                continue;
+            }
             let cell = parse_table
                 .action_table
                 .get(s)
@@ -407,8 +414,8 @@ pub fn build_ts_language(grammar: &Grammar, parse_table: &ParseTable) -> TSLangu
             .unwrap_or_else(|| format!("symbol_{}", sym_id.0));
 
         let c_string = CString::new(name).unwrap();
-        symbol_names_ptrs.push(c_string.as_ptr() as *const u8);
         symbol_names_c.push(c_string);
+        symbol_names_ptrs.push(symbol_names_c.last().unwrap().as_ptr() as *const u8);
     }
 
     // Leak the data to get static references
@@ -421,16 +428,16 @@ pub fn build_ts_language(grammar: &Grammar, parse_table: &ParseTable) -> TSLangu
 
     // First entry is always empty
     let empty = CString::new("").unwrap();
-    field_names_ptrs.push(empty.as_ptr() as *const u8);
     field_names_c.push(empty);
+    field_names_ptrs.push(field_names_c.last().unwrap().as_ptr() as *const u8);
 
     // Add field names in sorted order
     let mut field_ids: Vec<_> = grammar.fields.keys().cloned().collect();
     field_ids.sort_by_key(|f| f.0);
     for field_id in field_ids {
         let c_string = CString::new(grammar.fields[&field_id].clone()).unwrap();
-        field_names_ptrs.push(c_string.as_ptr() as *const u8);
         field_names_c.push(c_string);
+        field_names_ptrs.push(field_names_c.last().unwrap().as_ptr() as *const u8);
     }
 
     let _field_names_c = Box::leak(Box::new(field_names_c));
@@ -514,7 +521,8 @@ pub fn build_ts_language(grammar: &Grammar, parse_table: &ParseTable) -> TSLangu
     }
     let ts_rules = Box::leak(Box::new(ts_rules));
 
-    // Build alias sequences storing RHS symbol IDs for each rule
+    // This fixture uses the alias rows to check RHS reconstruction. The
+    // ABI stores columns here, even when a public symbol is sparse.
     let mut sorted_rules: Vec<_> = grammar.rules.values().flat_map(|rs| rs.iter()).collect();
     sorted_rules.sort_by_key(|r| r.production_id.0);
 
@@ -524,11 +532,18 @@ pub fn build_ts_language(grammar: &Grammar, parse_table: &ParseTable) -> TSLangu
     for r in &sorted_rules {
         alias_map.push(alias_sequences.len() as u16);
         for sym in &r.rhs {
-            let sid = match sym {
-                Symbol::Terminal(t) | Symbol::NonTerminal(t) => *t,
-                _ => SymbolId(0),
+            let column = match sym {
+                Symbol::Terminal(id) | Symbol::NonTerminal(id) | Symbol::External(id) => {
+                    let index = parse_table
+                        .symbol_to_index
+                        .get(id)
+                        .expect("fixture RHS column");
+                    u16::try_from(*index).expect("fixture RHS column fits the ABI")
+                }
+                Symbol::Epsilon => 0,
+                _ => panic!("normalize fixture RHS before building the language"),
             };
-            alias_sequences.push(sid.0);
+            alias_sequences.push(column);
         }
         while alias_sequences.len() % max_rhs_len != 0 {
             alias_sequences.push(0);
@@ -559,7 +574,9 @@ pub fn build_ts_language(grammar: &Grammar, parse_table: &ParseTable) -> TSLangu
         external_token_count: parse_table.external_token_count as u32,
         state_count: parse_table.state_count as u32,
         large_state_count: parse_table.state_count as u32, // All states are large states
-        production_id_count: 0,
+        // This fixture allocates one alias/metadata row per sorted rule.
+        // Advertise that allocation so checked metadata readers can use it.
+        production_id_count: sorted_rules.len() as u32,
         field_count: grammar.fields.len() as u32,
         max_alias_sequence_length: max_rhs_len as u16,
         production_id_map: std::ptr::null(),

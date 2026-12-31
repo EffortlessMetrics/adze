@@ -407,7 +407,7 @@ fn nonterminal_reference_in_fields() {
 }
 
 // ---------------------------------------------------------------------------
-// 12. External symbol produces named "external" type reference
+// 12. External symbol produces a type reference named by its declaration
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -437,7 +437,9 @@ fn external_symbol_type_ref() {
     let block = find_node(&nodes, "block").expect("missing 'block'");
     let indent_types = &block["fields"]["indent"]["types"];
     let first = &indent_types[0];
-    assert_eq!(first["type"].as_str(), Some("external"));
+    // The declared external name (`indent`) is emitted; the literal
+    // "external" is only a fallback for undeclared symbol ids.
+    assert_eq!(first["type"].as_str(), Some("indent"));
     assert_eq!(first["named"], true);
 }
 
@@ -546,7 +548,7 @@ fn sequence_symbol_uses_first_element() {
 }
 
 // ---------------------------------------------------------------------------
-// 15. Epsilon symbol produces "empty" type reference
+// 15. Epsilon symbol contributes no real child (no fictitious "empty" type)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -569,9 +571,12 @@ fn epsilon_symbol_type_ref() {
 
     let nodes = generate_and_parse(&g);
     let void_rule = find_node(&nodes, "void_rule").expect("missing 'void_rule'");
-    let types = &void_rule["fields"]["phantom"]["types"];
-    assert_eq!(types[0]["type"].as_str(), Some("empty"));
-    assert_eq!(types[0]["named"], false);
+    let field = &void_rule["fields"]["phantom"];
+    assert!(
+        field["types"].as_array().is_some_and(|t| t.is_empty()),
+        "epsilon must yield no types, got {field}"
+    );
+    assert_eq!(field["required"], false);
 }
 
 // ---------------------------------------------------------------------------
@@ -1030,7 +1035,7 @@ fn repeat_one_symbol_delegates_to_inner() {
 }
 
 // ---------------------------------------------------------------------------
-// 29. Empty choice produces "empty" type reference
+// 29. Empty choice contributes no real child (no fictitious "empty" type)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1053,13 +1058,16 @@ fn empty_choice_produces_empty_type() {
 
     let nodes = generate_and_parse(&g);
     let nothing = find_node(&nodes, "nothing").expect("missing 'nothing'");
-    let types = &nothing["fields"]["val"]["types"];
-    assert_eq!(types[0]["type"].as_str(), Some("empty"));
-    assert_eq!(types[0]["named"], false);
+    let field = &nothing["fields"]["val"];
+    assert!(
+        field["types"].as_array().is_some_and(|t| t.is_empty()),
+        "empty choice must yield no types, got {field}"
+    );
+    assert_eq!(field["required"], false);
 }
 
 // ---------------------------------------------------------------------------
-// 30. Empty sequence produces "empty" type reference
+// 30. Empty sequence contributes no real child (no fictitious "empty" type)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1082,9 +1090,12 @@ fn empty_sequence_produces_empty_type() {
 
     let nodes = generate_and_parse(&g);
     let vs = find_node(&nodes, "void_seq").expect("missing 'void_seq'");
-    let types = &vs["fields"]["s"]["types"];
-    assert_eq!(types[0]["type"].as_str(), Some("empty"));
-    assert_eq!(types[0]["named"], false);
+    let field = &vs["fields"]["s"];
+    assert!(
+        field["types"].as_array().is_some_and(|t| t.is_empty()),
+        "empty sequence must yield no types, got {field}"
+    );
+    assert_eq!(field["required"], false);
 }
 
 // ---------------------------------------------------------------------------
@@ -1373,10 +1384,12 @@ fn grammar_only_tokens_no_rules() {
     );
 
     let nodes = generate_and_parse(&g);
-    // Only string tokens appear (regex tokens are excluded from anonymous output)
-    assert_eq!(nodes.len(), 1);
+    // The literal is anonymous and the pattern token is a named node.
+    assert_eq!(nodes.len(), 2);
     assert_eq!(nodes[0]["type"].as_str(), Some("+"));
     assert_eq!(nodes[0]["named"], false);
+    assert_eq!(nodes[1]["type"].as_str(), Some("num"));
+    assert_eq!(nodes[1]["named"], true);
 }
 
 // ---------------------------------------------------------------------------

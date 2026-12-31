@@ -1,6 +1,8 @@
 use super::Rule;
 use anyhow::{Result, bail};
 
+pub use adze_common::hidden_pattern_token_name;
+
 /// Common helper functions used in Tree-sitter grammars
 pub struct HelperFunctions;
 
