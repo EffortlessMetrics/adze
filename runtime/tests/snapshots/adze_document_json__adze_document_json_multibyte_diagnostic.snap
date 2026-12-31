@@ -25,10 +25,10 @@ expression: "serde_json::to_string_pretty(&snapshot_json).expect(\"multibyte dia
       }
     },
     "expected": [
-      "/\\d+/"
+      "number"
     ],
     "related_nodes": [
-      1
+      8
     ]
   }
 }

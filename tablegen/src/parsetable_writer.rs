@@ -24,8 +24,9 @@
 //! ```
 
 use adze_bdd_governance_core::{BddPhase, GLR_CONFLICT_PRESERVATION_GRID};
-use adze_glr_core::ParseTable;
+use adze_glr_core::{ParseTable, conflict_inspection::effective_actions};
 use adze_ir::Grammar;
+use std::convert::TryFrom;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -35,6 +36,14 @@ pub use adze_parsetable_metadata::{
     METADATA_SCHEMA_VERSION, ParserFeatureProfileSnapshot, ParsetableError, ParsetableMetadata,
     TableStatistics,
 };
+
+fn checked_u32_len(len: usize, section: &str) -> Result<u32, ParsetableError> {
+    u32::try_from(len).map_err(|_| {
+        ParsetableError::Serialization(format!(
+            "{section} length ({len}) exceeds u32::MAX; cannot encode .parsetable payload"
+        ))
+    })
+}
 
 /// Writer for .parsetable binary files
 pub struct ParsetableWriter<'a> {
@@ -74,15 +83,17 @@ impl<'a> ParsetableWriter<'a> {
         grammar_name: impl Into<String>,
         grammar_version: impl Into<String>,
     ) -> ParsetableMetadata {
-        // Count multi-action cells.
+        // A cell conflicts when it holds more than one distinct action that can
+        // use the token, listed in the cell or wrapped in a `Fork`.
         let multi_action_cells = parse_table
             .action_table
             .iter()
             .flat_map(|row| row.iter())
-            .filter(|cell| cell.len() > 1)
+            .filter(|cell| {
+                let actions = effective_actions(cell);
+                actions.iter().filter(|a| a.uses_lookahead()).count() > 1
+            })
             .count();
-
-        // Count conflicts (simplified - actual conflict detection is more complex).
         let conflict_count = multi_action_cells;
 
         // BDD progress is emitted as operational metadata for tooling diagnostics.
@@ -101,7 +112,7 @@ impl<'a> ParsetableWriter<'a> {
                 language: grammar.name.clone(),
             },
             generation: GenerationInfo {
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: jiff::Timestamp::now().to_string(),
                 tool_version: env!("CARGO_PKG_VERSION").to_string(),
                 rust_version: rustc_version::version()
                     .map(|version| version.to_string())
@@ -117,7 +128,13 @@ impl<'a> ParsetableWriter<'a> {
             },
             features: FeatureFlags {
                 glr_enabled: multi_action_cells > 0,
-                external_scanner: !parse_table.external_scanner_states.is_empty(),
+                external_scanner: !grammar.externals.is_empty()
+                    || parse_table.external_token_count > 0
+                    || parse_table
+                        .external_scanner_states
+                        .iter()
+                        .flatten()
+                        .any(|&valid| valid),
                 incremental: cfg!(feature = "incremental_glr"),
             },
             feature_profile: Some(feature_profile),
@@ -125,22 +142,17 @@ impl<'a> ParsetableWriter<'a> {
         }
     }
 
-    /// Compute SHA-256 hash of grammar source
+    /// SHA-256 of the grammar's JSON form.
     ///
-    /// This is a placeholder - actual implementation will hash grammar definition.
-    fn compute_grammar_hash(&self) -> [u8; 32] {
+    /// It covers the whole definition: symbols, token patterns, rules,
+    /// precedence and externals. Declaration order counts.
+    fn compute_grammar_hash(&self) -> Result<[u8; 32], ParsetableError> {
         use sha2::{Digest, Sha256};
 
-        let mut hasher = Sha256::new();
-
-        // Hash grammar name and rules as a simple identifier.
-        hasher.update(self.grammar.name.as_bytes());
-        for rule in &self.parse_table.rules {
-            hasher.update((rule.lhs.0 as u32).to_le_bytes());
-            hasher.update(rule.rhs_len.to_le_bytes());
-        }
-
-        hasher.finalize().into()
+        let grammar = serde_json::to_vec(self.grammar).map_err(|e| {
+            ParsetableError::Serialization(format!("Grammar serialization failed: {}", e))
+        })?;
+        Ok(Sha256::digest(&grammar).into())
     }
 
     /// Write .parsetable file
@@ -162,7 +174,7 @@ impl<'a> ParsetableWriter<'a> {
         file.write_all(&FORMAT_VERSION.to_le_bytes())?;
 
         // 3. Write grammar hash.
-        let hash = self.compute_grammar_hash();
+        let hash = self.compute_grammar_hash()?;
         file.write_all(&hash)?;
 
         // 4. Write metadata.
@@ -170,7 +182,7 @@ impl<'a> ParsetableWriter<'a> {
             ParsetableError::Serialization(format!("Metadata JSON serialization failed: {}", e))
         })?;
         let metadata_bytes = metadata_json.as_bytes();
-        let metadata_len = metadata_bytes.len() as u32;
+        let metadata_len = checked_u32_len(metadata_bytes.len(), "Metadata JSON")?;
         file.write_all(&metadata_len.to_le_bytes())?;
         file.write_all(metadata_bytes)?;
 
@@ -180,7 +192,7 @@ impl<'a> ParsetableWriter<'a> {
             let table_bytes = self.parse_table.to_bytes().map_err(|e| {
                 ParsetableError::Serialization(format!("ParseTable serialization failed: {}", e))
             })?;
-            let table_len = table_bytes.len() as u32;
+            let table_len = checked_u32_len(table_bytes.len(), "ParseTable binary")?;
             file.write_all(&table_len.to_le_bytes())?;
             file.write_all(&table_bytes)?;
         }
@@ -219,5 +231,24 @@ mod tests {
     #[test]
     fn test_metadata_schema_version() {
         assert_eq!(METADATA_SCHEMA_VERSION, "1.0");
+    }
+
+    #[test]
+    fn test_checked_u32_len_accepts_max_u32() {
+        let len = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
+        assert_eq!(checked_u32_len(len, "metadata").ok(), Some(u32::MAX));
+    }
+
+    #[test]
+    fn test_checked_u32_len_rejects_oversized_payload() {
+        let too_large = usize::try_from(u32::MAX)
+            .ok()
+            .and_then(|max| max.checked_add(1))
+            .unwrap_or(usize::MAX);
+
+        let err = checked_u32_len(too_large, "metadata").err();
+        assert!(
+            matches!(err, Some(ParsetableError::Serialization(message)) if message.contains("exceeds u32::MAX"))
+        );
     }
 }

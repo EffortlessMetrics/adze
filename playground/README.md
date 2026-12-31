@@ -1,212 +1,70 @@
-# Adze Grammar Playground
+# Adze arithmetic playground
 
-An interactive testing environment for adze grammars with both CLI and web interfaces.
+Inspect the [generated arithmetic parser](../samples/downstream-demo/src/lib.rs)
+from a browser or a terminal. This experimental, dev-only tool runs from an
+Adze checkout. It has no published install or Stable support commitment.
 
-## Features
+From the repository root, run one of these commands.
 
-- **Interactive Testing**: Test your grammar with real-time feedback
-- **Web Interface**: Beautiful web UI for grammar exploration
-- **CLI Interface**: Terminal-based interactive testing
-- **Grammar Analysis**: Detect conflicts, ambiguities, and performance issues
-- **Visualization**: See parse trees as graphs
-- **Test Management**: Create, run, and manage test suites
-- **Performance Metrics**: Measure parsing speed
-- **Import/Export**: Save and share playground sessions
-
-## Installation
-
-```bash
-cargo install adze-playground
+```sh
+cargo run --locked -p adze-playground -- web --port 0
+cargo run --locked -p adze-playground -- cli
 ```
 
-## Usage
+For the browser, open the loopback URL printed by the server. Try
+`1 + 2 * 3`, select **Multiply** and check that the highlighted source is
+`2 * 3`. Change the input to `1 +` to inspect a missing operand at bytes
+`3..3`. For the terminal, enter `parse 1 + 2 * 3`, then `help` or `quit`.
+The [walkthrough](../docs/how-to/use-playground.md) covers the views,
+diagnostics and session lifetime.
 
-### Web Interface
+## Replay tests
 
-Launch a web server for interactive testing:
-
-```bash
-adze-playground web --grammar ./my-grammar/src/lib.rs --port 8080
-```
-
-Then open http://localhost:8080 in your browser.
-
-### CLI Interface
-
-Launch an interactive terminal session:
-
-```bash
-adze-playground cli --grammar ./my-grammar/src/lib.rs
-```
-
-Commands:
-- `parse <code>` - Parse code and show tree
-- `test <name> <code>` - Add a test case
-- `run` - Run all tests
-- `analyze` - Analyze grammar for issues
-- `stats` - Show grammar statistics
-- `help` - Show available commands
-
-### Run Tests
-
-Execute a test suite without interaction:
-
-```bash
-adze-playground test \
-  --grammar ./my-grammar/src/lib.rs \
-  --tests ./tests.json \
-  --format json
-```
-
-### Analyze Grammar
-
-Get detailed analysis of your grammar:
-
-```bash
-adze-playground analyze \
-  --grammar ./my-grammar/src/lib.rs \
-  --format text
-```
-
-## Test File Format
-
-Create test files in JSON format:
+Use **Saved tests → Export** or save this example as `cases.json`.
 
 ```json
 [
-  {
-    "name": "Simple expression",
-    "input": "1 + 2",
-    "expected_tree": "(expr (num 1) + (num 2))",
-    "should_pass": true,
-    "tags": ["arithmetic", "basic"]
-  },
-  {
-    "name": "Invalid syntax",
-    "input": "1 +",
-    "should_pass": false,
-    "tags": ["error"]
-  }
+  {"name": "precedence", "input": "1 + 2 * 3", "should_pass": true},
+  {"name": "missing operand", "input": "1 +", "should_pass": false},
+  {"name": "outside i32", "input": "2147483648", "should_pass": false}
 ]
 ```
 
-## Web Interface Features
-
-### Parse Tree Visualization
-- See the parse tree structure
-- Syntax highlighted output
-- Collapsible nodes
-
-### Grammar Analysis
-- Rule statistics
-- Conflict detection
-- Performance suggestions
-- Ambiguity warnings
-
-### Test Management
-- Add tests from current input
-- Run test suites
-- See pass/fail results
-- Export test results
-
-### Performance Metrics
-- Lexing time
-- Parsing time
-- Memory usage
-- Token count
-
-## CLI Interface Features
-
-### Interactive Commands
-- Real-time parsing
-- Test case management
-- Grammar analysis
-- Session persistence
-
-### Colored Output
-- ✅ Green for success
-- ❌ Red for errors
-- 🔵 Blue for prompts
-- 📊 Statistics tables
-
-## Examples
-
-### JavaScript Grammar Testing
-
-```bash
-# Launch web playground
-adze-playground web \
-  --grammar ../grammars/javascript/src/lib.rs \
-  --tests ./js-tests.json
-
-# CLI testing
-adze-playground cli --grammar ../grammars/javascript/src/lib.rs
-> parse function hello() { return "world"; }
-✓ Parse successful
-Tree:
-(program
-  (function_declaration
-    name: (identifier "hello")
-    parameters: (parameter_list)
-    body: (block
-      (return_statement
-        (string "world")))))
-Time: 0.52ms
+```sh
+cargo run --locked -p adze-playground -- test --tests cases.json
+cargo run --locked -p adze-playground -- test --tests cases.json --format json
+cargo run --locked -p adze-playground -- web --tests cases.json --port 0
 ```
 
-### Python Grammar Testing
+- Each case needs a unique, single-line `name` (1–120 UTF-8 bytes), `input`
+  and a Boolean `should_pass`. Optional fields are `tags` (strings) and
+  `expected_tree` (the exact selected S-expression). Browser saves include
+  the tree. This assertion checks the shape and omits token values.
+- `should_pass` means complete syntax and successful extraction. A negative
+  case accepts a syntax or conversion failure. A refusal to run always fails.
+- The JSON command writes an array to stdout. Each row has `test`, `result`,
+  `passed` and, on failure, `mismatch`. A mismatch returns a nonzero exit
+  status even in JSON mode. An unreadable, invalid or empty suite fails
+  before producing a report. Error summaries go to stderr.
+- The local inspector accepts up to 100 cases, 4,096 UTF-8 bytes per
+  expression and 64 operators per expression. Import replaces the current
+  suite only after validation. Exported sessions must use the same grammar.
+  Loading a test preserves its original line endings and byte offsets.
+  Editing the expression in the browser converts line endings to LF.
 
-```bash
-# Analyze Python grammar
-adze-playground analyze --grammar ../grammars/python/src/lib.rs
+## Development
 
-Grammar Statistics:
-  Rules: 142
-  Terminals: 67
-  Non-terminals: 75
-  Avg rule length: 3.2
-
-Suggestions:
-  ℹ Consider adding error recovery rules
-  ⚠ Left recursion detected in expression rules
+```sh
+cargo test --locked -p adze-playground
+cargo clippy --locked -p adze-playground --all-targets -- -D warnings
 ```
 
-## Architecture
+The HTML, JavaScript, CSS and Rust grammar source are embedded at build time.
+Restart the Cargo command after editing them. The browser sends input to the
+local Rust process. It needs no JavaScript build or external assets.
 
-The playground consists of:
-
-1. **Core Library** - Grammar loading and parsing
-2. **Web Server** - Axum-based HTTP API
-3. **CLI Interface** - Interactive terminal UI
-4. **Analyzer** - Grammar analysis engine
-5. **Visualizer** - Tree rendering (SVG, DOT, ASCII)
-
-## API Endpoints (Web Mode)
-
-- `POST /api/parse` - Parse input text
-- `POST /api/test` - Add test case
-- `GET /api/tests` - Run all tests
-- `GET /api/analyze` - Analyze grammar
-- `GET /api/export` - Export session
-- `POST /api/import` - Import session
-
-## Contributing
-
-The playground is extensible:
-
-1. Add new analysis rules in `analyzer.rs`
-2. Extend visualization in `visualizer.rs`
-3. Add new CLI commands in `cli.rs`
-4. Enhance web UI in `static/`
-
-## Tips
-
-- Use the web interface for visual exploration
-- Use the CLI for automated testing
-- Export sessions to share with others
-- Analyze grammar before production use
-- Add tests for edge cases
-
-## License
-
-Same as adze project.
+`PlaygroundSession::arithmetic()` connects the bundled parser.
+`PlaygroundSession::new(grammar)` holds grammar IR only and reports an
+unavailable parser. This tool cannot compile a custom grammar or analyze
+the bundled parser's IR. See the [Adze CLI](../cli/README.md) for
+`adze check` and `adze parse`.

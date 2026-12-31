@@ -65,6 +65,24 @@ The ledger location is `../../policy/package-boundary.toml`. This spec is the
 behavior contract and implementation plans must not invent conflicting category
 names.
 
+## Normative Requirements
+
+For the packaged consumer, dependency availability is the observable
+boundary. Use the classifications above together with
+[ADR-0005](../adr/ADZE-ADR-0005-durable-published-support-crates.md)
+when evaluating a support crate.
+
+```toml cargo-allow-requirements
+schema_version = "1.0"
+
+[[requirement]]
+id = "production-dependency-closure"
+generation = 1
+status = "accepted"
+statement = "Each production dependency needed by a released package must be available through its declared dependency sources without requiring a checkout of Adze or an unpublished workspace crate."
+claim_class = "runtime_behavior"
+```
+
 ## Non-Goals
 
 This spec does not:
@@ -153,7 +171,9 @@ must be documented in the implementation plan.
 Expected implementation surfaces:
 
 - `policy/package-boundary.toml` for package classification;
+- `policy/release-graph.toml` for the generated ledger-published, dependency-ordered release graph;
 - an xtask verifier such as `cargo run -q -p xtask -- check-package-boundary`;
+- release-graph generator/checker commands such as `cargo run -q -p xtask -- generate-release-graph` and `cargo run -q -p xtask -- check-release-graph`;
 - `Cargo.toml` workspace metadata only when a later implementation PR changes
   package membership or release metadata;
 - `docs/status/SUPPORT_TIERS.md` when stable product claims change;
@@ -181,6 +201,8 @@ The release-candidate proof adds:
 
 ```bash
 cargo run -q -p xtask -- check-package-boundary --release-gate
+cargo run -q -p xtask -- check-release-graph
+./scripts/check-release-consumers.sh
 PACKAGE_BOUNDARY_RELEASE_GATE=1 ./scripts/validate-release-surface.sh
 ```
 

@@ -10,8 +10,9 @@ concurrency:
 
 jobs:
   parity:
+    timeout-minutes: 20
     runs-on: ubuntu-latest
-    continue-on-error: true # Non-blocking job
+    continue-on-error: true # Non-blocking advisory job
     permissions:
       contents: read
     steps:
@@ -21,23 +22,10 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y jq libtree-sitter-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libtree-sitter-dev
       - name: Build ts-bridge
         run: cargo build --manifest-path tools/ts-bridge/Cargo.toml --release --target-dir target
-      - name: Run parity cases
-        run: |
-          set -e
-          # Example grammars - adjust to your examples
-          for g in json python; do
-            echo "=== Parity: $g ==="
-            # ts-bridge is expected to produce a JSON report with stats
-            ./target/release/ts-bridge --grammar examples/$g --out /tmp/tsb-report-$g.json || true
-            echo "Report: /tmp/tsb-report-$g.json"
-            jq -C '.summary' /tmp/tsb-report-$g.json || true
-          done
-      - name: Upload reports
-        uses: actions/upload-artifact@v7.0.0
-        with:
-          name: ts-bridge-reports
-          path: /tmp/tsb-report-*.json
-          if-no-files-found: ignore
+      # Compares every action and goto of the linked tree-sitter-json grammar
+      # with the tables ts-bridge extracts from it.
+      - name: Run parity tests against the JSON grammar
+        run: cargo test --manifest-path tools/ts-bridge/Cargo.toml --release --target-dir target --features with-grammars --locked

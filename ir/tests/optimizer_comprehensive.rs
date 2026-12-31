@@ -1083,11 +1083,10 @@ fn stats_breakdown_on_combined_optimization() {
     let grammar = GrammarBuilder::new("breakdown")
         .token("A", "a")
         .token("DEAD", "dead")
-        .token("A", "a") // Duplicate
+        .token("A_dup", "a") // Duplicate pattern under a distinct name
         .rule("expr", vec!["A"])
         .rule("dead_rule", vec!["DEAD"])
         .rule("unit", vec!["expr"])
-        .start("expr")
         .build();
 
     let mut g = grammar;
@@ -1363,11 +1362,12 @@ fn inlining_and_unit_elimination_compose() {
 
 #[test]
 fn production_ids_remain_valid_after_optimization() {
-    let grammar = GrammarBuilder::new("prod_ids")
+    // Builder pins first-rule LHS as start (#862 PR6); clear it so optimization can inline.
+    let mut grammar = GrammarBuilder::new("prod_ids")
         .token("X", "x")
         .rule("expr", vec!["X"])
-        .start("expr")
         .build();
+    grammar.start_symbol = None;
 
     // Record production IDs before optimization
     let _original_prod_ids: Vec<_> = grammar.all_rules().map(|r| r.production_id).collect();

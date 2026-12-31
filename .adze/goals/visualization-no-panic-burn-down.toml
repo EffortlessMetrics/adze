@@ -1,0 +1,82 @@
+id = "visualization-no-panic-burn-down"
+title = "Visualization No-Panic Burn-Down"
+status = "paused"
+owner = "tooling/policy"
+created = "2026-06-05"
+
+objective = """
+Select the #661 no-panic policy burn-down as the next bounded non-release
+adze-swarm implementation lane. The lane removes `write!` / `writeln!`
+unwraps into an in-memory `String` from `tool/src/visualization.rs` only,
+preserves visualization output behavior, and leaves release, public promotion,
+support-tier promotion, CI routing, and crates.io install work outside scope.
+"""
+
+handoff = """
+This is a non-release adze-swarm lane selected from the research board in
+EffortlessMetrics/adze-swarm#617 and the bounded implementation issue
+EffortlessMetrics/adze-swarm#661. It does not authorize public adze
+implementation, release, publish, signing, Cargo-token, crates.io install
+receipt work, CI routing changes, no-panic allowlist edits, checker-mode
+promotion, or support-tier promotion.
+"""
+
+end_state = [
+  "adze-swarm remains the operating repo for non-release implementation and proof work.",
+  "public adze remains release, public intake, promotion, tag, publish, signing, Cargo-token, and crates.io receipt surface.",
+  "#661 was selected by the research board and merged by #678.",
+  "The merged implementation diff was limited to tool/src/visualization.rs.",
+  "Visualization DOT, SVG, text summary, and dependency output behavior stayed covered by focused tests.",
+  "No policy allowlist entry, checker-mode promotion, support-tier promotion, release action, public adze work, or crates.io install claim is made.",
+  "Release, publish, signing, Cargo-token, public promotion, and crates.io install-receipt work remain blocked on #325.",
+]
+
+[[work_item]]
+id = "visualization-no-panic-source-of-truth"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0012-parser-runtime-maintainability-hardening.md"
+spec = "docs/reference/SPEC_SYSTEM.md"
+adr = "docs/adr/ADZE-ADR-0001-adze-document-one-parse-truth.md"
+plan = "plans/visualization-no-panic/implementation-plan.md"
+issues = [617, 661]
+commands = [
+  "python -c \"import tomllib; tomllib.load(open('.adze/goals/active.toml', 'rb')); tomllib.load(open('.adze/goals/visualization-no-panic-burn-down.toml', 'rb')); tomllib.load(open('policy/doc-artifacts.toml', 'rb'))\"",
+  "cargo run -q -p xtask -- check-active-goal --mode blocking",
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "git diff --check",
+  "gh pr list --repo EffortlessMetrics/adze-swarm --state open --json number,title,isDraft,headRefName,mergeStateStatus,url",
+  "gh pr list --repo EffortlessMetrics/adze --state open --json number,title,isDraft,headRefName,mergeStateStatus,url",
+]
+
+[[work_item]]
+id = "visualization-string-write-unwraps"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0012-parser-runtime-maintainability-hardening.md"
+spec = "docs/NO_PANIC_POLICY.md"
+adr = "docs/adr/ADZE-ADR-0001-adze-document-one-parse-truth.md"
+plan = "plans/visualization-no-panic/implementation-plan.md"
+blocked_by = ["visualization-no-panic-source-of-truth"]
+issues = [617, 661]
+prs = [678]
+commands = [
+  "cargo test -p adze-tool --lib visualization -- --nocapture",
+  "cargo test -p adze-tool --test visualization_comprehensive -- --nocapture",
+  "cargo test -p adze-tool --test visualization_comprehensive_v2 -- --nocapture",
+  "cargo test -p adze-tool --test build_pipeline_comprehensive visualizer_to_dot_produces_digraph -- --exact --nocapture",
+  "cargo run -q -p xtask -- check-no-panic-family --mode advisory",
+  "git diff --check",
+]
+
+[[work_item]]
+id = "release-publish-authorization"
+status = "blocked"
+proposal = "docs/proposals/ADZE-PROP-0005-release-promotion-readiness.md"
+spec = "ADZE-SPEC-0011"
+adr = "ADZE-ADR-0001"
+plan = "plans/release-promotion/implementation-plan.md"
+issues = [325]
+commands = [
+  "cargo info --registry crates-io adze-cli",
+  "just check-publishable",
+  "cargo run -q -p xtask -- verify-crates-io-install adze-cli --bin adze --version <authorized-version> --locked",
+]

@@ -5,12 +5,29 @@ expression: grammar_json(&grammar)
 {
   "name": "normalize_demo",
   "rules": {
-    "1001": [
+    "1": [
       {
-        "lhs": 1001,
+        "lhs": 1,
         "rhs": [
           {
-            "NonTerminal": 1001
+            "Terminal": 2
+          },
+          {
+            "NonTerminal": 1003
+          }
+        ],
+        "precedence": null,
+        "associativity": null,
+        "fields": [],
+        "production_id": 0
+      }
+    ],
+    "1003": [
+      {
+        "lhs": 1003,
+        "rhs": [
+          {
+            "NonTerminal": 1003
           },
           {
             "Terminal": 3
@@ -22,34 +39,17 @@ expression: grammar_json(&grammar)
         "precedence": null,
         "associativity": null,
         "fields": [],
-        "production_id": 0
+        "production_id": 1
       },
       {
-        "lhs": 1001,
+        "lhs": 1003,
         "rhs": [
           "Epsilon"
         ],
         "precedence": null,
         "associativity": null,
         "fields": [],
-        "production_id": 0
-      }
-    ],
-    "1": [
-      {
-        "lhs": 1,
-        "rhs": [
-          {
-            "Terminal": 2
-          },
-          {
-            "NonTerminal": 1001
-          }
-        ],
-        "precedence": null,
-        "associativity": null,
-        "fields": [],
-        "production_id": 0
+        "production_id": 2
       }
     ]
   },
@@ -77,10 +77,22 @@ expression: grammar_json(&grammar)
   "supertypes": [],
   "inline_rules": [],
   "alias_sequences": {},
-  "production_ids": {},
+  "production_ids": {
+    "0": 0,
+    "1": 1,
+    "2": 2
+  },
   "max_alias_sequence_length": 0,
   "rule_names": {
     "1": "expr"
   },
-  "symbol_registry": null
+  "symbol_registry": null,
+  "word_token": null,
+  "lexical_metadata": {},
+  "start_symbol": null,
+  "document_start_symbol": null,
+  "wrapper_token_relations": {},
+  "optional_origins": {},
+  "optional_field_origins": [],
+  "repeat_field_origins": []
 }

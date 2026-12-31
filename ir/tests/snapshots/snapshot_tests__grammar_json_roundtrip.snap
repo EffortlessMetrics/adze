@@ -62,10 +62,21 @@ expression: json
   "supertypes": [],
   "inline_rules": [],
   "alias_sequences": {},
-  "production_ids": {},
+  "production_ids": {
+    "0": 0,
+    "1": 1
+  },
   "max_alias_sequence_length": 0,
   "rule_names": {
     "3": "expr"
   },
-  "symbol_registry": null
+  "symbol_registry": null,
+  "word_token": null,
+  "lexical_metadata": {},
+  "start_symbol": 3,
+  "document_start_symbol": null,
+  "wrapper_token_relations": {},
+  "optional_origins": {},
+  "optional_field_origins": [],
+  "repeat_field_origins": []
 }

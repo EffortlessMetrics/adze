@@ -3,7 +3,20 @@
 #![cfg_attr(feature = "strict_docs", deny(missing_docs))]
 #![cfg_attr(not(feature = "strict_docs"), allow(missing_docs))]
 
-//! Procedural macros for adze grammar definition
+//! Define a grammar with attributes on ordinary Rust types.
+//!
+//! Use these attributes through the `adze` crate. Start with `adze init calc`
+//! and append any of the complete modules below to `calc/src/lib.rs`, after
+//! `pub use grammar_file::grammar;`. Keep the original grammar in
+//! `src/grammar.rs`. Run `cargo test` from `calc` to build the parsers and run
+//! the starter tests. Call the added module's `parse` function in your own tests.
+//!
+//! These examples require the grammar crate's `build.rs`. The quickstart checks
+//! compile and run the examples outside Rustdoc.
+//!
+//! - [Expressions](macro@grammar) use an enum, operator levels and checked numbers.
+//! - [Lists](macro@delimited) use a struct with a repeated field and local state.
+//! - [Keywords](macro@word) distinguish a keyword from a longer identifier.
 
 use quote::ToTokens;
 use syn::{ItemMod, parse_macro_input};
@@ -13,33 +26,11 @@ mod expansion;
 use expansion::*;
 
 #[proc_macro_attribute]
-/// Marks the top-level AST node where parsing should start.
+/// Select the type returned by the generated parser.
 ///
-/// Exactly one type inside an [`macro@grammar`] module must carry this attribute.
-/// It can be applied to either a `struct` or an `enum`.
-///
-/// ## Examples
-///
-/// As a struct (single production):
-/// ```ignore
-/// #[adze::language]
-/// pub struct Program {
-///     statements: Vec<Statement>,
-/// }
-/// ```
-///
-/// As an enum (multiple alternatives):
-/// ```ignore
-/// #[adze::language]
-/// pub enum Expr {
-///     Number(
-///         #[adze::leaf(pattern = r"\d+", transform = |v| v.parse().unwrap())]
-///         i32
-///     ),
-///     #[adze::prec_left(1)]
-///     Add(Box<Expr>, #[adze::leaf(text = "+")] (), Box<Expr>),
-/// }
-/// ```
+/// Mark exactly one struct or enum inside each [grammar module](macro@grammar).
+/// A struct describes a sequence of fields, as in the [list example](macro@delimited).
+/// An enum describes alternatives, as in the [expression example](macro@grammar).
 pub fn language(
     _attr: proc_macro::TokenStream,
     item: proc_macro::TokenStream,
@@ -48,17 +39,11 @@ pub fn language(
 }
 
 #[proc_macro_attribute]
-/// This annotation marks a node as extra, which can safely be skipped while parsing.
-/// This is useful for handling whitespace/newlines/comments.
+/// Allow the parser to skip this rule between tokens.
 ///
-/// ## Example
-/// ```ignore
-/// #[adze::extra]
-/// struct Whitespace {
-///     #[adze::leaf(pattern = r"\s")]
-///     _whitespace: (),
-/// }
-/// ```
+/// A typical extra is whitespace. The [expression example](macro@grammar) accepts
+/// both `8-3` and `8 - 3` with the same typed result. Match at least one character
+/// so the scanner can always advance.
 pub fn extra(
     _attr: proc_macro::TokenStream,
     item: proc_macro::TokenStream,
@@ -67,40 +52,23 @@ pub fn extra(
 }
 
 #[proc_macro_attribute]
-/// Defines a field which matches a specific token in the source string.
-/// The token can be defined by passing one of two arguments
-/// - `text`: a string literal that will be exactly matched
-/// - `pattern`: a regular expression that will be matched against the source string
+/// Match a token with exactly one of `text` (a literal) or `pattern` (a regular expression).
 ///
-/// If the resulting token needs to be converted into a richer type at runtime,
-/// such as a number, then the `transform` argument can be used to specify a function
-/// that will be called with the token's text.
+/// Use a literal for punctuation such as `#[adze::leaf(text = "-")] ()`.
+/// A unit variant can carry its own attribute, like `Pi` in the
+/// [expression example](macro@grammar). For a single-field tuple variant,
+/// put the attribute on the variant or its field, once.
 ///
-/// The attribute can also be applied to a struct or enum variant with no fields.
+/// Choose the conversion based on the input.
 ///
-/// ## Examples
+/// - `transform` returns a value directly. The [keyword example](macro@word)
+///   copies a matched name into a `String`.
+/// - `try_transform` returns a `Result<T, E>`. Parsing `1 - 65536` with the
+///   [expression grammar](macro@grammar) reports a conversion error at
+///   bytes `4..9` because `65536` exceeds `u16::MAX`.
 ///
-/// Using the `leaf` attribute on a field:
-/// ```ignore
-/// Number(
-///     #[adze::leaf(pattern = r"\d+", transform = |v| v.parse().unwrap())]
-///     u32
-/// )
-/// ```
-///
-/// Using the attribute on a unit struct or unit enum variant:
-/// ```ignore
-/// #[adze::leaf(text = "9")]
-/// struct BigDigit;
-///
-/// enum SmallDigit {
-///     #[adze::leaf(text = "0")]
-///     Zero,
-///     #[adze::leaf(text = "1")]
-///     One,
-/// }
-/// ```
-///
+/// Keep the matcher and conversion in the same attribute. Using both conversions,
+/// repeating a parameter or misspelling one causes a compile-time error.
 pub fn leaf(
     _attr: proc_macro::TokenStream,
     item: proc_macro::TokenStream,
@@ -109,18 +77,10 @@ pub fn leaf(
 }
 
 #[proc_macro_attribute]
-/// Defines a field that does not correspond to anything in the input string,
-/// such as some metadata. Takes a single, unnamed argument, which is the value
-/// used to populate the field at runtime.
+/// Initialize a field without consuming input.
 ///
-/// ## Example
-/// ```ignore
-/// struct MyNode {
-///    ...,
-///    #[adze::skip(false)]
-///    node_visited: bool
-/// }
-/// ```
+/// Pass the expression to use as its initial value, for example
+/// `#[adze::skip(false)]` on the `visited` flag in the [list example](macro@delimited).
 pub fn skip(
     _attr: proc_macro::TokenStream,
     item: proc_macro::TokenStream,
@@ -129,17 +89,12 @@ pub fn skip(
 }
 
 #[proc_macro_attribute]
-/// Defines a precedence level for a non-terminal that has no associativity.
+/// Assign a precedence level without choosing a direction for equal levels.
 ///
-/// This annotation takes a single, unnamed parameter, which specifies the precedence level.
-/// This is used to resolve conflicts with other non-terminals, so that the one with the higher
-/// precedence will bind more tightly (appear lower in the parse tree).
-///
-/// ## Example
-/// ```ignore
-/// #[adze::prec(1)]
-/// PriorityExpr(Box<Expr>, Box<Expr>)
-/// ```
+/// Higher levels bind more tightly. In the [expression grammar](macro@grammar)
+/// the prefix `~` binds before `^`, so `~pi^2` means `(~pi)^2`.
+/// Levels go up to 32767. To specify how an operator chains, use
+/// [left](macro@prec_left) or [right](macro@prec_right) associativity.
 pub fn prec(
     _attr: proc_macro::TokenStream,
     item: proc_macro::TokenStream,
@@ -148,19 +103,11 @@ pub fn prec(
 }
 
 #[proc_macro_attribute]
-/// Defines a precedence level for a non-terminal that should be left-associative.
-/// For example, with subtraction we expect 1 - 2 - 3 to be parsed as (1 - 2) - 3,
-/// which corresponds to a left-associativity.
+/// Group operators at this precedence level from the left.
 ///
-/// This annotation takes a single, unnamed parameter, which specifies the precedence level.
-/// This is used to resolve conflicts with other non-terminals, so that the one with the higher
-/// precedence will bind more tightly (appear lower in the parse tree).
-///
-/// ## Example
-/// ```ignore
-/// #[adze::prec_left(1)]
-/// Subtract(Box<Expr>, Box<Expr>)
-/// ```
+/// Apply the attribute to the variant containing the operator token and its
+/// operands. In the [expression grammar](macro@grammar), `8 - 3 - 1`
+/// produces the tree for `(8 - 3) - 1`.
 pub fn prec_left(
     _attr: proc_macro::TokenStream,
     item: proc_macro::TokenStream,
@@ -169,19 +116,11 @@ pub fn prec_left(
 }
 
 #[proc_macro_attribute]
-/// Defines a precedence level for a non-terminal that should be right-associative.
-/// For example, with cons we could have 1 :: 2 :: 3 to be parsed as 1 :: (2 :: 3),
-/// which corresponds to a right-associativity.
+/// Group operators at this precedence level from the right.
 ///
-/// This annotation takes a single, unnamed parameter, which specifies the precedence level.
-/// This is used to resolve conflicts with other non-terminals, so that the one with the higher
-/// precedence will bind more tightly (appear lower in the parse tree).
-///
-/// ## Example
-/// ```ignore
-/// #[adze::prec_right(1)]
-/// Cons(Box<Expr>, Box<Expr>)
-/// ```
+/// In the [expression grammar](macro@grammar), `2^3^4` produces the tree for
+/// `2^(3^4)`. The level on `Pow` is higher than the one on `Sub`, so `^`
+/// also binds before `-`.
 pub fn prec_right(
     _attr: proc_macro::TokenStream,
     item: proc_macro::TokenStream,
@@ -190,20 +129,69 @@ pub fn prec_right(
 }
 
 #[proc_macro_attribute]
-/// On `Vec<_>` typed fields, specifies a non-terminal that should be parsed in between the elements.
-/// The `#[adze::repeat]` annotation must be used on the field as well.
+/// Score a rule for choosing between complete readings of ambiguous input.
 ///
-/// This annotation takes a single, unnamed argument, which specifies a field type to parse. This can
-/// either be a reference to another type, or can be defined as a `leaf` field. Generally, the argument
-/// is parsed using the same rules as an unnamed field of an enum variant.
+/// Unlike [`prec`](macro@prec), this does not remove a choice when the parser
+/// is generated. The GLR parser keeps every reading and selects the tree whose
+/// rules have the highest total. The score can be from -128 to 127, and a rule
+/// without one counts as zero. A rule takes either a score or one of the other
+/// precedence attributes.
 ///
-/// ## Example
-/// ```ignore
-/// #[adze::delimited(
-///     #[adze::leaf(text = ",")]
-///     ()
-/// )]
-/// numbers: Vec<Number>
+/// Here `a * b;` can declare `b` as a pointer or multiply two values. With the
+/// `glr` feature, `statements::parse("a * b;")` returns `Declare`.
+///
+/// ```rust,ignore
+/// #[adze::grammar("statements")]
+/// pub mod statements {
+///     #[adze::language]
+///     pub enum Statement {
+///         #[adze::prec_dynamic(1)]
+///         Declare(Name, #[adze::leaf(text = "*")] (), Name, #[adze::leaf(text = ";")] ()),
+///         Multiply(Value, #[adze::leaf(text = "*")] (), Value, #[adze::leaf(text = ";")] ()),
+///     }
+///
+///     pub struct Name(#[adze::leaf(pattern = r"[a-z]+")] pub String);
+///     pub struct Value(pub Name);
+///
+///     #[adze::extra]
+///     struct Whitespace(#[adze::leaf(pattern = r"\s")] ());
+/// }
+/// ```
+pub fn prec_dynamic(
+    _attr: proc_macro::TokenStream,
+    item: proc_macro::TokenStream,
+) -> proc_macro::TokenStream {
+    item
+}
+
+#[proc_macro_attribute]
+/// Parse a separator between elements of a `Vec<T>` field.
+///
+/// Give the separator as a type, optionally annotated with [`leaf`](macro@leaf).
+/// Here a literal comma separates numbers. Use [`repeat`](macro@repeat) to
+/// require at least one number. `readings::parse("9,0,42")` returns a series
+/// with the numbers in that order and `visited` set to `false`. An empty
+/// string or a trailing comma fails.
+///
+/// Add `trailing = true` after the separator, as in
+/// `#[adze::delimited(#[adze::leaf(text = ",")] (), trailing = true)]`, to
+/// accept one more after the last element. `9,0,42,` then has the same
+/// elements as `9,0,42`. A lone or doubled separator still fails.
+///
+/// ```rust,ignore
+/// #[adze::grammar("readings")]
+/// pub mod readings {
+///     #[adze::language]
+///     #[derive(Debug, PartialEq, Eq)]
+///     pub struct Series {
+///         #[adze::repeat(non_empty = true)]
+///         #[adze::delimited(#[adze::leaf(text = ",")] ())]
+///         #[adze::leaf(pattern = r"[0-9]+", try_transform = |s| s.parse::<u16>())]
+///         pub numbers: Vec<u16>,
+///         #[adze::skip(false)]
+///         pub visited: bool,
+///     }
+/// }
 /// ```
 pub fn delimited(
     _attr: proc_macro::TokenStream,
@@ -213,15 +201,11 @@ pub fn delimited(
 }
 
 #[proc_macro_attribute]
-/// On `Vec<_>` typed fields, specifies additional config for how the repeated elements should
-/// be parsed. In particular, this annotation takes the following named arguments:
-/// - `non_empty` - if this argument is `true`, then there must be at least one element parsed
+/// Configure a repeated field.
 ///
-/// ## Example
-/// ```ignore
-/// #[adze::repeat(non_empty = true)]
-/// numbers: Vec<Number>
-/// ```
+/// Use `#[adze::repeat(non_empty = true)]` on a `Vec<T>` field to require
+/// one or more items. The [list example](macro@delimited) combines this
+/// with a separator and a checked conversion for each item.
 pub fn repeat(
     _attr: proc_macro::TokenStream,
     item: proc_macro::TokenStream,
@@ -229,14 +213,16 @@ pub fn repeat(
     item
 }
 
-/// Marks a rule as an external scanner token. External scanners are implemented in separate
-/// code and handle context-sensitive tokens like indentation or heredocs.
+/// Declare a token supplied by an external scanner.
 ///
-/// ## Example
-/// ```ignore
-/// #[adze::external]
-/// struct IndentToken;
-/// ```
+/// A declaration such as `#[adze::external] pub struct Indent;` only names the
+/// token. Name the scanner that recognizes it with
+/// [`external_scanner`](macro@external_scanner).
+/// For a literal or pattern, use [`leaf`](macro@leaf).
+///
+/// A rule with a field of this type requires the token. A token that no rule
+/// uses, or one that is also marked [`extra`](macro@extra), can appear
+/// between any other tokens.
 #[proc_macro_attribute]
 pub fn external(
     _attr: proc_macro::TokenStream,
@@ -245,14 +231,94 @@ pub fn external(
     item
 }
 
-/// Marks a token as the word token for the grammar. Word tokens are used to handle
-/// keywords vs identifiers disambiguation.
+/// Name the Rust scanner for a grammar's [`external`](macro@external) tokens.
 ///
-/// ## Example
-/// ```ignore
-/// #[adze::word]
-/// #[adze::leaf(pattern = r"[a-zA-Z_]\w*")]
-/// struct Identifier(String);
+/// Experimental. Put a type alias in the grammar module. The type needs
+/// `Default` and `adze::external_scanner::ExternalScanner`. Its `scan` gets one
+/// `valid_symbols` entry per external token, in declaration order, and
+/// `ScanResult::symbol` is an index into that slice.
+///
+/// ```rust,ignore
+/// use adze::external_scanner::{ExternalScanner, Lexer, ScanResult};
+///
+/// /// Ends a line at a line break or at the end of the input.
+/// #[derive(Default)]
+/// pub struct LineEnds;
+///
+/// impl ExternalScanner for LineEnds {
+///     fn scan(&mut self, lexer: &mut dyn Lexer, _valid: &[bool]) -> Option<ScanResult> {
+///         let length = match lexer.lookahead() {
+///             Some(b'\n') => 1,
+///             Some(_) => return None,
+///             None => 0,
+///         };
+///         Some(ScanResult { symbol: 0, length })
+///     }
+///
+///     // This scanner remembers nothing between tokens.
+///     fn serialize(&self, _buffer: &mut Vec<u8>) {}
+///     fn deserialize(&mut self, _buffer: &[u8]) {}
+/// }
+///
+/// #[adze::grammar("lines")]
+/// pub mod lines {
+///     #[adze::external_scanner]
+///     type Scanner = super::LineEnds;
+///
+///     #[adze::external]
+///     pub struct LineEnd;
+///
+///     #[adze::language]
+///     pub struct Lines {
+///         #[adze::repeat(non_empty = true)]
+///         pub lines: Vec<Line>,
+///     }
+///
+///     pub struct Line {
+///         #[adze::leaf(pattern = r"[a-z]+", transform = |text| text.to_string())]
+///         pub word: String,
+///         pub end: LineEnd,
+///     }
+/// }
+/// ```
+///
+/// Only the pure-Rust backend uses this scanner. A Tree-sitter backend needs
+/// a C scanner in `src/scanner.c`.
+#[proc_macro_attribute]
+pub fn external_scanner(
+    _attr: proc_macro::TokenStream,
+    item: proc_macro::TokenStream,
+) -> proc_macro::TokenStream {
+    // A Tree-sitter build never reads the alias.
+    let item = proc_macro2::TokenStream::from(item);
+    quote::quote! { #[allow(dead_code)] #item }.into()
+}
+
+/// Mark the word token used to distinguish keywords from identifiers.
+///
+/// This example accepts lowercase ASCII letters and underscores in names.
+/// `condition::parse("if iffy")` yields the name `iffy`. Parsing `ififfy`
+/// fails because the keyword would end inside a word.
+///
+/// ```rust,ignore
+/// #[adze::grammar("condition")]
+/// pub mod condition {
+///     #[adze::language]
+///     #[derive(Debug, PartialEq, Eq)]
+///     pub struct Condition {
+///         #[adze::leaf(text = "if")]
+///         _keyword: (),
+///         #[adze::word]
+///         #[adze::leaf(pattern = r"[a-z_]+", transform = |s| s.to_owned())]
+///         pub name: String,
+///     }
+///
+///     #[adze::extra]
+///     pub struct Space {
+///         #[adze::leaf(pattern = r"\s+")]
+///         _space: (),
+///     }
+/// }
 /// ```
 #[proc_macro_attribute]
 pub fn word(
@@ -262,36 +328,40 @@ pub fn word(
     item
 }
 
-/// Mark a module to be analyzed for an Adze grammar. Takes a single, unnamed argument, which
-/// specifies the name of the grammar. This name must be unique across all Adze grammars within
-/// a compilation unit.
+/// Generate a parser for a module.
 ///
-/// The module must contain exactly one type annotated with [`macro@language`] to serve as the
-/// parse entry point. Other types in the module define the remaining grammar rules.
+/// Give each grammar a unique name. Mark one type with [`language`](macro@language)
+/// to choose the entry point. Add the module to the `src/lib.rs` processed by
+/// your grammar crate's build script.
 ///
-/// ## Example
-/// ```ignore
-/// #[adze::grammar("arithmetic")]
-/// mod grammar {
+/// For example, `operators::parse("8 - 3 - 1")` builds the tree for `(8 - 3) - 1`.
+/// The `()` fields mark literal tokens. [`try_transform`](macro@leaf) converts the
+/// matched text and reports overflow at the offending number.
+///
+/// ```rust,ignore
+/// #[adze::grammar("operators")]
+/// pub mod operators {
 ///     #[adze::language]
+///     #[derive(Debug, PartialEq, Eq)]
 ///     pub enum Expr {
 ///         Number(
-///             #[adze::leaf(pattern = r"\d+", transform = |v| v.parse().unwrap())]
-///             i32
+///             #[adze::leaf(pattern = r"[0-9]+", try_transform = |s| s.parse::<u16>())]
+///             u16,
 ///         ),
+///         #[adze::leaf(text = "pi")]
+///         Pi,
 ///         #[adze::prec_left(1)]
-///         Add(
-///             Box<Expr>,
-///             #[adze::leaf(text = "+")]
-///             (),
-///             Box<Expr>,
-///         ),
+///         Sub(Box<Expr>, #[adze::leaf(text = "-")] (), Box<Expr>),
+///         #[adze::prec_right(2)]
+///         Pow(Box<Expr>, #[adze::leaf(text = "^")] (), Box<Expr>),
+///         #[adze::prec(3)]
+///         Invert(#[adze::leaf(text = "~")] (), Box<Expr>),
 ///     }
 ///
 ///     #[adze::extra]
-///     struct Whitespace {
-///         #[adze::leaf(pattern = r"\s")]
-///         _whitespace: (),
+///     pub struct Space {
+///         #[adze::leaf(pattern = r"\s+")]
+///         _space: (),
 ///     }
 /// }
 /// ```
@@ -345,12 +415,18 @@ mod tests {
         writeln!(file, "{code}").unwrap();
         drop(file);
 
-        Command::new("rustfmt")
-            .arg(file_path.to_str().unwrap())
-            .spawn()
-            .unwrap()
-            .wait()
+        // A temporary file has no Cargo edition. Check the formatter exit
+        // so a parse failure never looks like a one-line snapshot update.
+        let output = Command::new("rustfmt")
+            .args(["--edition", "2024"])
+            .arg(&file_path)
+            .output()
             .unwrap();
+        assert!(
+            output.status.success(),
+            "rustfmt rejected the expansion: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
 
         let mut file = File::open(file_path).unwrap();
         let mut data = String::new();
@@ -380,6 +456,71 @@ mod tests {
         ));
 
         Ok(())
+    }
+
+    #[test]
+    fn unit_struct_container_try_transform_selects_fallible_mode() -> Result<()> {
+        // Witness for #1085: a unit struct carrying container-level
+        // `#[adze::leaf(try_transform = ...)]` must select Fallible mode.
+        let expanded = expand_grammar(parse_quote! {
+            #[adze::grammar("test")]
+            mod grammar {
+                #[adze::language]
+                #[adze::leaf(pattern = r"\d+", try_transform = |v: &str| v.parse::<u32>())]
+                pub struct BigDigit;
+            }
+        })?
+        .to_token_stream()
+        .to_string();
+        assert!(
+            expanded.contains("try_extract"),
+            "container-level try_transform on a unit struct must select Fallible mode"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unit_variant_container_try_transform_selects_fallible_mode() -> Result<()> {
+        // Witness for #1085: a unit variant carrying container-level
+        // `#[adze::leaf(try_transform = ...)]` must select Fallible mode.
+        let expanded = expand_grammar(parse_quote! {
+            #[adze::grammar("test")]
+            mod grammar {
+                #[adze::language]
+                pub enum Digit {
+                    #[adze::leaf(text = "9", try_transform = |v: &str| v.parse::<u32>())]
+                    Nine,
+                }
+            }
+        })?
+        .to_token_stream()
+        .to_string();
+        assert!(
+            expanded.contains("try_extract"),
+            "container-level try_transform on a unit variant must select Fallible mode"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn leaf_transform_and_try_transform_conflict_is_error() {
+        let error = expand_grammar(parse_quote! {
+            #[adze::grammar("test")]
+            mod grammar {
+                #[adze::language]
+                pub enum Expression {
+                    Number(
+                        #[adze::leaf(pattern = r"\d+", transform = |v| v.parse::<i32>().unwrap(), try_transform = |v| v.parse::<i32>())]
+                        i32
+                    ),
+                }
+            }
+        })
+        .expect_err("transform + try_transform must be rejected at expansion time");
+        assert!(
+            error.to_string().contains("cannot specify both"),
+            "conflict error should name both attributes: {error}"
+        );
     }
 
     #[test]
@@ -984,6 +1125,33 @@ mod tests {
                             Else,
                             #[adze::leaf(text = "while")]
                             While,
+                        }
+                    }
+                })?
+                .to_token_stream()
+                .to_string()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn enum_variant_level_leaf_text() -> Result<()> {
+        // Variant-level `#[adze::leaf(text = ...)]` on a single-field variant
+        // must generate token-kind discrimination between sibling variants
+        // (issue #1107), not an unreachable `BoolExpr_Literal` rule check.
+        assert_feature_snapshot!(
+            "enum_variant_level_leaf_text",
+            rustfmt_code(
+                &expand_grammar(parse_quote! {
+                    #[adze::grammar("test")]
+                    mod grammar {
+                        #[adze::language]
+                        pub enum BoolExpr {
+                            #[adze::leaf(text = "true", transform = |_| true)]
+                            Literal(bool),
+                            #[adze::leaf(text = "false", transform = |_| false)]
+                            LiteralFalse(bool),
                         }
                     }
                 })?

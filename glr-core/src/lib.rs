@@ -1,4 +1,6 @@
-// GLR core may need unsafe for performance-critical parser algorithms
+// Only `gss_arena` and `ts_lexer` may use unsafe code. The Miri job in ci.yml
+// runs just their tests. Add a module there when you allow unsafe code in it.
+#![deny(unsafe_code)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(private_interfaces)]
 #![cfg_attr(feature = "strict_api", deny(unreachable_pub))]
@@ -45,7 +47,7 @@
 //! ### API Stability
 //! - `ForestView` trait is sealed and cannot be implemented outside this crate
 //! - `Action` enum is marked `#[non_exhaustive]` for future extensibility
-//! - Test-only APIs are gated behind `test-helpers` feature
+//! - Test-only APIs are gated behind the `test-api` feature
 //!
 //! ### Validation
 //! Enable the `strict-invariants` feature to validate parse tables at runtime.
@@ -61,13 +63,20 @@ pub use error::Result as GlrResult;
 /// Back-compat alias: prefer `GlrError`; `GLRError` remains for now.
 pub use GLRError as GlrError;
 
-mod action_utils;
+mod canonical;
+mod grammar_start;
 
 /// Conflict inspection API for analyzing GLR parse table conflicts
 pub mod conflict_inspection;
 
 mod automaton;
 pub use automaton::build_lr1_automaton;
+// Adze's own build steps use these to import a grammar.js file.
+#[doc(hidden)]
+pub use automaton::{
+    Level, LexicalInterference, ProductionPrecedence, RankedEntry, StepPrecedences,
+    build_imported_automaton, build_lr1_automaton_with_steps,
+};
 
 // Re-export key types from adze-ir for API consumers
 /// Re-exported IR types used throughout GLR construction.
@@ -90,45 +99,51 @@ pub mod disambiguation;
 #[doc(hidden)]
 pub mod gss;
 #[doc(hidden)]
+#[allow(unsafe_code)]
 pub mod gss_arena;
 #[doc(hidden)]
 pub mod parse_forest;
 
 pub mod driver;
 pub mod forest_view;
+pub mod lexical_commitment;
 pub mod stack;
 /// Telemetry counters for tracking GLR parser operations.
 pub mod telemetry;
 /// Tree-sitter compatible lexer interface for GLR parsing.
+#[allow(unsafe_code)]
 pub mod ts_lexer;
 
 /// ParseTable serialization for GLR mode
 #[cfg(feature = "serialization")]
 pub mod serialization;
 
-// Trace macro for debugging GLR conflicts and decisions
-/// Internal tracing macro used by the GLR runtime in debug/test builds.
+/// Print a GLR trace line to standard error when `glr_trace` or `debug_glr`
+/// is enabled.
 #[cfg(any(feature = "glr_trace", feature = "debug_glr"))]
 #[macro_export]
 macro_rules! debug_trace {
-    ($($t:tt)*) => { eprintln!("[GLR] {}", format!($($t)*)); }
+    ($($t:tt)*) => { ::std::eprintln!("[GLR] {}", ::std::format!($($t)*)); }
 }
+/// Discard a trace line without evaluating its arguments when neither
+/// `glr_trace` nor `debug_glr` is enabled.
 #[cfg(not(any(feature = "glr_trace", feature = "debug_glr")))]
 #[macro_export]
 macro_rules! debug_trace {
     ($($t:tt)*) => {};
 }
 
-/// Backward-compatible trace macro.
-#[cfg(any(feature = "glr_trace", feature = "debug_glr"))]
+/// Backward-compatible alias for [`debug_trace!`].
+///
+/// Call this macro directly. If older code imported `debug_trace` only to
+/// make `glr_trace!` expand, remove that now-unused import.
+///
+/// ```
+/// adze_glr_core::glr_trace!("parser state {}", 3);
+/// ```
 #[macro_export]
 macro_rules! glr_trace {
-    ($($t:tt)*) => { debug_trace!($($t)*); }
-}
-#[cfg(not(any(feature = "glr_trace", feature = "debug_glr")))]
-#[macro_export]
-macro_rules! glr_trace {
-    ($($t:tt)*) => { debug_trace!($($t)*); }
+    ($($t:tt)*) => { $crate::debug_trace!($($t)*); }
 }
 
 #[doc(hidden)]
@@ -140,6 +155,7 @@ pub mod symbol_comparison;
 #[doc(hidden)]
 pub mod version_info;
 
+#[doc(hidden)]
 pub mod lib_v2;
 
 #[cfg(any(test, feature = "test-api"))]
@@ -175,7 +191,7 @@ pub use version_info::{CompareResult, VersionInfo, compare_versions};
 
 // Public API exports
 /// The main GLR parser driver.
-pub use driver::Driver;
+pub use driver::{BranchExternalScanner, Driver, ExternalScannerSnapshot};
 /// Core parse forest types and views.
 pub use forest_view::{Forest, ForestView, Span};
 
@@ -318,6 +334,30 @@ pub use parse_table::{
     Action, ActionCell, GotoIndexing, LexMode, ParseRule, ParseTable, SymbolMetadata,
 };
 
+/// Assign modes from direct Shift columns (the retained shift-specific fixture contract).
+/// Returns an empty vector if any external scanner row exceeds 16 slots.
+/// Use [`build_lr1_automaton`] to obtain a diagnostic for an oversized grammar.
+pub fn build_lex_modes_from_shiftable_terminals(
+    action_table: &[Vec<Vec<Action>>],
+    external_scanner_states: &[Vec<bool>],
+) -> Vec<LexMode> {
+    crate::automaton::lex_modes::build_shift_lex_modes(action_table, external_scanner_states)
+}
+
+/// Assign canonical lexer modes from all usable lookahead columns.
+///
+/// Signatures include Shift, Reduce, Accept and recursively usable Fork actions,
+/// excluding Error and recovery-only cells. The generated lexer and streaming
+/// tables must use this same contract to keep state-specific candidates aligned.
+/// Returns an empty vector if any external scanner row exceeds 16 slots.
+/// Use [`build_lr1_automaton`] to obtain a diagnostic for an oversized grammar.
+pub fn build_lex_modes_from_usable_lookahead(
+    action_table: &[Vec<Vec<Action>>],
+    external_scanner_states: &[Vec<bool>],
+) -> Vec<LexMode> {
+    crate::automaton::lex_modes::build_lex_modes(action_table, external_scanner_states)
+}
+
 /// Error types for GLR processing
 #[derive(Debug, thiserror::Error)]
 #[cfg_attr(feature = "strict_docs", allow(missing_docs))]
@@ -381,23 +421,29 @@ pub enum TableError {
 /// Check if a symbol can derive the start symbol through unit productions
 #[allow(dead_code)]
 fn can_derive_start(grammar: &Grammar, symbol: SymbolId, start: SymbolId) -> bool {
-    if symbol == start {
-        return true;
-    }
+    direct_symbol_match(symbol, start) || has_unit_production_to_start(grammar, symbol, start)
+}
 
-    // Check if there's a rule symbol -> start
-    if let Some(rules) = grammar.get_rules_for_symbol(symbol) {
-        for rule in rules {
-            if rule.rhs.len() == 1
-                && let Symbol::NonTerminal(target) = &rule.rhs[0]
-                && *target == start
-            {
-                return true;
-            }
-        }
-    }
+#[inline]
+fn direct_symbol_match(symbol: SymbolId, start: SymbolId) -> bool {
+    symbol == start
+}
 
-    false
+fn has_unit_production_to_start(grammar: &Grammar, symbol: SymbolId, start: SymbolId) -> bool {
+    grammar
+        .get_rules_for_symbol(symbol)
+        .into_iter()
+        .flatten()
+        .any(|rule| is_unit_production_to_start(rule, start))
+}
+
+#[inline]
+fn is_unit_production_to_start(rule: &Rule, start: SymbolId) -> bool {
+    rule.rhs.len() == 1
+        && matches!(
+            rule.rhs.first(),
+            Some(Symbol::NonTerminal(target)) if *target == start
+        )
 }
 
 /// Build LR(1) automaton (parse table) from grammar.
@@ -442,10 +488,17 @@ pub fn sanity_check_tables(pt: &ParseTable) -> Result<(), String> {
         .get(&pt.eof_symbol)
         .ok_or_else(|| format!("EOF symbol {} not in symbol_to_index", pt.eof_symbol.0))?;
 
+    fn accepts(action: &Action) -> bool {
+        match action {
+            Action::Accept => true,
+            Action::Fork(branches) => branches.iter().any(accepts),
+            _ => false,
+        }
+    }
+
     let accept_somewhere = pt.action_table.iter().any(|row| {
         row.get(*eof_col)
-            .and_then(|cell| cell.iter().find(|a| matches!(a, Action::Accept)))
-            .is_some()
+            .is_some_and(|cell| cell.iter().any(accepts))
     });
     if !accept_somewhere {
         return Err("No ACCEPT on EOF found in action table".to_string());
@@ -460,19 +513,30 @@ pub fn sanity_check_tables(pt: &ParseTable) -> Result<(), String> {
             .ok_or_else(|| format!("LHS symbol {} not in symbol_to_index", lhs.0))?;
 
         // LHS must be a non-terminal column
-        if *lhs_idx < pt.token_count {
+        if pt.is_terminal(lhs) {
             return Err(format!(
                 "LHS must be a non-terminal column (pid={}, lhs_idx={}, token_count={})",
                 pid, lhs_idx, pt.token_count
             ));
         }
 
-        let any = pt
-            .goto_table
-            .iter()
-            .any(|row| row.get(*lhs_idx).is_some_and(|s| s.0 != 0));
+        // Canonical LR tables use zero-filled rows. Only a real successor
+        // provides evidence that the production can be reached. The raw
+        // accessor still permits state zero in hand-built tables.
+        let any = (0..pt.goto_table.len()).any(|state| {
+            u16::try_from(state)
+                .ok()
+                .and_then(|s| pt.goto(StateId(s), lhs))
+                .is_some_and(|dest| dest.0 != 0 && usize::from(dest.0) < pt.state_count)
+        });
         if !any {
             return Err(format!("No goto(state, lhs(pid={})) present", pid));
+        }
+    }
+
+    for &extra in &pt.extras {
+        if extra == pt.eof_symbol || !pt.is_terminal(extra) {
+            return Err(format!("Extra {} must be a non-EOF terminal", extra.0));
         }
     }
 

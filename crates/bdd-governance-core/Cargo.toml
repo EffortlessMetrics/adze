@@ -1,15 +1,16 @@
 [package]
 name = "adze-bdd-governance-core"
-version = "0.1.0"
+version = "0.10.0"
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT OR Apache-2.0"
 description = "Core BDD governance matrix primitives composed with parser feature policies."
+readme = "README.md"
+include = ["Cargo.toml", "LICENSE*", "README*", "src/**"]
 repository = "https://github.com/EffortlessMetrics/adze"
-publish = ["crates.io"]
+publish = ["crates-io"]
 keywords = ["bdd", "testing", "scenarios", "parser", "grammar"]
 categories = ["development-tools::testing"]
-homepage = "https://github.com/EffortlessMetrics/adze"
 documentation = "https://docs.rs/adze-bdd-governance-core"
 
 [features]

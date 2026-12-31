@@ -5,10 +5,13 @@
 
 mod symbol_walk;
 
-use crate::{FieldId, Grammar, Symbol, SymbolId};
+use crate::{FieldId, Grammar, ProductionId, RuleId, Symbol, SymbolId, validate_token_pattern};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use symbol_walk::{add_reachable_from_symbol, collect_used_in_symbol, is_symbol_productive};
+use symbol_walk::{
+    add_reachable_from_symbol, collect_lone_symbols, collect_used_in_symbol, find_nullable_symbols,
+    is_symbol_productive,
+};
 
 /// Grammar validation errors
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +37,7 @@ pub enum ValidationError {
         /// Symbol name
         name: String,
     },
-    /// Cyclic rule without base case
+    /// Rules that can derive themselves without any other input
     CyclicRule {
         /// Symbols involved in the cycle
         symbols: Vec<SymbolId>,
@@ -72,6 +75,13 @@ pub enum ValidationError {
         pattern: String,
         /// Error message
         error: String,
+    },
+    /// Rules sharing one production slot carry conflicting field/alias metadata
+    ConflictingProductionShare {
+        /// The ambiguously shared production slot
+        production_id: ProductionId,
+        /// Rules sharing the slot, in rule order
+        rule_ids: Vec<RuleId>,
     },
     /// External token conflict
     ExternalTokenConflict {
@@ -151,6 +161,16 @@ impl fmt::Display for ValidationError {
                     token, pattern, error
                 )
             }
+            ValidationError::ConflictingProductionShare {
+                production_id,
+                rule_ids,
+            } => {
+                write!(
+                    f,
+                    "Production {:?} is shared by rules {:?} with conflicting field/alias metadata",
+                    production_id, rule_ids
+                )
+            }
             ValidationError::ExternalTokenConflict { token1, token2 } => {
                 write!(f, "External tokens '{}' and '{}' conflict", token1, token2)
             }
@@ -175,8 +195,16 @@ pub struct GrammarValidator {
 
 /// Grammar validation warnings (non-fatal issues)
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ValidationWarning {
-    /// Unused token
+    /// Rule that the start symbol cannot reach
+    UnreachableRule {
+        /// The unreachable rule
+        symbol: SymbolId,
+        /// Rule name
+        name: String,
+    },
+    /// Token that no reachable rule uses
     UnusedToken {
         /// The unused token
         token: SymbolId,
@@ -212,6 +240,13 @@ pub enum ValidationWarning {
 impl fmt::Display for ValidationWarning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ValidationWarning::UnreachableRule { symbol, name } => {
+                write!(
+                    f,
+                    "Rule '{}' ({:?}) cannot be reached from the start symbol",
+                    name, symbol
+                )
+            }
             ValidationWarning::UnusedToken { token, name } => {
                 write!(
                     f,
@@ -326,6 +361,15 @@ impl GrammarValidator {
         // External token validation
         self.validate_external_tokens(grammar);
 
+        // Conflicting production shares (#980 PR3)
+        if let Some((production_id, rule_ids)) = grammar.conflicting_production_share() {
+            self.errors
+                .push(ValidationError::ConflictingProductionShare {
+                    production_id,
+                    rule_ids,
+                });
+        }
+
         // Check for cycles
         self.check_cycles(grammar);
 
@@ -436,6 +480,12 @@ impl GrammarValidator {
             queue.push_back(start);
             reachable.insert(start);
         }
+        // The lexer uses these without a rule that names them.
+        for symbol in grammar.extras.iter().chain(&grammar.word_token) {
+            if reachable.insert(*symbol) {
+                queue.push_back(*symbol);
+            }
+        }
 
         // BFS to find all reachable symbols
         while let Some(symbol) = queue.pop_front() {
@@ -462,9 +512,16 @@ impl GrammarValidator {
         for symbol in defined {
             if !reachable.contains(symbol) && Some(*symbol) != start_symbol {
                 let name = self.get_symbol_name(*symbol, grammar);
-                self.warnings.push(ValidationWarning::UnusedToken {
-                    token: *symbol,
-                    name,
+                self.warnings.push(if grammar.rules.contains_key(symbol) {
+                    ValidationWarning::UnreachableRule {
+                        symbol: *symbol,
+                        name,
+                    }
+                } else {
+                    ValidationWarning::UnusedToken {
+                        token: *symbol,
+                        name,
+                    }
                 });
             }
         }
@@ -530,13 +587,28 @@ impl GrammarValidator {
         for (symbol, token) in &grammar.tokens {
             // Check regex validity
             if let crate::TokenPattern::Regex(pattern) = &token.pattern {
-                // In a real implementation, we'd compile the regex
-                // For now, just check for basic issues
-                if pattern.is_empty() {
+                let error = if pattern.is_empty() {
+                    Some("Empty regex pattern".to_string())
+                } else if let Err(error) = validate_token_pattern(&token.name, &token.pattern) {
+                    Some(error.message)
+                } else {
+                    // Lexer generation refuses the last two as well.
+                    match regex_syntax::Parser::new().parse(pattern) {
+                        Err(error) => Some(error.to_string()),
+                        Ok(hir) if hir.properties().minimum_len() == Some(0) => {
+                            Some("the pattern can match empty text".to_string())
+                        }
+                        Ok(hir) if !hir.properties().look_set().is_empty() => {
+                            Some("a token cannot use anchors or word boundaries".to_string())
+                        }
+                        Ok(_) => None,
+                    }
+                };
+                if let Some(error) = error {
                     self.errors.push(ValidationError::InvalidRegex {
                         token: *symbol,
                         pattern: pattern.clone(),
-                        error: "Empty regex pattern".to_string(),
+                        error,
                     });
                 }
             }
@@ -626,55 +698,50 @@ impl GrammarValidator {
         }
     }
 
+    /// Report each cycle of rules that can derive themselves and nothing else,
+    /// such as `a: b` with `b: a`. Ordinary recursion consumes input.
     fn check_cycles(&mut self, grammar: &Grammar) {
-        // Simple cycle detection using DFS
-        let mut visited = HashSet::new();
-        let mut rec_stack = HashSet::new();
-        let mut path = Vec::new();
+        let nullable = find_nullable_symbols(grammar);
+        let mut reported = HashSet::new();
 
-        for symbol in grammar.rules.keys() {
-            if !visited.contains(symbol)
-                && self.has_cycle(*symbol, grammar, &mut visited, &mut rec_stack, &mut path)
-            {
-                self.errors.push(ValidationError::CyclicRule {
-                    symbols: path.clone(),
-                });
+        for start in grammar.rules.keys() {
+            if reported.contains(start) {
+                continue;
             }
-        }
-    }
-
-    fn has_cycle(
-        &self,
-        symbol: SymbolId,
-        grammar: &Grammar,
-        visited: &mut HashSet<SymbolId>,
-        rec_stack: &mut HashSet<SymbolId>,
-        path: &mut Vec<SymbolId>,
-    ) -> bool {
-        visited.insert(symbol);
-        rec_stack.insert(symbol);
-        path.push(symbol);
-
-        if let Some(rules) = grammar.rules.get(&symbol) {
-            for rule in rules {
-                for rhs_symbol in &rule.rhs {
-                    if let Symbol::NonTerminal(id) = rhs_symbol {
-                        if !visited.contains(id) {
-                            if self.has_cycle(*id, grammar, visited, rec_stack, path) {
-                                return true;
-                            }
-                        } else if rec_stack.contains(id) {
-                            // Found a cycle
-                            return true;
-                        }
+            let mut parents: HashMap<SymbolId, SymbolId> = HashMap::new();
+            let mut queue = VecDeque::from([*start]);
+            while let Some(symbol) = queue.pop_front() {
+                let mut alone = Vec::new();
+                for rule in grammar.rules.get(&symbol).into_iter().flatten() {
+                    collect_lone_symbols(&rule.rhs, &nullable, &mut alone);
+                }
+                for next in alone {
+                    if grammar.rules.contains_key(&next) && !parents.contains_key(&next) {
+                        parents.insert(next, symbol);
+                        queue.push_back(next);
                     }
                 }
+                if parents.contains_key(start) {
+                    break;
+                }
             }
-        }
 
-        path.pop();
-        rec_stack.remove(&symbol);
-        false
+            // Follow the parents back around the cycle.
+            let Some(&last) = parents.get(start) else {
+                continue;
+            };
+            let mut symbols = vec![last];
+            let mut current = last;
+            while current != *start
+                && let Some(&parent) = parents.get(&current)
+            {
+                symbols.push(parent);
+                current = parent;
+            }
+            symbols.reverse();
+            reported.extend(symbols.iter().copied());
+            self.errors.push(ValidationError::CyclicRule { symbols });
+        }
     }
 
     fn check_inefficiencies(&mut self, grammar: &Grammar) {
@@ -709,8 +776,12 @@ impl GrammarValidator {
             return token.name.clone();
         }
 
-        if let Some(_rule) = grammar.rules.get(&symbol) {
-            return format!("rule_{}", symbol.0);
+        if grammar.rules.contains_key(&symbol) {
+            return grammar
+                .rule_names
+                .get(&symbol)
+                .cloned()
+                .unwrap_or_else(|| format!("rule_{}", symbol.0));
         }
 
         for external in &grammar.externals {

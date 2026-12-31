@@ -1,6 +1,6 @@
 [package]
 name = "adze-example"
-version = "0.8.0-dev"
+version = "0.10.0"
 license = "Apache-2.0 OR MIT"
 authors = ["Steven Zimmerman, CPA"]
 edition = "2024"
@@ -19,13 +19,12 @@ ts-compat = ["adze/ts-compat"]
 
 [dependencies]
 adze = { path = "../runtime", default-features = false }
-codemap = "0.1.3"
-codemap-diagnostic = "0.1.1"
 # Only needed in C path
 tree-sitter-c2rust = { version = "0.25.2", optional = true }
 
 [build-dependencies]
 adze-tool = { path = "../tool" }
+adze-ir = { path = "../ir" }
 toml = "0.8"
 
 [dev-dependencies]

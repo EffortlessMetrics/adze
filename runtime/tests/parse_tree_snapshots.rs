@@ -56,7 +56,12 @@ fn safe_arith_parse(input: &str) -> String {
     match std::panic::catch_unwind(move || adze_example::arithmetic::grammar::parse(&input_owned)) {
         Ok(Ok(expr)) => arith_to_sexpr(&expr),
         Ok(Err(errors)) => {
-            let msgs: Vec<String> = errors.iter().map(|e| format!("{:?}", e)).collect();
+            // Render the user-visible diagnostic, not the Debug form: the
+            // snapshots below lock what users actually see (#875).
+            let msgs: Vec<String> = errors
+                .iter()
+                .map(|e| e.display_with_source(input).to_string())
+                .collect();
             format!("(ERROR {})", msgs.join("; "))
         }
         Err(_) => "(PANIC)".to_string(),
@@ -80,7 +85,10 @@ fn safe_ambig_parse(input: &str) -> String {
     }) {
         Ok(Ok(expr)) => ambig_to_sexpr(&expr),
         Ok(Err(errors)) => {
-            let msgs: Vec<String> = errors.iter().map(|e| format!("{:?}", e)).collect();
+            let msgs: Vec<String> = errors
+                .iter()
+                .map(|e| e.display_with_source(input).to_string())
+                .collect();
             format!("(ERROR {})", msgs.join("; "))
         }
         Err(_) => "(PANIC)".to_string(),
@@ -363,6 +371,33 @@ fn snapshot_glr_forest_ambiguous() {
     );
 }
 
+/// The selected primary tree is only one half of the forest. `1+2*3` has two
+/// complete associations in this grammar, and selecting a primary tree must
+/// never collapse them (#1479). This pins the retained alternatives, so losing
+/// one parse fails here even if the selected primary stays the same.
+#[test]
+fn snapshot_glr_forest_ambiguous_alternatives() {
+    let grammar = build_ambiguous_grammar();
+    let input = "1+2*3";
+    let table = common::build_table_result(&grammar).expect("ambiguous grammar builds a table");
+    let mut parser = GLRParser::new(table, grammar.clone());
+
+    let mut lexer = GLRLexer::new(&grammar, input.to_string()).expect("lexer builds");
+    for token in lexer.tokenize_all() {
+        parser.process_token(token.symbol_id, &token.text, token.byte_offset);
+    }
+    parser.process_eof(input.len());
+
+    let alternatives: Vec<String> = parser
+        .finish_all_alternatives()
+        .expect("ambiguous input retains complete alternatives")
+        .iter()
+        .map(|tree| subtree_to_sexpr(tree, &grammar, input))
+        .collect();
+
+    insta::assert_snapshot!("glr_forest_ambiguous_alternatives", alternatives.join("\n"));
+}
+
 // ===========================================================================
 // Additional snapshot tests for coverage
 // ===========================================================================
@@ -397,18 +432,34 @@ fn snapshot_error_whitespace_only() {
     insta::assert_snapshot!("error_whitespace_only_sexpr", safe_arith_parse("   "));
 }
 
-// 16. Repetitions grammar — smoke tests (non-deterministic across runs, so no snapshot)
+// 16. Repetitions grammar — regression for the #1062 `unwrap()` panic class
+// (the repeat-aux sentinel's empty text reached the leaf transform).
 #[test]
 fn snapshot_repetitions_single() {
-    let result = adze_example::repetitions::grammar::parse("1");
-    // Result may vary across runs; just verify it parses without panic
-    let _output = format!("{:?}", result);
+    let parsed = adze_example::repetitions::grammar::parse("1")
+        .unwrap_or_else(|errors| panic!("singleton parses: {errors:?}"));
+    let items: Vec<(i32, (usize, usize))> = parsed
+        .numbers
+        .value
+        .iter()
+        .map(|item| (item.value, item.span))
+        .collect();
+    assert_eq!(items, vec![(1, (0, 1))]);
+    assert_eq!(parsed.numbers.span, (0, 1));
 }
 
 #[test]
 fn snapshot_repetitions_list() {
-    let result = adze_example::repetitions::grammar::parse("1, 2");
-    let _output = format!("{:?}", result);
+    let parsed = adze_example::repetitions::grammar::parse("1, 2")
+        .unwrap_or_else(|errors| panic!("pair parses: {errors:?}"));
+    let items: Vec<(i32, (usize, usize))> = parsed
+        .numbers
+        .value
+        .iter()
+        .map(|item| (item.value, item.span))
+        .collect();
+    assert_eq!(items, vec![(1, (0, 1)), (2, (3, 4))]);
+    assert_eq!(parsed.numbers.span, (0, 4));
 }
 
 // 17. Zero value

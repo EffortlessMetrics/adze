@@ -1,0 +1,75 @@
+id = "incremental-document-lifecycle"
+title = "Incremental Document Lifecycle Hardening"
+status = "complete"
+owner = "runtime/incremental"
+created = "2026-05-22"
+closed = "2026-05-22"
+archived = "2026-05-22"
+
+objective = """
+Make the accepted incremental document lifecycle contract more executable
+without changing release claims: prove conservative changed ranges between
+immutable AdzeDocument snapshots, keep incremental parsing Experimental, and
+preserve crates.io install and release/publish blockers.
+"""
+
+handoff = """
+Release and crates.io install work remains blocked on explicit human
+authorization tracked by EffortlessMetrics/adze-swarm#325. This completed goal
+closed the non-release incremental document lifecycle hardening lane in
+adze-swarm.
+"""
+
+end_state = [
+  "adze-swarm remains the operating repo for runtime implementation and proof work.",
+  "public adze remains the release, public-intake, promotion, tag, publish, signing, and Cargo-token surface.",
+  "No release tag, crate publish, signing, Cargo-token, or crates.io install-receipt work happens in this lane.",
+  "AdzeDocument exposes conservative changed ranges between document snapshots.",
+  "Incremental parsing remains Experimental and does not claim reuse, stable changed-range precision, or performance.",
+  "Full-reparse fallback metadata remains explicit when incremental reuse is requested but not used.",
+]
+
+[[work_item]]
+id = "incremental-document-source-of-truth"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0002-api-foundation.md"
+spec = "ADZE-SPEC-0009"
+adr = "ADZE-ADR-0001"
+plan = "plans/incremental-document-lifecycle/implementation-plan.md"
+issues = [325]
+commands = [
+  "cargo run -q -p xtask -- check-active-goal --mode blocking",
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "git diff --check",
+]
+
+[[work_item]]
+id = "document-changed-ranges-canary"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0002-api-foundation.md"
+spec = "ADZE-SPEC-0009"
+adr = "ADZE-ADR-0001"
+plan = "plans/incremental-document-lifecycle/implementation-plan.md"
+blocked_by = ["incremental-document-source-of-truth"]
+prs = [534, 535]
+commands = [
+  "cargo test -p adze --lib --features incremental_glr document::tests::changed_ranges -- --nocapture",
+  "cargo test -p adze --lib --features incremental_glr document::tests::reparse_fallback_metadata_records_full_reparse_fallback -- --exact --nocapture",
+  "./scripts/fmt-workspace.sh --check runtime",
+  "git diff --check",
+]
+
+[[work_item]]
+id = "incremental-document-lifecycle-closeout"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0002-api-foundation.md"
+spec = "ADZE-SPEC-0009"
+adr = "ADZE-ADR-0001"
+plan = "plans/incremental-document-lifecycle/implementation-plan.md"
+blocked_by = ["document-changed-ranges-canary"]
+issues = [325]
+commands = [
+  "cargo run -q -p xtask -- check-active-goal --mode blocking",
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "git diff --check",
+]

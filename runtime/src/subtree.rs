@@ -29,6 +29,22 @@ pub struct ChildEdge {
 
     /// Field ID for this child (u16::MAX means no field)
     pub field_id: u16,
+
+    /// The selected parent reduction determines the display identity.
+    #[cfg(all(feature = "glr", feature = "pure-rust"))]
+    pub(crate) alias: EdgeAlias,
+}
+
+/// Hand-built subtrees lack a reduction. An explicitly unaliased slot
+/// must keep its original symbol even if another rule has an alias.
+#[cfg(all(feature = "glr", feature = "pure-rust"))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum EdgeAlias {
+    Unresolved,
+    Resolved(Option<SymbolId>),
+    // The legacy parser executes in table columns. It sees the language's
+    // public symbol map only when its selected tree becomes a document.
+    Column(SymbolId),
 }
 
 /// Constant representing "no field" for a child edge
@@ -37,15 +53,28 @@ pub const FIELD_NONE: u16 = u16::MAX;
 impl ChildEdge {
     /// Create a new ChildEdge
     pub fn new(subtree: Arc<Subtree>, field_id: u16) -> Self {
-        Self { subtree, field_id }
+        Self {
+            subtree,
+            field_id,
+            #[cfg(all(feature = "glr", feature = "pure-rust"))]
+            alias: EdgeAlias::Unresolved,
+        }
     }
 
     /// Create a ChildEdge without a field
     pub fn new_without_field(subtree: Arc<Subtree>) -> Self {
-        Self {
-            subtree,
-            field_id: FIELD_NONE,
+        Self::new(subtree, FIELD_NONE)
+    }
+
+    pub(crate) fn display_alias(&self) -> Option<SymbolId> {
+        #[cfg(all(feature = "glr", feature = "pure-rust"))]
+        match self.alias {
+            EdgeAlias::Resolved(alias) => alias,
+            EdgeAlias::Column(column) => Some(column),
+            EdgeAlias::Unresolved => None,
         }
+        #[cfg(not(all(feature = "glr", feature = "pure-rust")))]
+        None
     }
 }
 
@@ -74,10 +103,7 @@ impl Subtree {
         // Convert to ChildEdge with no field
         let children_with_fields = children
             .into_iter()
-            .map(|subtree| ChildEdge {
-                subtree,
-                field_id: FIELD_NONE,
-            })
+            .map(ChildEdge::new_without_field)
             .collect::<Vec<_>>();
 
         // Propagate dynamic precedence upward (max of children)
@@ -121,10 +147,7 @@ impl Subtree {
         // Convert to ChildEdge with no field
         let children_with_fields = children
             .into_iter()
-            .map(|subtree| ChildEdge {
-                subtree,
-                field_id: FIELD_NONE,
-            })
+            .map(ChildEdge::new_without_field)
             .collect::<Vec<_>>();
 
         // Take max of explicit precedence and children's precedence
@@ -262,6 +285,32 @@ impl Subtree {
         }
 
         self
+    }
+}
+
+impl Drop for Subtree {
+    fn drop(&mut self) {
+        // Dismantle uniquely-owned descendants iteratively: dropping a
+        // deep Arc chain through the derived field drops recurses one
+        // call frame per level and overflows on deep streaming trees.
+        let mut pending: Vec<Arc<Subtree>> = Vec::new();
+        pending.extend(
+            std::mem::take(&mut self.children)
+                .into_iter()
+                .map(|edge| edge.subtree),
+        );
+        pending.extend(std::mem::take(&mut self.alternatives));
+        while let Some(arc) = pending.pop() {
+            if let Ok(mut subtree) = Arc::try_unwrap(arc) {
+                pending.extend(
+                    std::mem::take(&mut subtree.children)
+                        .into_iter()
+                        .map(|edge| edge.subtree),
+                );
+                pending.extend(std::mem::take(&mut subtree.alternatives));
+                // `subtree` now owns no descendants, so its drop is shallow.
+            }
+        }
     }
 }
 

@@ -421,13 +421,10 @@ fn map_entries_are_sequential() {
     let (g, t) = build_grammar_and_table("seq", 3, 2, 0, 1);
     let code = abi_code(&g, &t);
     let body = extract_public_symbol_map_body(&code).expect("map present");
-    // Each entry should be "N as u16" with N increasing from 0
+    // Require the entire checked literal, in order, starting at zero.
     let entries: Vec<&str> = body.split(',').map(|s| s.trim()).collect();
     for (i, entry) in entries.iter().enumerate() {
-        assert!(
-            entry.contains(&format!("{i}usize")) || entry.contains(&format!("{i} as")),
-            "entry {i} should reference index {i}, got: {entry}"
-        );
+        assert_eq!(entry.trim(), format!("{i}u16"), "public symbol column {i}");
     }
 }
 
@@ -437,10 +434,7 @@ fn map_starts_at_zero() {
     let code = abi_code(&g, &t);
     let body = extract_public_symbol_map_body(&code).expect("map present");
     let first = body.split(',').next().unwrap().trim();
-    assert!(
-        first.contains("0usize") || first.contains("0 as"),
-        "first entry should be 0, got: {first}"
-    );
+    assert_eq!(first, "0u16");
 }
 
 #[test]
@@ -603,17 +597,6 @@ fn abi_builder_map_is_u16_array() {
 }
 
 #[test]
-fn language_gen_map_is_ts_symbol_array() {
-    let (g, t) = build_grammar_and_table("tsym", 1, 1, 0, 1);
-    let code = lang_gen_code(&g, &t);
-    // LanguageGenerator declares it as `& [TSSymbol]`
-    assert!(
-        code.contains("PUBLIC_SYMBOL_MAP : & [TSSymbol]"),
-        "LanguageGenerator map should be typed as &[TSSymbol]"
-    );
-}
-
-#[test]
 fn public_symbol_map_field_present_in_tslanguage() {
     let (g, t) = build_grammar_and_table("field", 1, 1, 0, 1);
     let code = abi_code(&g, &t);
@@ -693,10 +676,7 @@ fn large_grammar_entries_are_valid() {
     let entries: Vec<&str> = body.split(',').collect();
     assert_eq!(entries.len(), t.symbol_count);
     for (i, entry) in entries.iter().enumerate() {
-        assert!(
-            entry.contains(&format!("{i}usize")) || entry.contains(&format!("{i} as")),
-            "entry {i} should be index {i}, got: {entry}"
-        );
+        assert_eq!(entry.trim(), format!("{i}u16"), "public symbol column {i}");
     }
 }
 

@@ -1,0 +1,137 @@
+---
+source: macro/src/lib.rs
+expression: "rustfmt_code(&expand_grammar(parse_quote!\n{\n    #[adze::grammar(\"test\")] mod grammar\n    {\n        #[adze::language] pub enum BoolExpr\n        {\n            #[adze::leaf(text = \"true\", transform = |_| true)] Literal(bool),\n            #[adze::leaf(text = \"false\", transform = |_| false)]\n            LiteralFalse(bool),\n        }\n    }\n})? .to_token_stream().to_string())"
+---
+mod grammar {
+    pub enum BoolExpr {
+        Literal(bool),
+        LiteralFalse(bool),
+    }
+    impl ::adze::Extract<BoolExpr> for BoolExpr {
+        type LeafFn = ();
+        fn extract(
+            node: ::core::option::Option<::adze::__private::extraction::Node<'_>>,
+            source: &[u8],
+            last_idx: usize,
+            leaf_fn: ::core::option::Option<&Self::LeafFn>,
+        ) -> Self {
+            <Self as ::adze::Extract<Self>>::try_extract(node, source, last_idx, leaf_fn)
+                .unwrap_or_else(|error| panic!("{error}"))
+        }
+        fn try_extract(
+            node: ::core::option::Option<::adze::__private::extraction::Node<'_>>,
+            source: &[u8],
+            last_idx: usize,
+            _leaf_fn: ::core::option::Option<&Self::LeafFn>,
+        ) -> ::core::result::Result<Self, ::adze::errors::ParseError> {
+            ::adze::__private::extraction::run::<Self>(node, source, last_idx)
+        }
+        fn __adze_extract<'tree>(
+            stack: &::adze::__private::extraction::Stack<'tree>,
+            node: ::core::option::Option<::adze::__private::extraction::Node<'tree>>,
+            source: &'tree [u8],
+            last_idx: usize,
+            _leaf_fn: ::core::option::Option<&Self::LeafFn>,
+        ) -> impl ::core::future::Future<Output = ::core::result::Result<Self, ::adze::errors::ParseError>>
+        {
+            let constructor = move |__adze_stack| async move {
+                let ::core::option::Option::Some(node) = node else {
+                    return ::core::result::Result::Err(::adze::errors::ParseError {
+                        reason: ::adze::errors::ParseErrorReason::MissingToken(format!(
+                            "Extract called with None node for enum {}",
+                            stringify!(BoolExpr)
+                        )),
+                        start: last_idx,
+                        end: last_idx,
+                        expected: ::std::vec::Vec::new(),
+                    });
+                };
+                let __adze_generated_c = ::core::option_env!("ADZE_C_WRAPPER_V1_74657374")
+                    == ::core::option::Option::Some("1");
+                let (node, __adze_kind, child_count) =
+                    ::adze::__private::extraction::variant_node(node, stringify!(BoolExpr));
+                if __adze_kind == "BoolExpr_Literal" && (!__adze_generated_c || node.is_named()) {
+                    return ::core::result::Result::Ok(BoolExpr::Literal(
+                        <adze::WithLeaf<bool> as ::adze::Extract<_>>::try_extract(
+                            ::core::option::Option::Some(node),
+                            source,
+                            0,
+                            ::core::option::Option::Some(&|_| true),
+                        )?,
+                    ));
+                }
+                if __adze_kind == "BoolExpr_LiteralFalse"
+                    && (!__adze_generated_c || node.is_named())
+                {
+                    return ::core::result::Result::Ok(BoolExpr::LiteralFalse(<adze::WithLeaf<
+                        bool,
+                    > as ::adze::Extract<_>>::try_extract(
+                        ::core::option::Option::Some(node),
+                        source,
+                        0,
+                        ::core::option::Option::Some(&|_| false),
+                    )?));
+                }
+                if child_count == 0 {
+                    if (__adze_generated_c && !node.is_named() && __adze_kind == "true")
+                        || (!__adze_generated_c && __adze_kind == "\"true\"")
+                    {
+                        return ::core::result::Result::Ok(BoolExpr::Literal(<adze::WithLeaf<
+                            bool,
+                        > as ::adze::Extract<_>>::try_extract(
+                            ::core::option::Option::Some(node),
+                            source,
+                            0,
+                            ::core::option::Option::Some(&|_| true),
+                        )?));
+                    }
+                    if (__adze_generated_c && !node.is_named() && __adze_kind == "false")
+                        || (!__adze_generated_c && __adze_kind == "\"false\"")
+                    {
+                        return ::core::result::Result::Ok(BoolExpr::LiteralFalse(
+                            <adze::WithLeaf<bool> as ::adze::Extract<_>>::try_extract(
+                                ::core::option::Option::Some(node),
+                                source,
+                                0,
+                                ::core::option::Option::Some(&|_| false),
+                            )?,
+                        ));
+                    }
+                }
+                ::core::result::Result::Err(::adze::errors::ParseError {
+                    reason: ::adze::errors::ParseErrorReason::UnexpectedToken(format!(
+                        "Could not determine enum variant from tree structure: node kind='{}', child_count={}",
+                        __adze_kind,
+                        node.child_count()
+                    )),
+                    start: node.start_byte(),
+                    end: node.end_byte(),
+                    expected: ::std::vec::Vec::new(),
+                })
+            };
+            stack.construct(node, last_idx, constructor)
+        }
+    }
+    unsafe extern "C" {
+        fn tree_sitter_test() -> ::adze::tree_sitter::Language;
+    }
+    pub fn language() -> ::adze::tree_sitter::Language {
+        unsafe { tree_sitter_test() }
+    }
+    #[doc = r" Parse an input string according to the grammar. Returns either any parsing errors that happened, or a"]
+    #[doc = "[`BoolExpr`]"]
+    #[doc = r" instance containing the parsed structured data."]
+    pub fn parse(
+        input: &str,
+    ) -> ::core::result::Result<BoolExpr, ::std::vec::Vec<::adze::errors::ParseError>> {
+        if ::core::option_env!("ADZE_C_WRAPPER_V1_74657374") == ::core::option::Option::Some("1") {
+            ::adze::__private::parse_generated::<BoolExpr>(
+                input,
+                language,
+                ::core::stringify!(BoolExpr),
+            )
+        } else {
+            ::adze::__private::parse::<BoolExpr>(input, language)
+        }
+    }
+}

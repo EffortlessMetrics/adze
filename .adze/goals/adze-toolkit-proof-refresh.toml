@@ -1,0 +1,89 @@
+id = "adze-toolkit-proof-refresh"
+title = "Adze Toolkit Proof Refresh"
+status = "complete"
+owner = "repo-governance"
+created = "2026-05-29"
+
+objective = """
+Refresh the current non-release proof receipts for adze-swarm/main without
+authorizing release, tag, publish, signing, Cargo-token, or crates.io install
+work. Keep adze-swarm as the development/proof forge and public adze as the
+release/public-intake surface while proving the current state remains
+release-promotable.
+"""
+
+end_state = [
+  "adze-swarm remains the operating repo for non-release proof refresh work.",
+  "public adze remains untouched unless a separate public promotion or release task is explicitly authorized.",
+  "Rust Small Result remains the normalized base gate for PR proof.",
+  "Stable product proof is refreshed from current adze-swarm/main.",
+  "Supported gate proof is refreshed from current adze-swarm/main when local host conditions allow.",
+  "Publishability preflight may be refreshed, but no tag, publish, signing, Cargo-token, or crates.io install receipt is performed.",
+  "No cargo-install, Tree-sitter parity, query parity, incremental performance, GLR generality, or benchmark performance claim is broadened.",
+  "Any refreshed receipt is recorded with its command, result, scope, and claim boundary.",
+]
+
+[[work_item]]
+id = "proof-refresh-source-of-truth"
+status = "complete"
+proposal = ""
+spec = "docs/reference/SPEC_SYSTEM.md"
+adr = "docs/adr/ADZE-ADR-0001-adze-document-one-parse-truth.md"
+plan = ""
+issues = [549]
+prs = [551]
+commands = [
+  "cargo run -q -p xtask -- check-active-goal --mode blocking",
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "git diff --check",
+]
+
+[[work_item]]
+id = "stable-product-proof-refresh"
+status = "complete"
+proposal = ""
+spec = "docs/status/SUPPORT_TIERS.md"
+adr = "docs/adr/ADZE-ADR-0001-adze-document-one-parse-truth.md"
+plan = ""
+issues = [549]
+commands = [
+  "just ci-product-stable",
+]
+
+[[work_item]]
+id = "supported-gate-proof-refresh"
+status = "complete"
+proposal = ""
+spec = "docs/status/SUPPORT_TIERS.md"
+adr = ""
+plan = ""
+issues = [549]
+commands = [
+  "just ci-supported",
+]
+
+[[work_item]]
+id = "publishable-preflight-refresh"
+status = "complete"
+proposal = ""
+spec = "docs/reference/PUBLISH_CHECKLIST.md"
+adr = ""
+plan = ""
+issues = [325, 549]
+commands = [
+  "just check-publishable",
+]
+
+[[work_item]]
+id = "proof-refresh-closeout"
+status = "complete"
+proposal = ""
+spec = "docs/status/ADZE_SWARM_FORGE_AUDIT.md"
+adr = ""
+plan = ""
+issues = [549]
+commands = [
+  "gh pr list --repo EffortlessMetrics/adze-swarm --state open --json number,title,url",
+  "gh pr list --repo EffortlessMetrics/adze --state open --json number,title,url",
+  "git diff --check",
+]

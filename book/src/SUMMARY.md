@@ -19,10 +19,15 @@
 - [Incremental Parsing](guide/incremental-parsing.md)
 - [Query and Pattern Matching](guide/query-patterns.md)
 - [Error Recovery](guide/error-recovery.md)
+- [Troubleshooting](guide/troubleshooting.md)
 - [Golden Tests Maintenance](guide/golden-tests-maintenance.md)
-- [LSP Server Generation](guide/lsp-generation.md)
+- [LSP Generator Prototype](guide/lsp-generation.md)
 - [Performance Optimization](guide/performance.md)
 - [Migration: rust-sitter to Adze](guide/migration.md)
+
+# Cookbook
+
+- [Cookbook](cookbook.md)
 
 # Advanced Topics
 
@@ -35,6 +40,7 @@
 # Reference
 
 - [API Documentation](reference/api.md)
+- [CLI Reference](reference/cli-reference.md)
 - [S-Expression Format](reference/s-expression-format.md)
 - [Grammar Examples](reference/grammar-examples.md)
 - [Language Support](reference/language-support.md)

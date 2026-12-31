@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "reviewed_source_packet": "Candidate #1382 preserves both channel overflow outcomes before failure selection in the #1270 capture backend. Signal guard, legacy-load overlay and signal/process tests are unchanged.",
+  "green_sources": {
+    "cli/src/runner_process.rs": {
+      "blob": "3ee07cc2707793c5e9907b6f65dff82c10a989bf",
+      "sha256": "11a6f9f033c943375c1eff77534ab19bb1e50bf36c3eab8def98303a4dde6ac9"
+    },
+    "cli/tests/runner_linux_signal_contract.rs": {
+      "blob": "cd4e36a7ac903578ccf4a900f6b9c3a52351b3c5",
+      "sha256": "336a994a56dd1fe1c4439e90638e52ac27a29d873e109264cda6cb8e8f98d1fe"
+    },
+    "cli/tests/runner_process_contract.rs": {
+      "blob": "f030b51dcbb242f30f5d28fdea2031b52b6eb4e1",
+      "sha256": "29af1d71fc1ea7dac41bbb467038cea57ddf9502fadd5324f57b512124059f42"
+    }
+  },
+  "red_module": {
+    "blob": "22b487b2f0b9d8e6a215a1a4b71a49b7c6eca48d",
+    "sha256": "0144ce269ea1a5f469bd5df5a025c2153ba2522dd65465964e47e7663e0cc379"
+  },
+  "red_patch_sha256": "e6c5286e516a223eb3507f05c64799b8186c88230c0ec59f3b6ff926d4074077",
+  "green": {
+    "signal": {
+      "passed": [
+        "test_late_dispatched_sigint_relays_after_atomic_close",
+        "test_late_dispatched_sigterm_relays_after_atomic_close",
+        "test_signal_winning_before_close_is_returned_after_cleanup",
+        "test_delayed_callback_is_owned_by_a_subsequent_capture",
+        "test_successful_late_relay_allows_a_new_owner_to_clean_up",
+        "test_restore_poison_refuses_reuse_and_late_callback_exits_once",
+        "test_partial_setup_error_keeps_delayed_cancellation",
+        "test_partial_setup_drop_does_not_discard_delayed_cancellation"
+      ],
+      "ignored": "fixture_signal_controller"
+    },
+    "process": {
+      "passed": [
+        "test_exact_bytes_and_natural_nonzero_status_are_preserved",
+        "test_stdout_limit_accepts_exact_bound_and_rejects_one_more_byte",
+        "test_stderr_limit_accepts_exact_bound_and_rejects_one_more_byte",
+        "test_concurrent_channel_floods_are_bounded_and_reaped",
+        "test_large_concurrent_channels_are_completely_drained",
+        "test_progress_does_not_restart_the_absolute_deadline",
+        "test_closed_pipes_do_not_substitute_for_child_exit",
+        "test_leader_exit_does_not_hide_descendant_held_pipes",
+        "test_success_also_terminates_remaining_owned_group_members",
+        "test_failed_setup_and_spawn_restore_ownership_and_dispositions",
+        "test_group_teardown_leaves_an_unrelated_child_running",
+        "test_cancellation_restores_disposition_before_conventional_relay",
+        "test_real_cli_sigint_cleans_group_and_unwinds_runner_directory",
+        "test_real_cli_sigterm_cleans_group_and_unwinds_runner_directory"
+      ],
+      "ignored": "fixture_controller"
+    },
+    "warden": {
+      "passed": [
+        "runner_warden::receipt_tests::test_read_error_survives_cleanup_timeout",
+        "runner_warden::receipt_tests::test_deadline_reports_unverified_cleanup_separately",
+        "runner_warden::receipt_tests::test_custody_path_only_explicit_warden_selects",
+        "runner_warden::receipt_tests::test_receipt_positive_only_on_natural_eof_clean_exhausted",
+        "runner_warden::receipt_tests::test_receipt_negative_deadline_escapee_and_dirty_exits",
+        "test_warden_preserves_bytes_and_natural_nonzero_status",
+        "test_warden_exhausts_setsid_escapee_after_leader_exit",
+        "test_warden_exhausts_double_forked_daemon_holding_stdout",
+        "test_warden_deadline_is_not_a_natural_success",
+        "test_warden_leaves_unrelated_child_running",
+        "test_warden_leader_does_not_inherit_terminal_fd",
+        "test_terminal_frame_rejects_truncation_bad_checksum_and_wrong_nonce",
+        "test_pid_reuse_stale_identity_does_not_signal_current_occupant",
+        "test_recycled_leader_pgrp_does_not_classify_unrelated_group_members",
+        "test_parent_returns_promptly_when_failed_warden_escapee_holds_stdout",
+        "test_parent_bounded_window_returns_despite_escapee_holding_stdout",
+        "test_parent_returns_promptly_when_clean_exit_warden_escapee_holds_stdout",
+        "test_real_cli_warden_bootstrap_rejects_missing_request_fd",
+        "test_observed_leader_spawn_preserves_os_error_and_source",
+        "test_observed_overflow_retains_raw_prefixes_and_natural_status",
+        "test_observed_deadline_preserves_channels_and_does_not_report_forced_status",
+        "test_observed_request_executes_ordered_environment_removals",
+        "test_post_warden_drain_bounds_wait_for_terminal_eof",
+        "test_observed_request_larger_than_a_pipe_reaches_the_real_bootstrap",
+        "test_spawn_terminal_keeps_unknown_errno_and_refuses_contradictory_status",
+        "test_both_capture_limits_stop_finite_writer_and_reap_descendant",
+        "test_requested_cancellation_before_and_after_launch_preserves_state",
+        "test_drain_deadline_runs_from_leader_reap_while_warden_is_alive",
+        "test_observed_limit_survives_helper_cleanup_timeout",
+        "test_observed_deadline_survives_helper_cleanup_timeout",
+        "test_observed_limit_survives_unsuccessful_warden_exit_after_stop"
+      ],
+      "ignored": null
+    }
+  },
+  "lock_authority": "Exact actual checked commit G, read from its Git blob and verified byte-identical before/after; not the historical source packet lock."
+}

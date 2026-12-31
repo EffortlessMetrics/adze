@@ -1,4 +1,4 @@
-//! `xtask ci plan` — testable, policy-driven CI planner.
+//! `cargo xtask ci-plan` — static, policy-driven CI planner.
 //!
 //! Reads:
 //! - `policy/ci-lane-whitelist.toml` (lane registry, base_lem, runner_multipliers)
@@ -8,9 +8,8 @@
 //! `target/ci/ci-plan.json` and (if `$GITHUB_STEP_SUMMARY` is set or
 //! `--github-summary <PATH>` is passed) a Markdown summary.
 //!
-//! Intentionally dependency-light: no network, no cargo metadata invocation
-//! today. Cargo-graph closure is a follow-up extension once we have actuals
-//! to validate the simpler model.
+//! Uses committed paths and labels. Neither planner computes transitive
+//! crate impact from Cargo metadata.
 
 use anyhow::{Context, Result};
 use globset::{Glob, GlobSetBuilder};
@@ -132,10 +131,6 @@ const FRONTDOOR_DEFAULTS: &[&str] = &[
 /// canonical Rust planner emits `changed.areas` with the same vocabulary.
 const AREAS: &[(&str, &[&str])] = &[
     (
-        "docs",
-        &["docs/", "book/", ".adze/goals/", "README", "CHANGELOG"],
-    ),
-    (
         "workflow",
         &[
             ".github/workflows/",
@@ -192,20 +187,47 @@ const AREAS: &[(&str, &[&str])] = &[
     ),
 ];
 
+fn is_documentation(path: &str) -> bool {
+    path.ends_with(".md")
+        || matches!(
+            path,
+            "README"
+                | "README.txt"
+                | "README.rst"
+                | "CHANGELOG"
+                | "CHANGELOG.txt"
+                | "CHANGELOG.rst"
+        )
+        || ((path.starts_with("docs/") || path.starts_with("book/"))
+            && [".txt", ".rst", ".html"]
+                .iter()
+                .any(|ext| path.ends_with(ext)))
+        || (path.starts_with(".adze/goals/") && path.ends_with(".toml"))
+}
+
 fn classify_areas(files: &[String]) -> Vec<String> {
     let mut hits: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for f in files {
-        // Suffix-based docs match (any *.md or README/CHANGELOG anywhere).
-        if f.ends_with(".md") || f.contains("README") || f.contains("CHANGELOG") {
+        let mut matched = is_documentation(f);
+        if matched {
             hits.insert("docs".to_string());
         }
+        // Match the fallback's PERFORMANCE marker for docs_only. Risk
+        // packs are selected independently from the policy file.
+        if f.contains("PERFORMANCE") {
+            hits.insert("performance".to_string());
+            matched = true;
+        }
         for (area, patterns) in AREAS {
-            for p in *patterns {
-                if f.starts_with(p) || f == *p {
-                    hits.insert((*area).to_string());
-                    break;
-                }
+            if patterns.iter().any(|p| f.starts_with(p)) {
+                hits.insert((*area).to_string());
+                matched = true;
             }
+        }
+        // The workflow selects docs_only from the union. Every path must
+        // contribute, even when no risk area describes it.
+        if !matched {
+            hits.insert("other".to_string());
         }
     }
     hits.into_iter().collect()
@@ -235,13 +257,11 @@ pub fn run(args: PlanArgs) -> Result<()> {
     let lane_by_id: BTreeMap<&str, &Lane> =
         whitelist.lanes.iter().map(|l| (l.id.as_str(), l)).collect();
 
-    let base = resolve_base(&args)?;
-    let head = args.head.clone().unwrap_or_else(|| "HEAD".to_string());
-    let files = changed_files(&args.workspace_root, &base, &head);
+    let (base, head, files) = changed_files(&args)?;
 
     let mut warnings: Vec<String> = Vec::new();
 
-    let packs = select_packs(&risk_packs_file.risk_pack, &files, &args.labels);
+    let packs = select_packs(&risk_packs_file.risk_pack, &files, &args.labels)?;
     let lanes = select_lanes(
         &lane_by_id,
         &whitelist.runner_multipliers,
@@ -273,7 +293,7 @@ pub fn run(args: PlanArgs) -> Result<()> {
         _ => {}
     }
 
-    let mut plan = Plan {
+    let plan = Plan {
         schema_version: 1,
         repo: "adze",
         posture: "rust",
@@ -296,7 +316,7 @@ pub fn run(args: PlanArgs) -> Result<()> {
         },
         warnings,
         notes: vec![
-            "Static plan. Routing PRs (10–14) are not yet wired in.".to_string(),
+            "Static forecast from committed paths and labels.".to_string(),
             "Lane LEM values come from policy/ci-lane-whitelist.toml.".to_string(),
         ],
     };
@@ -331,52 +351,86 @@ pub fn run(args: PlanArgs) -> Result<()> {
             plan.budget.estimated_lem
         );
     }
-    // Suppress unused after fields move into plan.
-    let _ = &mut plan;
     Ok(())
 }
 
-fn resolve_base(args: &PlanArgs) -> Result<String> {
-    if let Some(b) = &args.base
-        && !b.is_empty()
-    {
-        return Ok(b.clone());
-    }
+fn git(root: &Path, command: &str, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
-        .args(["merge-base", "origin/main", "HEAD"])
-        .current_dir(&args.workspace_root)
-        .output();
-    match out {
-        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
-        _ => Ok(String::new()),
-    }
+        .arg(command)
+        .args(args)
+        .current_dir(root)
+        .output()
+        .with_context(|| format!("running git {command}"))?;
+    anyhow::ensure!(
+        out.status.success(),
+        "git {command} failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    String::from_utf8(out.stdout).with_context(|| format!("git {command} returned non-UTF-8 data"))
 }
 
-fn changed_files(root: &Path, base: &str, head: &str) -> Vec<String> {
-    if base.is_empty() || head.is_empty() {
-        return Vec::new();
-    }
-    let out = Command::new("git")
-        .args(["diff", "--name-only", &format!("{base}...{head}")])
-        .current_dir(root)
-        .output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-        _ => Vec::new(),
-    }
+fn commit(root: &Path, role: &str, reference: &str) -> Result<String> {
+    let revision = format!("{reference}^{{commit}}");
+    let id = git(
+        root,
+        "rev-parse",
+        &["--verify", "--end-of-options", &revision],
+    )
+    .with_context(|| format!("resolving {role} {reference:?} to a commit"))?;
+    Ok(id.trim().to_owned())
+}
+
+fn changed_files(args: &PlanArgs) -> Result<(String, String, Vec<String>)> {
+    let root = &args.workspace_root;
+    let head = commit(root, "head", args.head.as_deref().unwrap_or("HEAD"))?;
+    let base = commit(root, "base", args.base.as_deref().unwrap_or("origin/main"))?;
+    // Preserve base...head semantics even when HEAD is a different checkout.
+    let ancestor = git(root, "merge-base", &[&base, &head])
+        .with_context(|| format!("finding a common ancestor of {base} and {head}"))?;
+    let ancestor = ancestor.trim();
+    // A rename affects both areas. Keep the deletion and addition, and
+    // delimit paths with NUL so whitespace and Unicode survive unchanged.
+    let paths = git(
+        root,
+        "diff",
+        &[
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+            ancestor,
+            &head,
+            "--",
+        ],
+    )?;
+    let files = paths.split_terminator('\0').map(str::to_owned).collect();
+    let base = if args.base.is_some() {
+        base
+    } else {
+        ancestor.to_owned()
+    };
+    Ok((base, head, files))
 }
 
 fn select_packs(
     packs: &BTreeMap<String, RiskPack>,
     files: &[String],
     labels: &[String],
-) -> Vec<String> {
+) -> Result<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     for (name, pack) in packs {
+        // Build the globs first so a bad one fails whatever the labels select.
+        let mut globs = GlobSetBuilder::new();
+        for pattern in &pack.paths {
+            let glob = Glob::new(pattern)
+                .with_context(|| format!("risk pack `{name}` has an invalid path glob"))?;
+            globs.add(glob);
+        }
+        let globs = globs
+            .build()
+            .with_context(|| format!("building path globs for risk pack `{name}`"))?;
+
         if pack
             .labels
             .iter()
@@ -386,17 +440,7 @@ fn select_packs(
             continue;
         }
 
-        let mut gsb = GlobSetBuilder::new();
-        for p in &pack.paths {
-            if let Ok(g) = Glob::new(p) {
-                gsb.add(g);
-            }
-        }
-        let matched = match gsb.build() {
-            Ok(set) => files.iter().any(|f| set.is_match(f)),
-            Err(_) => false,
-        };
-        if matched {
+        if files.iter().any(|f| globs.is_match(f)) {
             out.push(name.clone());
             continue;
         }
@@ -409,7 +453,7 @@ fn select_packs(
             out.push(name.clone());
         }
     }
-    out
+    Ok(out)
 }
 
 fn select_lanes(
@@ -422,11 +466,15 @@ fn select_lanes(
 ) -> Vec<SelectedLane> {
     let mut chosen: BTreeMap<String, SelectedLane> = BTreeMap::new();
 
-    let add = |id: &str, reason: String, chosen: &mut BTreeMap<String, SelectedLane>| {
+    let add = |id: &str,
+               reason: String,
+               chosen: &mut BTreeMap<String, SelectedLane>,
+               warnings: &mut Vec<String>| {
         if chosen.contains_key(id) {
             return;
         }
         let Some(lane) = lane_by_id.get(id) else {
+            warnings.push(format!("lane `{id}` is not in the whitelist; skipping"));
             return;
         };
         let lem = scaled_lem(lane, runner_multipliers);
@@ -448,13 +496,18 @@ fn select_lanes(
             ));
             continue;
         }
-        add(id, "frontdoor default".to_string(), &mut chosen);
+        add(id, "frontdoor default".to_string(), &mut chosen, warnings);
     }
 
     for pack_name in selected_packs {
         if let Some(pack) = packs.get(pack_name) {
             for lane in &pack.lanes {
-                add(lane, format!("risk pack: {pack_name}"), &mut chosen);
+                add(
+                    lane,
+                    format!("risk pack: {pack_name}"),
+                    &mut chosen,
+                    warnings,
+                );
             }
             if labels.iter().any(|l| l == "full-ci") {
                 for lane in &pack.deep_lanes {
@@ -462,6 +515,7 @@ fn select_lanes(
                         lane,
                         format!("risk pack: {pack_name} (full-ci)"),
                         &mut chosen,
+                        warnings,
                     );
                 }
             }
@@ -471,33 +525,36 @@ fn select_lanes(
     for label in labels {
         match label.as_str() {
             "full-ci" => {
-                add("pure-rust-os-matrix", "label: full-ci".into(), &mut chosen);
-                add("fuzz-pr", "label: full-ci".into(), &mut chosen);
-                add("benchmarks-pr", "label: full-ci".into(), &mut chosen);
+                add(
+                    "pure-rust-os-matrix",
+                    "label: full-ci".into(),
+                    &mut chosen,
+                    warnings,
+                );
             }
             "platform-matrix" => {
                 add(
                     "pure-rust-os-matrix",
                     "label: platform-matrix".into(),
                     &mut chosen,
+                    warnings,
                 );
-            }
-            "fuzz" => {
-                add("fuzz-pr", "label: fuzz".into(), &mut chosen);
-            }
-            "ci:perf" => {
-                add(
-                    "performance-regression",
-                    "label: ci:perf".into(),
-                    &mut chosen,
-                );
-                add("benchmarks-pr", "label: ci:perf".into(), &mut chosen);
             }
             "ci:golden" => {
-                add("golden-tests", "label: ci:golden".into(), &mut chosen);
+                add(
+                    "golden-tests",
+                    "label: ci:golden".into(),
+                    &mut chosen,
+                    warnings,
+                );
             }
             "ci:microcrate" => {
-                add("microcrate-ci", "label: ci:microcrate".into(), &mut chosen);
+                add(
+                    "microcrate-ci",
+                    "label: ci:microcrate".into(),
+                    &mut chosen,
+                    warnings,
+                );
             }
             _ => {}
         }
@@ -638,15 +695,26 @@ mod tests {
     fn docs_only_diff_picks_no_packs() {
         let (_, rp) = load_real_data();
         let files = vec!["docs/ci/ripr.md".to_string(), "README.md".to_string()];
-        let packs = select_packs(&rp.risk_pack, &files, &[]);
+        let packs = select_packs(&rp.risk_pack, &files, &[]).unwrap();
         assert!(packs.is_empty(), "got packs: {packs:?}");
+    }
+
+    #[test]
+    fn invalid_path_glob_names_its_pack() {
+        let (_, mut rp) = load_real_data();
+        let pack = rp.risk_pack.get_mut("glr_core").unwrap();
+        pack.paths.push("glr-core/[".to_string());
+        // Selecting the pack by label must not hide the bad glob.
+        let labels = pack.labels.clone();
+        let error = select_packs(&rp.risk_pack, &[], &labels).unwrap_err();
+        assert!(format!("{error:#}").contains("glr_core"), "{error:#}");
     }
 
     #[test]
     fn glr_change_picks_glr_pack() {
         let (_, rp) = load_real_data();
         let files = vec!["glr-core/src/lib.rs".to_string()];
-        let packs = select_packs(&rp.risk_pack, &files, &[]);
+        let packs = select_packs(&rp.risk_pack, &files, &[]).unwrap();
         assert!(packs.contains(&"glr_core".to_string()), "got: {packs:?}");
     }
 
@@ -668,7 +736,10 @@ mod tests {
         );
         let ids: BTreeSet<String> = lanes.iter().map(|l| l.id.clone()).collect();
         assert!(ids.contains("pure-rust-os-matrix"));
-        assert!(ids.contains("fuzz-pr"));
+        assert!(
+            warnings.is_empty(),
+            "full-ci must only select whitelisted lanes, got warnings: {warnings:?}"
+        );
     }
 
     #[test]
@@ -681,7 +752,7 @@ mod tests {
     #[test]
     fn classify_areas_treats_goal_manifests_as_docs() {
         let files = vec![
-            ".adze/goals/active.toml".to_string(),
+            ".adze/goals/adze-0.10-core-product-completion.toml".to_string(),
             ".adze/goals/archive/2026-05-16-0.9-contract-convergence.toml".to_string(),
         ];
         let areas = classify_areas(&files);

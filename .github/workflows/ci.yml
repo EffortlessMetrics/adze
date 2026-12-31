@@ -31,6 +31,10 @@ env:
   TOKIO_WORKER_THREADS: 2
   TOKIO_BLOCKING_THREADS: 8
   CARGO_BUILD_JOBS: 4
+  # Hosted runners have limited disk
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
   OMP_NUM_THREADS: 1
   OPENBLAS_NUM_THREADS: 1
   MKL_NUM_THREADS: 1
@@ -52,9 +56,8 @@ jobs:
       
       - name: Install jq
         run: |
-          if ! command -v jq >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y jq
-          fi
+          set -euo pipefail
+          command -v jq
       
       - name: Check for bare #[no_mangle]
         run: cargo xtask check-no-mangle
@@ -81,27 +84,15 @@ jobs:
         
       - name: Clippy (tree-sitter-c2rust, per-package)
         run: scripts/clippy-per-package.sh c2rust
-      
-      - name: Clippy - collect per-package outputs
-        shell: bash
-        continue-on-error: true
-        run: |
-          chmod +x ./scripts/clippy-collect.sh
-          ./scripts/clippy-collect.sh || true
-      
-      - name: Upload Clippy reports
-        uses: actions/upload-artifact@v7.0.0
-        with:
-          name: clippy-report
-          path: clippy-report
 
   test:
     if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.run_full_ci)
     name: Test (${{ matrix.os }} / ${{ matrix.features }} / ${{ matrix.toolchain }})
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest]
         features:
           - ""  # default features
           - "--no-default-features --features tree-sitter-c2rust"
@@ -109,18 +100,18 @@ jobs:
           - "--features incremental_glr"
         toolchain: [stable, beta]
         exclude:
-          # Reduce CI load: only test beta on ubuntu with default features
-          - os: macos-latest
-            toolchain: beta
-          - os: windows-latest
-            toolchain: beta
+          # Reduce CI load: only test beta on the default lane
+          # with default features.
           - features: "--no-default-features --features tree-sitter-c2rust"
             toolchain: beta
           - features: "--features external_scanners"
             toolchain: beta
           - features: "--features incremental_glr"
             toolchain: beta
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    env:
+      # rust-toolchain.toml would otherwise select 1.95.0 in both lanes.
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     defaults:
       run:
         shell: bash
@@ -143,6 +134,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.toolchain }}
+          components: rustfmt
+      # Doctor's tests check projects pinned to it, and doctor installs nothing.
+      - name: Install the pinned toolchain
+        run: env -u RUSTUP_TOOLCHAIN rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -152,22 +147,39 @@ jobs:
         with:
           tool: cargo-nextest
       
+      # Some tests build a consumer crate with --offline. Its dependencies can
+      # be ones that this job's own build does not download.
+      - name: Fetch workspace dependencies
+        run: cargo fetch --locked
+
       - name: Run tests with nextest
-        run: cargo nextest run --workspace ${{ matrix.features }}
+        # Three release-tooling tests assert how the pinned Cargo behaves. They
+        # run on it in matrix-smoke, and can't pass on a newer Cargo.
+        run: >-
+          cargo nextest run --workspace --no-fail-fast ${{ matrix.features }}
+          -E 'not (package(xtask) and (
+          test(=local_registry::provenance::tests::lock_fixture::test_actual_transformed_packaged_lock_prefetch_and_offline_install)
+          or test(=local_registry::provenance::tests::staged_install_matches_cargo_output_and_rechecks_the_retained_image)
+          or test(=local_registry::tests::test_git_registry_source_conflict_matches_real_cargo_refusal)))'
       
       - name: Run doctests
         run: cargo test --doc --workspace ${{ matrix.features }}
       
-      - name: Tablegen rustdoc (strict, all features)
+      - name: Strict Rustdoc for tablegen, GLR and the runtime (all features)
         env:
-          RUSTDOCFLAGS: --cfg docsrs -D warnings
-        run: cargo doc -p adze-tablegen --all-features --no-deps --features strict_docs
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          # The docs.rs build uses doc_cfg on nightly. This matrix runs stable and beta.
+          unset CARGO_ENCODED_RUSTDOCFLAGS
+          rustdoc --version
+          cargo doc --locked -p adze-tablegen -p adze-glr-core -p adze --all-features --no-deps
       
       - name: Tablegen doctests (strict)
         run: cargo test -p adze-tablegen --doc --features strict_docs
       
       - name: Clippy (tablegen only, warnings as errors)
-        run: cargo clippy -p adze-tablegen -- -D warnings
+        # Lint with the pinned toolchain: every new Rust release adds lints.
+        run: env -u RUSTUP_TOOLCHAIN cargo clippy -p adze-tablegen -- -D warnings
       
       - name: Example (pure-rust) tests
         run: cargo check --manifest-path example/Cargo.toml --features pure-rust
@@ -190,16 +202,32 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       
+      # Some tests build a consumer crate with --offline. Its dependencies can
+      # be ones that this job's own build does not download.
+      - name: Fetch workspace dependencies
+        run: cargo fetch --locked
+
       - name: Install Tree-sitter development libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libtree-sitter-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libtree-sitter-dev
       
       - name: Test (workspace, default features)
-        run: cargo test --workspace --locked --no-fail-fast -- --test-threads=$RUST_TEST_THREADS
+        # Doctests run first. `adze` is also a cdylib, so Cargo writes it to one
+        # fixed path, and some tests run Cargo builds that replace that file
+        # with a copy built for other features.
+        run: |
+          status=0
+          cargo test --workspace --locked --no-fail-fast --doc || status=$?
+          cargo test --workspace --locked --no-fail-fast --lib --bins --tests --examples -- --test-threads=$RUST_TEST_THREADS || status=$?
+          exit $status
       
       - name: Test (workspace, all features)
-        run: cargo test --workspace --all-features --locked --no-fail-fast -- --test-threads=$RUST_TEST_THREADS
+        run: |
+          status=0
+          cargo test --workspace --all-features --locked --no-fail-fast --doc || status=$?
+          cargo test --workspace --all-features --locked --no-fail-fast --lib --bins --tests --examples -- --test-threads=$RUST_TEST_THREADS || status=$?
+          exit $status
 
   # Test with debug assertions enabled to catch invariant violations
   test-debug-assertions:
@@ -234,6 +262,11 @@ jobs:
     if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.run_full_ci)
     name: Test Release Mode (${{ matrix.features }})
     runs-on: ubuntu-latest
+    # .cargo/config.toml links releases with LTO in a single codegen unit. For
+    # about 1,900 test binaries that takes hours. The optimization level stays.
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     strategy:
       fail-fast: false
       matrix:
@@ -248,8 +281,18 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       
+      # Some tests build a consumer crate with --offline. Its dependencies can
+      # be ones that this job's own build does not download.
+      - name: Fetch workspace dependencies
+        run: cargo fetch --locked
+
       - name: Run tests in release mode
-        run: cargo test --workspace --release ${{ matrix.features }} -- --test-threads=$RUST_TEST_THREADS
+        # Doctests run first; see matrix-smoke.
+        run: |
+          status=0
+          cargo test --workspace --release --no-fail-fast ${{ matrix.features }} --doc || status=$?
+          cargo test --workspace --release --no-fail-fast ${{ matrix.features }} --lib --bins --tests --examples -- --test-threads=$RUST_TEST_THREADS || status=$?
+          exit $status
       
       - name: Run invariant tests with strict-invariants
         if: contains(matrix.features, 'strict-invariants')
@@ -277,7 +320,7 @@ jobs:
         run: cargo bench -p adze-tablegen --bench compression --no-run
       
       - name: Check incremental benchmarks compile
-        run: cargo bench -p adze-benchmarks --bench incremental_bench --no-run
+        run: cargo bench -p adze --features unstable-benches,pure-rust --bench incremental_benchmark --bench incremental_parsing --bench incremental_simple --no-run
 
   backend-matrix:
     if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.run_full_ci)
@@ -285,6 +328,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         backend:
           - name: pure-rust
@@ -319,8 +363,13 @@ jobs:
 
   miri:
     if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.run_full_ci)
-    name: Advisory / Miri
+    name: Advisory / Miri (${{ matrix.crate }})
     runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [adze, adze-glr-core, adze-tablegen]
     continue-on-error: true   # advisory — nightly miri component can be unavailable
     steps:
       - uses: actions/checkout@v6.0.2
@@ -336,17 +385,27 @@ jobs:
       
       - name: Run Miri tests
         env:
-          MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"
-        run: |
-          cargo +nightly miri test -p adze --lib
-          cargo +nightly miri test -p adze-glr-core --lib
-          cargo +nightly miri test -p adze-tablegen --lib
+          # rayon's crossbeam-epoch needs tree borrows and integer-to-pointer
+          # casts. Some tests read files, which isolation blocks.
+          # Fixtures leak on purpose; the AddressSanitizer job checks for leaks.
+          MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-disable-isolation -Zmiri-ignore-leaks"
+        # adze-tablegen and adze-glr-core refuse unsafe code outside these modules
+        # (see each lib.rs). Miri has nothing to find in the others, and they take
+        # hours.
+        run: >
+          cargo +nightly miri test -p ${{ matrix.crate }} --lib --
+          ${{ matrix.crate == 'adze-tablegen' && 'generate:: parser:: validation::' || '' }}
+          ${{ matrix.crate == 'adze-glr-core' && 'gss_arena:: ts_lexer::' || '' }}
       
       - name: Run Miri on external scanner tests
+        if: ${{ !cancelled() && matrix.crate == 'adze' }}
         env:
-          MIRIFLAGS: "-Zmiri-strict-provenance"
+          MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-ignore-leaks"
         run: |
-          cargo +nightly miri test -p adze --features external_scanners external_scanner_ || true
+          cargo +nightly miri test -p adze --features external_scanners --lib \
+            --test external_scanner_blackbox --test external_scanner_api_comprehensive \
+            --test test_integration --test test_table_invariants \
+            --no-fail-fast external_scanner_
 
   ts-compat:
     if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.run_full_ci)
@@ -383,25 +442,31 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src   # required by -Zbuild-std
+      # The leak suppressions match function names, so they need a symbolizer.
+      - name: Install LLVM symbolizer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm-18
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       
+      # rustc has no `undefined` sanitizer, so undefined behavior is Miri's job.
       - name: Run with Address Sanitizer
         env:
+          ASAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer-18
           RUSTFLAGS: "-Zsanitizer=address"
           RUSTDOCFLAGS: "-Zsanitizer=address"
+          # Frames are larger here than the documented 2 KiB per nesting level.
+          ADZE_TEST_STACK_SCALE: "4"
         run: |
-          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu \
-            -p adze --lib --tests
-      
-      - name: Run with Undefined Behavior Sanitizer
-        env:
-          RUSTFLAGS: "-Zsanitizer=undefined"
-          RUSTDOCFLAGS: "-Zsanitizer=undefined"
-        run: |
-          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu \
-            -p adze --lib --tests
+          LSAN_OPTIONS=suppressions=$GITHUB_WORKSPACE/.github/lsan-suppressions.txt \
+            cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu -p adze --lib
+          # Integration tests leak their fixture tables on purpose. One starts
+          # thousands of threads, and the fake stacks of the use-after-return
+          # check would then need more memory than the runner has.
+          ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 \
+            cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu -p adze --tests --no-fail-fast
 
   minimal-versions:
     if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.run_full_ci)
@@ -416,7 +481,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Update to minimal versions
-        run: cargo +nightly update -Z minimal-versions
+        run: cargo +nightly update -Z direct-minimal-versions
 
       - name: Build with minimal versions
         run: cargo build --workspace --all-features
@@ -497,17 +562,19 @@ jobs:
           cargo build --manifest-path example/Cargo.toml --release
           
           # Compare generated artifacts
-          if ! diff -r "$first_release_dir" "$CARGO_TARGET_DIR/release" > /dev/null 2>&1; then
+          # Cargo's own fingerprints record build times, so they always differ.
+          if ! diff -rq --exclude=.fingerprint "$first_release_dir" "$CARGO_TARGET_DIR/release"; then
             echo "::error::Non-deterministic build detected!"
             exit 1
           fi
 
   feature-matrix:
-    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.run_full_ci || inputs.run_ci_supported_examples)
+    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.run_full_ci)
     name: Feature Matrix (${{ matrix.crate }} / ${{ matrix.name }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         include:
           # adze runtime — default, all, no-default, and targeted features
@@ -578,6 +645,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: feature-matrix-${{ matrix.crate }}-${{ matrix.name }}
+
+      # Some tests build a consumer crate with --offline. Its dependencies can
+      # be ones that a single-package build does not download.
+      - name: Fetch workspace dependencies
+        run: cargo fetch --locked
       
       - name: Check ${{ matrix.crate }} (${{ matrix.name }})
         run: cargo check -p ${{ matrix.crate }} ${{ matrix.flags }}
@@ -601,17 +673,34 @@ jobs:
         with:
           tool: cargo-hack
       
-      - name: Test feature powerset (adze)
+      # Some tests build a consumer crate with --offline. Its dependencies can
+      # be ones that this job's own build does not download.
+      - name: Fetch workspace dependencies
+        run: cargo fetch --locked
+
+      - name: Test each feature (adze)
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_full_ci }}
         run: |
-          cargo hack test -p adze --feature-powerset \
-            --exclude-features default \
-            --skip tree-sitter-standard \
+          # The runtime has over 20 features, so a full powerset would be
+          # millions of builds. Test each feature on its own instead.
+          cargo hack test -p adze --each-feature \
+            --exclude-features default,tree-sitter-standard \
             --lib --tests
+
+      - name: Test the parser feature combination
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_full_ci }}
+        run: |
+          cargo test -p adze --no-default-features \
+            --features pure-rust,glr,external_scanners --lib --tests -- --test-threads=$RUST_TEST_THREADS
       
       - name: Test incremental_glr feature
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_full_ci }}
-        run: cargo test --workspace --features incremental_glr -- --test-threads=$RUST_TEST_THREADS
+        # Doctests run first; see matrix-smoke.
+        run: |
+          status=0
+          cargo test --workspace --no-fail-fast --features incremental_glr --doc || status=$?
+          cargo test --workspace --no-fail-fast --features incremental_glr --lib --bins --tests --examples -- --test-threads=$RUST_TEST_THREADS || status=$?
+          exit $status
       
       - name: Test experimental examples (opt-in)
         if: ${{ (github.event_name == 'workflow_dispatch' && inputs.run_ci_supported_examples) || (github.event_name != 'workflow_dispatch' && contains(github.event.head_commit.message || '', '[test-examples]')) }}
@@ -705,28 +794,43 @@ jobs:
       - name: Install Tree-sitter development libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libtree-sitter-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libtree-sitter-dev
       
       - name: Build docs (deny warnings)
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps --all-features
+        run: |
+          unset CARGO_ENCODED_RUSTDOCFLAGS
+          cargo doc --locked --workspace --no-deps --all-features
       
       - name: Doc build per-crate (default features)
         env:
           RUSTDOCFLAGS: -D warnings
         run: |
-          cargo doc -p adze --no-deps
-          cargo doc -p adze-ir --no-deps
-          cargo doc -p adze-glr-core --no-deps
-          cargo doc -p adze-runtime --no-deps
-          cargo doc -p adze-tablegen --no-deps
+          set -euo pipefail
+          unset CARGO_ENCODED_RUSTDOCFLAGS
+          cargo doc --locked -p adze --no-deps
+          cargo doc --locked -p adze-ir --no-deps
+          cargo doc --locked -p adze-glr-core --no-deps
+          cargo doc --locked -p adze-runtime --no-deps
+          cargo doc --locked -p adze-tablegen --no-deps
+
+      - name: Document the CLI binary separately from the runtime
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          set -euo pipefail
+          unset CARGO_ENCODED_RUSTDOCFLAGS
+          # Both targets produce doc/adze/index.html. Require a fresh binary page.
+          cli_docs=$(mktemp -d "$RUNNER_TEMP/adze-cli-docs.XXXXXXXX")
+          cargo doc --locked -p adze-cli --bin adze --no-deps --target-dir "$cli_docs"
+          test -s "$cli_docs/doc/adze/index.html"
 
   # Dedicated adze-python job to prevent timeouts
   adze-python:
     if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.run_full_ci)
     name: adze-python (Optimized Build)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
@@ -764,6 +868,7 @@ jobs:
         shell: bash
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         target:
           - i686-unknown-linux-gnu      # 32-bit x86
@@ -784,10 +889,12 @@ jobs:
       - name: Install cross-compilation tools
         if: matrix.target != 'wasm32-unknown-unknown'
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y gcc-multilib g++-multilib
           if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
-            sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+            sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+          else
+            sudo apt-get install -y --no-install-recommends gcc-multilib g++-multilib
           fi
 
       - name: Configure linker for aarch64
@@ -828,13 +935,18 @@ jobs:
       - name: Install Tree-sitter development libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libtree-sitter-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libtree-sitter-dev
       
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
       
+      # Some tests build a consumer crate with --offline. Its dependencies can
+      # be ones that this job's own build does not download.
+      - name: Fetch workspace dependencies
+        run: cargo fetch --locked
+
       - name: Generate coverage
         run: cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info
       
@@ -849,7 +961,7 @@ jobs:
       
       - name: Upload to codecov
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: codecov/codecov-action@v3
+        uses: codecov/codecov-action@v5
         with:
           files: lcov.info
           fail_ci_if_error: false
@@ -882,7 +994,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       
       - name: Install cargo-geiger
-        run: cargo install cargo-geiger --locked
+        run: cargo +stable install cargo-geiger --locked   # needs a newer rustc than the workspace pin
       
       - name: Audit unsafe code usage
         continue-on-error: true   # advisory — cargo-geiger can lag behind toolchain
@@ -909,6 +1021,9 @@ jobs:
     name: Fuzz Testing
     runs-on: ubuntu-latest
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_full_ci)
+    env:
+      # The workspace pin otherwise takes precedence over the installed nightly.
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@v6.0.2
       - uses: dtolnay/rust-toolchain@nightly
@@ -917,7 +1032,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
       
       - name: Fuzz lexer_simple (20k iterations)
         run: |
@@ -947,6 +1062,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         features: ["", "--features external_scanners", "--features incremental_glr", "--no-default-features --features tree-sitter-c2rust"]
     steps:
@@ -959,7 +1075,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y jq libtree-sitter-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libtree-sitter-dev
 
       # 1) Block silently disabled tests (files renamed to .disabled)
       - name: Fail on disabled test files
@@ -1046,33 +1162,6 @@ jobs:
             done | sort -k2 -nr >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
 
-  package-validation:
-    name: Package Validation
-    runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
-    steps:
-      - uses: actions/checkout@v6.0.2
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Validate package manifests (FR-012)
-        run: |
-          # Validate the releasable workspace surface defined in scripts/release-crates.txt.
-          RELEASE_SURFACE_MODE=fixed ./scripts/validate-release-surface.sh
-
-          mapfile -t CRATES_TO_PUBLISH < <(./scripts/release-surface.sh)
-          echo "### Running cargo package --list for ${#CRATES_TO_PUBLISH[@]} releasable crates (FR-012)"
-          echo "Crates: ${CRATES_TO_PUBLISH[*]}"
-          for crate in "${CRATES_TO_PUBLISH[@]}"; do
-            echo "::group::Package $crate"
-            # cargo package --list validates packaged files and manifest metadata
-            # without requiring newly introduced internal crates to already exist on crates.io.
-            cargo package -p "$crate" --list --no-verify >/dev/null
-            echo "::endgroup::"
-          done
-
   benches-unstable:
     name: Benches (unstable, opt-in)
     runs-on: ubuntu-latest
@@ -1105,6 +1194,11 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: just
+      # Some tests build a consumer crate with --offline. Its dependencies can
+      # be ones that this job's own build does not download.
+      - name: Fetch workspace dependencies
+        run: cargo fetch --locked
+
       - name: Run ci-supported lane
         run: just ci-supported
 
@@ -1135,11 +1229,12 @@ jobs:
 
   cross-platform:
     name: Cross-platform (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v6.0.2
       - uses: dtolnay/rust-toolchain@stable

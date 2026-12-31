@@ -6,6 +6,7 @@
 
 use crate::abi::*;
 use crate::compress::CompressedTables;
+use crate::conflict_abi::{abi_leaf_actions, encode_leaf_action};
 use adze_glr_core::ParseTable;
 use adze_ir::Grammar;
 use serde::{Deserialize, Serialize};
@@ -60,7 +61,7 @@ fn build_serializable_language(
 
     SerializableLanguage {
         version: TREE_SITTER_LANGUAGE_VERSION,
-        symbol_count: calculate_symbol_count(grammar) as u32,
+        symbol_count: symbol_names.len() as u32,
         alias_count: 0,
         token_count: grammar.tokens.len() as u32,
         external_token_count: grammar.externals.len() as u32,
@@ -88,12 +89,10 @@ fn generate_symbol_names(grammar: &Grammar) -> Vec<String> {
     }
 
     // Sort non-terminals by ID
-    let mut rules: Vec<_> = grammar.rules.iter().collect();
-    rules.sort_by_key(|(id, _)| id.0);
-    for (id, _) in rules {
+    for id in sorted_rule_ids(grammar) {
         let name = grammar
             .rule_names
-            .get(id)
+            .get(&id)
             .cloned()
             .unwrap_or_else(|| format!("rule_{}", id.0));
         names.push(name);
@@ -101,7 +100,7 @@ fn generate_symbol_names(grammar: &Grammar) -> Vec<String> {
 
     // Add externals
     for external in &grammar.externals {
-        names.push(external.name.clone());
+        names.push(external.kind_name(grammar).to_owned());
     }
 
     names
@@ -115,45 +114,7 @@ fn generate_field_names(grammar: &Grammar) -> Vec<String> {
 }
 
 fn generate_symbol_metadata(grammar: &Grammar) -> Vec<u8> {
-    let mut metadata = Vec::new();
-
-    // EOF
-    metadata.push(create_symbol_metadata(true, false, false, false, false));
-
-    // Tokens
-    let mut tokens: Vec<_> = grammar.tokens.iter().collect();
-    tokens.sort_by_key(|(id, _)| id.0);
-    for (_, token) in tokens {
-        let visible = !token.name.starts_with('_');
-        let named = visible && matches!(&token.pattern, adze_ir::TokenPattern::Regex(_));
-        metadata.push(create_symbol_metadata(visible, named, false, false, false));
-    }
-
-    // Non-terminals
-    let mut rules: Vec<_> = grammar.rules.iter().collect();
-    rules.sort_by_key(|(id, _)| id.0);
-    for (id, _) in rules {
-        let name = grammar
-            .rule_names
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| format!("rule_{}", id.0));
-        let visible = !name.starts_with('_');
-        let named = visible;
-        let supertype = grammar.supertypes.contains(id);
-        metadata.push(create_symbol_metadata(
-            visible, named, false, false, supertype,
-        ));
-    }
-
-    // Externals
-    for external in &grammar.externals {
-        let visible = !external.name.starts_with('_');
-        let named = visible;
-        metadata.push(create_symbol_metadata(visible, named, false, false, false));
-    }
-
-    metadata
+    symbol_metadata::build(grammar)
 }
 
 fn generate_parse_table_data(compressed: Option<&CompressedTables>) -> (Vec<u16>, Vec<u32>) {
@@ -161,31 +122,77 @@ fn generate_parse_table_data(compressed: Option<&CompressedTables>) -> (Vec<u16>
         let mut table_data = Vec::new();
         let mut map_data = Vec::new();
 
-        // Simplified: just collect basic data
-        for entry in &compressed.action_table.data {
-            table_data.push(entry.symbol);
-            // Encode action based on Tree-sitter format
-            match &entry.action {
-                adze_glr_core::Action::Shift(state) => table_data.push(state.0),
-                adze_glr_core::Action::Reduce(rule) => {
-                    // Tree-sitter uses 1-based production IDs
-                    table_data.push(0x8000 | (rule.0 + 1))
+        for state_idx in 0..compressed.action_table.row_offsets.len().saturating_sub(1) {
+            map_data.push(table_data.len() as u32);
+            let start = compressed.action_table.row_offsets[state_idx] as usize;
+            let end = compressed.action_table.row_offsets[state_idx + 1] as usize;
+
+            for entry in &compressed.action_table.data[start..end] {
+                for action in abi_leaf_actions(std::slice::from_ref(&entry.action)) {
+                    table_data.push(entry.symbol);
+                    let encoded = encode_leaf_action(&action).unwrap_or(0);
+                    table_data.push(encoded);
                 }
-                adze_glr_core::Action::Accept => table_data.push(0xFFFF),
-                adze_glr_core::Action::Error => table_data.push(0xFFFE),
-                adze_glr_core::Action::Recover => table_data.push(0xFFFD),
-                adze_glr_core::Action::Fork(_) => table_data.push(0xFFFE),
-                _ => table_data.push(0xFFFE), // Unknown action type // Expected: V for Recover
             }
         }
 
-        for &offset in &compressed.action_table.row_offsets {
-            map_data.push(offset as u32);
-        }
+        map_data.push(table_data.len() as u32);
 
         (table_data, map_data)
     } else {
         (vec![], vec![])
+    }
+}
+
+mod symbol_metadata {
+    use super::*;
+
+    pub(super) fn build(grammar: &Grammar) -> Vec<u8> {
+        let mut metadata = Vec::new();
+        push_eof(&mut metadata);
+        push_tokens(grammar, &mut metadata);
+        push_rules(grammar, &mut metadata);
+        push_externals(grammar, &mut metadata);
+        metadata
+    }
+
+    fn push_eof(metadata: &mut Vec<u8>) {
+        metadata.push(create_symbol_metadata(true, false, false, false, false));
+    }
+
+    fn push_tokens(grammar: &Grammar, metadata: &mut Vec<u8>) {
+        let mut tokens: Vec<_> = grammar.tokens.iter().collect();
+        tokens.sort_by_key(|(id, _)| id.0);
+        for (symbol_id, token) in tokens {
+            let visible = !token.name.starts_with('_');
+            let named = visible && matches!(&token.pattern, adze_ir::TokenPattern::Regex(_));
+            metadata.push(crate::lexical_abi::symbol_metadata_byte(
+                grammar, *symbol_id, visible, named, false, false,
+            ));
+        }
+    }
+
+    fn push_rules(grammar: &Grammar, metadata: &mut Vec<u8>) {
+        for id in sorted_rule_ids(grammar) {
+            let name = grammar
+                .rule_names
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| format!("rule_{}", id.0));
+            let named = !name.starts_with('_');
+            let supertype = grammar.supertypes.contains(&id);
+            metadata.push(create_symbol_metadata(
+                named && !supertype,
+                named,
+                false,
+                false,
+                supertype,
+            ));
+        }
+    }
+
+    fn push_externals(grammar: &Grammar, metadata: &mut Vec<u8>) {
+        metadata.extend(crate::lexical_abi::external_metadata(grammar).map(|(_, flags)| flags));
     }
 }
 
@@ -209,11 +216,8 @@ fn generate_lex_modes(parse_table: &ParseTable) -> Vec<SerializableLexState> {
         .collect()
 }
 
-fn calculate_symbol_count(grammar: &Grammar) -> usize {
-    1 + // EOF
-    grammar.tokens.len() +
-    grammar.rules.len() +
-    grammar.externals.len()
+fn sorted_rule_ids(grammar: &Grammar) -> std::collections::BTreeSet<adze_ir::SymbolId> {
+    grammar.all_rules().map(|rule| rule.lhs).collect()
 }
 
 fn calculate_production_count(grammar: &Grammar) -> usize {
@@ -557,8 +561,7 @@ mod tests {
 
         let lang = build_serializable_language(&grammar, &parse_table, Some(&compressed));
 
-        // The serializer emits (symbol, encoded_action) pairs per entry.
-        // 6 entries -> 12 u16 values.
+        // Error cells are omitted; Fork flattens to duplicate symbol/action pairs.
         assert_eq!(lang.parse_table.len(), 12);
         // Shift(7) -> raw 7.
         assert_eq!(lang.parse_table[0], 1);
@@ -569,18 +572,17 @@ mod tests {
         // Accept -> 0xFFFF.
         assert_eq!(lang.parse_table[4], 3);
         assert_eq!(lang.parse_table[5], 0xFFFF);
-        // Error -> 0xFFFE.
-        assert_eq!(lang.parse_table[6], 4);
-        assert_eq!(lang.parse_table[7], 0xFFFE);
-        // Recover -> 0xFFFD.
-        assert_eq!(lang.parse_table[8], 5);
-        assert_eq!(lang.parse_table[9], 0xFFFD);
-        // Fork -> 0xFFFE (treated as error sentinel by this simplified encoder).
+        // Recover -> 0xFFFD (Error entry skipped by abi_leaf_actions).
+        assert_eq!(lang.parse_table[6], 5);
+        assert_eq!(lang.parse_table[7], 0xFFFD);
+        // Fork(Shift(1), Accept) -> duplicate symbol 6 pairs.
+        assert_eq!(lang.parse_table[8], 6);
+        assert_eq!(lang.parse_table[9], 1);
         assert_eq!(lang.parse_table[10], 6);
-        assert_eq!(lang.parse_table[11], 0xFFFE);
+        assert_eq!(lang.parse_table[11], 0xFFFF);
 
-        // small_parse_table_map mirrors row_offsets widened to u32.
-        assert_eq!(lang.small_parse_table_map, vec![0u32, 6u32]);
+        // small_parse_table_map mirrors emitted row length.
+        assert_eq!(lang.small_parse_table_map, vec![0u32, 12u32]);
     }
 
     #[test]

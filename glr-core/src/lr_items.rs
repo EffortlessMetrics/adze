@@ -1,6 +1,8 @@
+use crate::canonical::CanonicalCollection;
 use crate::{FirstFollowSets, GLRError};
 use adze_ir::*;
 use indexmap::IndexMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -27,32 +29,161 @@ impl LRItem {
 
     /// Check if this item is at the end of the rule (reduce item)
     pub fn is_reduce_item(&self, grammar: &Grammar) -> bool {
-        if let Some(rule) = grammar
-            .all_rules()
-            .find(|r| r.production_id.0 == self.rule_id.0)
-        {
-            // Special case: epsilon rules (A -> epsilon) are reduce items at position 0
-            // because epsilon doesn't need to be "consumed" - it represents empty string
-            if rule.rhs.len() == 1 && matches!(rule.rhs[0], Symbol::Epsilon) {
-                return true; // Always a reduce item for epsilon rules
-            }
+        grammar
+            .rule_by_id(self.rule_id)
+            .is_some_and(|rule| self.reduces(rule))
+    }
 
-            self.position >= rule.rhs.len()
-        } else {
-            false
-        }
+    pub(crate) fn reduces(&self, rule: &Rule) -> bool {
+        self.position >= rule.rhs.len() || matches!(rule.rhs.as_slice(), [Symbol::Epsilon])
+    }
+
+    fn advanced(&self) -> Self {
+        Self::new(self.rule_id, self.position + 1, self.lookahead)
     }
 
     /// Get the symbol after the dot (next symbol to parse)
     pub fn next_symbol<'a>(&self, grammar: &'a Grammar) -> Option<&'a Symbol> {
-        if let Some(rule) = grammar
-            .all_rules()
-            .find(|r| r.production_id.0 == self.rule_id.0)
-        {
+        if let Some(rule) = grammar.rule_by_id(self.rule_id) {
             rule.rhs.get(self.position)
         } else {
             None
         }
+    }
+}
+
+/// Scoped to one construction. Grammar is mutable between calls, and production
+/// metadata can be shared across alternatives, so neither is a cache key.
+pub(crate) struct RuleIndex<'g> {
+    ordered: Vec<&'g Rule>,
+    by_lhs: FxHashMap<SymbolId, Vec<RuleId>>,
+    /// The rule that stands for each item, by rule and dot position. Empty
+    /// while every item stands for itself.
+    stand_ins: Vec<Vec<RuleId>>,
+}
+
+impl<'g> RuleIndex<'g> {
+    pub(crate) fn new(grammar: &'g Grammar) -> Result<Self, GLRError> {
+        let count = grammar.rules.values().map(Vec::len).sum::<usize>();
+        if count > usize::from(u16::MAX) + 1 {
+            return Err(GLRError::StateMachine(
+                "Rule ID overflow in LR(1) collection".into(),
+            ));
+        }
+        let mut ordered = Vec::with_capacity(count);
+        let mut by_lhs: FxHashMap<_, Vec<_>> = FxHashMap::default();
+        for (id, rule) in grammar.all_rules_with_ids() {
+            // Kernel construction orders symbol keys. Refuse composites
+            // before comparing two arbitrarily deep source trees. This
+            // check includes unreachable alternatives in the indexed table.
+            if rule.rhs.iter().any(|symbol| match symbol {
+                Symbol::Terminal(_) | Symbol::NonTerminal(_) | Symbol::External(_) => false,
+                Symbol::Epsilon => rule.rhs.len() != 1,
+                _ => true,
+            }) {
+                return Err(GLRError::ComplexSymbolsNotNormalized {
+                    operation: "LR(1) construction".into(),
+                });
+            }
+            ordered.push(rule);
+            by_lhs.entry(rule.lhs).or_default().push(id);
+        }
+        Ok(Self {
+            ordered,
+            by_lhs,
+            stand_ins: Vec::new(),
+        })
+    }
+
+    /// Treat items as one when they differ only in what was already read.
+    ///
+    /// Two items join if their rules have the same left side and length, the
+    /// same symbols follow the dot, `alike` finds no other difference that
+    /// matters from there on, and [`Self::order_groups`] lets one reduction
+    /// stand for the other. An item at the start stays itself.
+    pub(crate) fn join_items(&mut self, alike: impl Fn(&Rule, &Rule, usize) -> bool) {
+        let groups = self.order_groups(|left, right| alike(left, right, left.rhs.len()));
+        let mut known: FxHashMap<_, Vec<(RuleId, &Rule)>> = FxHashMap::default();
+        self.stand_ins = (0..)
+            .map(RuleId)
+            .zip(self.ordered.iter().zip(groups))
+            .map(|(id, (&rule, group))| {
+                let mut stand_in = |position: usize| {
+                    let known = known.entry((group, rule.rhs.get(position..))).or_default();
+                    let joined = known.iter().find(|(_, other)| alike(rule, other, position));
+                    if let Some((joined, _)) = joined {
+                        return *joined;
+                    }
+                    known.push((id, rule));
+                    id
+                };
+                let after_first = (1..=rule.rhs.len()).map(&mut stand_in);
+                std::iter::once(id).chain(after_first).collect()
+            })
+            .collect();
+    }
+
+    /// For each rule, the first rule whose reduction may stand for its own.
+    ///
+    /// Reductions of one state that nothing else ranks compete in the order
+    /// of their rules. A rule therefore only joins an earlier one if no rule
+    /// between the two can be complete at the same time as the later one.
+    fn order_groups(&self, alike: impl Fn(&Rule, &Rule) -> bool) -> Vec<RuleId> {
+        let mut last: FxHashMap<_, Vec<(RuleId, &Rule)>> = FxHashMap::default();
+        let mut open: FxHashMap<_, Vec<(RuleId, &Rule)>> = FxHashMap::default();
+        let rules = (0..).map(RuleId).zip(&self.ordered);
+        rules
+            .map(|(id, &rule)| {
+                // Every path into a state spells the same symbols backwards,
+                // so two rules are complete together only if one ends with
+                // the other.
+                let rivals = last.entry(rule.rhs.last()).or_default();
+                let mut rivals_after = rivals.iter().rev();
+                let rival = rivals_after.find(|(_, other)| {
+                    rule.rhs.ends_with(&other.rhs) || other.rhs.ends_with(&rule.rhs)
+                });
+                let rival = rival.map(|(id, _)| *id);
+                rivals.push((id, rule));
+
+                // An empty rule pops nothing, however it is written.
+                let popped = rule.rhs.iter().filter(|s| **s != Symbol::Epsilon).count();
+                let open = open.entry((rule.lhs, popped)).or_default();
+                match open.iter_mut().find(|(_, first)| alike(rule, first)) {
+                    Some((first, _)) if rival.is_none_or(|rival| rival <= *first) => *first,
+                    Some(group) => {
+                        *group = (id, rule);
+                        id
+                    }
+                    None => {
+                        open.push((id, rule));
+                        id
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// The rule that stands for `rule` once the dot is at `position`.
+    pub(crate) fn stand_in(&self, rule: RuleId, position: usize) -> RuleId {
+        let known = self.stand_ins.get(usize::from(rule.0));
+        let known = known.and_then(|known| known.get(position));
+        known.copied().unwrap_or(rule)
+    }
+
+    pub(crate) fn get(&self, id: RuleId) -> Option<&'g Rule> {
+        self.ordered.get(usize::from(id.0)).copied()
+    }
+
+    pub(crate) fn alternatives(&self, lhs: SymbolId) -> Option<&[RuleId]> {
+        self.by_lhs.get(&lhs).map(Vec::as_slice)
+    }
+
+    pub(crate) fn rules(&self) -> impl Iterator<Item = &'g Rule> + '_ {
+        self.ordered.iter().copied()
+    }
+
+    fn suffix(&self, item: &LRItem) -> Option<&'g [Symbol]> {
+        self.get(item.rule_id)?.rhs.get(item.position..)
     }
 }
 
@@ -85,107 +216,98 @@ impl ItemSet {
         grammar: &Grammar,
         first_follow: &FirstFollowSets,
     ) -> Result<(), GLRError> {
-        let _initial_size = self.items.len();
+        self.close(&RuleIndex::new(grammar)?, first_follow)
+    }
 
-        let mut added = true;
-        let mut _iteration = 0;
-        while added {
-            added = false;
-            _iteration += 1;
-            let current_items: Vec<_> = self.items.iter().cloned().collect();
-
-            for item in current_items {
-                if let Some(Symbol::NonTerminal(symbol_id)) = item.next_symbol(grammar) {
-                    // Find all rules with this symbol as LHS
-                    if let Some(rules) = grammar.get_rules_for_symbol(*symbol_id) {
-                        for rule in rules {
-                            // Compute FIRST of β α where β is the rest of the current rule
-                            // and α is the lookahead
-                            let mut beta = Vec::new();
-                            if let Some(current_rule) = grammar
-                                .all_rules()
-                                .find(|r| r.production_id.0 == item.rule_id.0)
-                            {
-                                beta.extend_from_slice(&current_rule.rhs[item.position + 1..]);
-                            }
-                            beta.push(Symbol::Terminal(item.lookahead));
-
-                            let first_beta_alpha = first_follow.first_of_sequence(&beta)?;
-
-                            // Add new items for each symbol in FIRST(β α)
-                            for lookahead_idx in first_beta_alpha.ones() {
-                                let new_item = LRItem::new(
-                                    RuleId(rule.production_id.0),
-                                    0,
-                                    SymbolId(lookahead_idx as u16),
-                                );
-
-                                if !self.items.contains(&new_item) {
-                                    self.items.insert(new_item);
-                                    added = true;
-                                    if rule.rhs.is_empty() {
-                                        // Empty production
-                                    }
-                                }
-                            }
+    fn close(&mut self, rules: &RuleIndex<'_>, ff: &FirstFollowSets) -> Result<(), GLRError> {
+        // Each newly inserted item has to expose its suffix only once.
+        let mut pending: Vec<_> = self.items.iter().cloned().collect();
+        let mut expanded = FxHashSet::default();
+        while let Some(item) = pending.pop() {
+            let Some([Symbol::NonTerminal(lhs), tail @ ..]) = rules.suffix(&item) else {
+                continue;
+            };
+            let Some(alternatives) = rules.by_lhs.get(lhs) else {
+                continue;
+            };
+            // FIRST(β a) depends on the parent, not the individual alternatives.
+            // Expanding (B, b) always produces the same B → • γ, b items.
+            let mut expand = |lookahead| {
+                if expanded.insert((*lhs, lookahead)) {
+                    for &rule in alternatives {
+                        let next = LRItem::new(rule, 0, lookahead);
+                        if self.items.insert(next.clone()) {
+                            pending.push(next);
                         }
                     }
                 }
+            };
+            if tail.is_empty() {
+                expand(item.lookahead);
+            } else {
+                for bit in ff.first_with_lookahead(tail, item.lookahead)?.ones() {
+                    expand(SymbolId(bit as u16));
+                }
             }
         }
-
-        // Closure complete
         Ok(())
     }
 
-    /// Compute GOTO for a given symbol
+    /// Advance all items over one terminal, external or nonterminal and close
+    /// the result. Requires a normalized grammar with representable rule IDs.
     pub fn goto(
         &self,
         symbol: &Symbol,
         grammar: &Grammar,
-        _first_follow: &FirstFollowSets,
+        first_follow: &FirstFollowSets,
     ) -> ItemSet {
-        let mut new_set = ItemSet::new(StateId(0)); // ID will be assigned later
-
-        // Add all items where the dot can advance over the given symbol
+        let mut next = ItemSet::new(StateId(0));
+        if !matches!(
+            symbol,
+            Symbol::Terminal(_) | Symbol::External(_) | Symbol::NonTerminal(_)
+        ) {
+            return next;
+        }
+        let Ok(rules) = RuleIndex::new(grammar) else {
+            return next;
+        };
+        let alias = match symbol {
+            Symbol::Terminal(id) => Some(Symbol::External(*id)),
+            Symbol::External(id) if grammar.externals.iter().any(|e| e.symbol_id == *id) => {
+                Some(Symbol::Terminal(*id))
+            }
+            _ => None,
+        };
         for item in &self.items {
-            if let Some(next_sym) = item.next_symbol(grammar)
-                && std::mem::discriminant(next_sym) == std::mem::discriminant(symbol)
+            if let Some([next_symbol, ..]) = rules.suffix(item)
+                && (next_symbol == symbol || Some(next_symbol) == alias.as_ref())
             {
-                match (next_sym, symbol) {
-                    (Symbol::Terminal(a), Symbol::Terminal(b))
-                    | (Symbol::NonTerminal(a), Symbol::NonTerminal(b))
-                    | (Symbol::External(a), Symbol::External(b))
-                        if a == b =>
-                    {
-                        let new_item = LRItem::new(item.rule_id, item.position + 1, item.lookahead);
-                        new_set.add_item(new_item);
-                    }
-                    _ => {}
-                }
+                next.add_item(item.advanced());
             }
         }
-
-        // Compute closure of the new set
-        let _ = new_set.closure(grammar, _first_follow);
-        new_set
+        if next.close(&rules, first_follow).is_err() {
+            next.items.clear();
+        }
+        next
     }
 }
 
-/// Collection of all LR(1) item sets (parser states)
+/// Canonical collection of LR(1) item sets.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "strict_docs", allow(missing_docs))]
 pub struct ItemSetCollection {
-    /// All computed LR(1) item sets (parser states).
+    /// States in breadth-first discovery order, indexed by state ID.
     pub sets: Vec<ItemSet>,
-    /// GOTO transitions: `(from_state, symbol) -> to_state`.
+    /// Transitions over both terminal and nonterminal symbols.
     pub goto_table: IndexMap<(StateId, SymbolId), StateId>,
-    /// Track which symbols in goto_table are terminals (true) vs non-terminals (false)
+    /// Terminal classification of the symbols used by transitions.
     pub symbol_is_terminal: IndexMap<SymbolId, bool>,
 }
 
 impl ItemSetCollection {
-    /// Build canonical collection of LR(1) item sets for augmented grammar
+    /// Build the collection from an explicitly augmented, normalized grammar.
+    /// This compatibility API returns no states on construction failure. Use
+    /// [`crate::build_lr1_automaton`] on the original grammar for diagnostics.
     pub fn build_canonical_collection_augmented(
         grammar: &Grammar,
         first_follow: &FirstFollowSets,
@@ -193,474 +315,85 @@ impl ItemSetCollection {
         _original_start: SymbolId,
         eof_symbol: SymbolId,
     ) -> Self {
-        let mut collection = Self {
-            sets: Vec::new(),
-            goto_table: IndexMap::new(),
-            symbol_is_terminal: IndexMap::new(),
-        };
-
-        // Create initial state with the augmented start rule S' -> S $
-        let mut initial_set = ItemSet::new(StateId(0));
-
-        // Find the augmented start rule
-        if let Some(augmented_rules) = grammar.get_rules_for_symbol(augmented_start) {
-            for rule in augmented_rules {
-                // Add S' -> • S with lookahead $ (EOF)
-                let start_item = LRItem::new(
-                    RuleId(rule.production_id.0),
-                    0,
-                    eof_symbol, // EOF symbol
-                );
-                initial_set.add_item(start_item);
-            }
-        }
-
-        // Compute closure
-        let _ = initial_set.closure(grammar, first_follow);
-        debug_trace!(
-            "Initial state 0 after closure has {} items:",
-            initial_set.items.len()
-        );
-
-        // Track what symbols we expect transitions for
-        let mut expected_terminals = std::collections::BTreeSet::new();
-        let mut expected_nonterminals = std::collections::BTreeSet::new();
-
-        for item in &initial_set.items {
-            // Print each item to debug
-            if let Some(rule) = grammar
-                .all_rules()
-                .find(|r| r.production_id.0 == item.rule_id.0)
-            {
-                let mut rhs_str = String::new();
-                for (idx, sym) in rule.rhs.iter().enumerate() {
-                    if idx == item.position {
-                        rhs_str.push_str(" • ");
-                    }
-                    match sym {
-                        Symbol::Terminal(id) => rhs_str.push_str(&format!("T({}) ", id.0)),
-                        Symbol::NonTerminal(id) => rhs_str.push_str(&format!("NT({}) ", id.0)),
-                        _ => rhs_str.push_str("? "),
-                    }
-                }
-                if item.position == rule.rhs.len() {
-                    rhs_str.push_str(" • ");
-                }
-                debug_trace!(
-                    "  Item: NT({}) -> {}, lookahead={}",
-                    rule.lhs.0,
-                    rhs_str,
-                    item.lookahead.0
-                );
-
-                // Track what symbol is next
-                if item.position < rule.rhs.len() {
-                    match &rule.rhs[item.position] {
-                        Symbol::Terminal(t) => {
-                            expected_terminals.insert(*t);
-                        }
-                        Symbol::NonTerminal(nt) => {
-                            expected_nonterminals.insert(*nt);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        debug_trace!("State 0 expects transitions for:");
-        debug_trace!("  Terminals: {:?}", expected_terminals);
-        debug_trace!("  Nonterminals: {:?}", expected_nonterminals);
-
-        collection.sets.push(initial_set);
-        let mut state_counter = 1;
-
-        // Build all reachable states (same as before)
-        let mut i = 0;
-        while i < collection.sets.len() {
-            let current_set = collection.sets[i].clone();
-
-            // Debug: Print all items in this state
-            for item in &current_set.items {
-                if let Some(rule) = grammar
-                    .all_rules()
-                    .find(|r| r.production_id.0 == item.rule_id.0)
-                {
-                    let mut rhs_str = String::new();
-                    for (idx, sym) in rule.rhs.iter().enumerate() {
-                        if idx == item.position {
-                            rhs_str.push_str(" • ");
-                        }
-                        rhs_str.push_str(&format!("{:?} ", sym));
-                    }
-                    if item.position == rule.rhs.len() {
-                        rhs_str.push_str(" • ");
-                    }
-                    // "  [{}] {:?} -> {} , lookahead={}"
-                }
-            }
-
-            // Find all symbols that can be shifted from this state
-            let mut symbols = BTreeSet::new();
-            let mut _terminal_count = 0;
-            let mut _non_terminal_count = 0;
-            if i == 0 {
-                debug_trace!("\n=== State 0 Analysis ===");
-                debug_trace!("State 0 has {} items:", current_set.items.len());
-            }
-            for (_idx, item) in current_set.items.iter().enumerate() {
-                if i == 0 {
-                    // Print the item details
-                    if let Some(rule) = grammar
-                        .all_rules()
-                        .find(|r| r.production_id.0 == item.rule_id.0)
-                    {
-                        let mut item_str = String::new();
-                        item_str.push_str(&format!("NT({}) -> ", rule.lhs.0));
-                        for (pos, sym) in rule.rhs.iter().enumerate() {
-                            if pos == item.position {
-                                item_str.push_str("• ");
-                            }
-                            match sym {
-                                Symbol::Terminal(t) => item_str.push_str(&format!("T({}) ", t.0)),
-                                Symbol::NonTerminal(nt) => {
-                                    item_str.push_str(&format!("NT({}) ", nt.0))
-                                }
-                                Symbol::External(e) => item_str.push_str(&format!("EXT({}) ", e.0)),
-                                _ => item_str.push_str(&format!("{:?} ", sym)),
-                            }
-                        }
-                        if item.position == rule.rhs.len() {
-                            item_str.push_str("• ");
-                        }
-                        debug_trace!("  Item {}: {} (rule_id={})", _idx, item_str, item.rule_id.0);
-                    }
-                }
-
-                if let Some(symbol) = item.next_symbol(grammar) {
-                    match symbol {
-                        Symbol::Terminal(_id) => {
-                            _terminal_count += 1;
-                        }
-                        Symbol::NonTerminal(_id) => {
-                            _non_terminal_count += 1;
-                        }
-                        Symbol::External(_id) => {
-                            _terminal_count += 1; // Count externals as terminals
-                        }
-                        _ => {}
-                    }
-                    symbols.insert(symbol.clone());
-                    if i == 0 {
-                        debug_trace!("    -> next symbol: {:?}", symbol);
-                    }
-                }
-            }
-
-            if i == 0 {
-                debug_trace!("\nState 0 summary:");
-                debug_trace!("  Total symbols that can be shifted: {}", symbols.len());
-                debug_trace!("  Terminals: {}", _terminal_count);
-                debug_trace!("  Non-terminals: {}", _non_terminal_count);
-                debug_trace!("  Symbols: {:?}\n", symbols);
-            }
-
-            // Debug: symbols.len(), _terminal_count, _non_terminal_count
-            // Compute GOTO for each symbol
-            for symbol in symbols {
-                let goto_set = current_set.goto(&symbol, grammar, first_follow);
-
-                if !goto_set.items.is_empty() {
-                    // Check if this set already exists
-                    let existing_state = collection
-                        .sets
-                        .iter()
-                        .find(|set| set.items == goto_set.items)
-                        .map(|set| set.id);
-
-                    let target_state = if let Some(existing_id) = existing_state {
-                        existing_id
-                    } else {
-                        // Add new state
-                        let new_id = StateId(state_counter);
-                        let mut new_set = goto_set;
-                        new_set.id = new_id;
-                        collection.sets.push(new_set);
-                        state_counter += 1;
-                        new_id
-                    };
-
-                    // Add to GOTO table
-                    let symbol_id = match symbol {
-                        Symbol::Terminal(id) | Symbol::NonTerminal(id) | Symbol::External(id) => id,
-                        Symbol::Optional(_)
-                        | Symbol::Repeat(_)
-                        | Symbol::RepeatOne(_)
-                        | Symbol::Choice(_)
-                        | Symbol::Sequence(_)
-                        | Symbol::Epsilon => {
-                            panic!(
-                                "Complex symbols should be normalized before LR item generation"
-                            );
-                        }
-                    };
-                    if current_set.id.0 == 0 {
-                        debug_trace!(
-                            "  State 0 GOTO: symbol {:?} -> state {}",
-                            symbol_id,
-                            target_state.0
-                        );
-                    }
-                    collection
-                        .goto_table
-                        .insert((current_set.id, symbol_id), target_state);
-
-                    // Track whether this symbol is a terminal or non-terminal
-                    let is_terminal = matches!(symbol, Symbol::Terminal(_) | Symbol::External(_));
-                    collection.symbol_is_terminal.insert(symbol_id, is_terminal);
-                    // "DEBUG: Added goto({}, {}) = {}"
-                }
-            }
-
-            i += 1;
-        }
-
-        collection
+        Self::from_grammar(grammar, first_follow, Some(augmented_start), eof_symbol)
     }
 
-    /// Build canonical collection of LR(1) item sets.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use adze_glr_core::{FirstFollowSets, ItemSetCollection};
-    /// use adze_ir::*;
-    ///
-    /// let mut grammar = Grammar::new("simple".into());
-    /// let a = SymbolId(1);
-    /// let s = SymbolId(10);
-    ///
-    /// grammar.tokens.insert(a, Token { name: "a".into(), pattern: TokenPattern::String("a".into()), fragile: false });
-    /// grammar.rule_names.insert(s, "S".into());
-    /// grammar.rules.insert(s, vec![
-    ///     Rule { lhs: s, rhs: vec![Symbol::Terminal(a)], precedence: None, associativity: None, fields: vec![], production_id: ProductionId(0) },
-    /// ]);
-    ///
-    /// let ff = FirstFollowSets::compute(&grammar).unwrap();
-    /// let collection = ItemSetCollection::build_canonical_collection(&grammar, &ff);
-    /// assert!(!collection.sets.is_empty(), "should have at least one state");
-    /// ```
+    /// Build a collection from the grammar's analysis start, with lookahead 0.
+    /// This compatibility API returns no states on construction failure. Use
+    /// [`crate::build_lr1_automaton`] for a checked parse table.
     pub fn build_canonical_collection(grammar: &Grammar, first_follow: &FirstFollowSets) -> Self {
-        let mut collection = Self {
+        Self::from_grammar(
+            grammar,
+            first_follow,
+            crate::grammar_start::analysis_start_symbol(grammar),
+            SymbolId(0),
+        )
+    }
+
+    fn from_grammar(
+        grammar: &Grammar,
+        ff: &FirstFollowSets,
+        start: Option<SymbolId>,
+        eof: SymbolId,
+    ) -> Self {
+        // An absent seed would otherwise produce one empty initial state,
+        // even when the grammar explicitly requests an unresolvable rule.
+        if grammar.explicit_start_symbol().is_some() && grammar.start_symbol().is_none() {
+            return Self::empty();
+        }
+        RuleIndex::new(grammar)
+            .and_then(|rules| {
+                Ok(CanonicalCollection::build(&rules, ff, start, eof, MAX_STATES)?.expand())
+            })
+            .unwrap_or_else(|_err| {
+                debug_trace!("LR(1) construction failed: {_err}");
+                Self::empty()
+            })
+    }
+
+    fn empty() -> Self {
+        Self {
             sets: Vec::new(),
             goto_table: IndexMap::new(),
             symbol_is_terminal: IndexMap::new(),
-        };
-
-        // Create initial state with augmented start rule
-        let mut initial_set = ItemSet::new(StateId(0));
-
-        // Find the start symbol (LHS of the first rule in grammar)
-        if let Some(start_symbol) = grammar.start_symbol() {
-            // Debug: grammar.rule_names.get(&start_symbol)
-
-            // Add items for ALL rules with the start symbol as LHS
-            if let Some(start_rules) = grammar.get_rules_for_symbol(start_symbol) {
-                for rule in start_rules.iter() {
-                    // Debug: idx, rule.lhs, rule.rhs, rule.production_id.0
-                    let start_item = LRItem::new(
-                        RuleId(rule.production_id.0),
-                        0,
-                        SymbolId(0), // EOF symbol
-                    );
-                    initial_set.add_item(start_item);
-                    // Debug: rule.production_id.0
-                }
-            }
-
-            // Compute closure
-            let _ = initial_set.closure(grammar, first_follow);
         }
+    }
+}
 
-        // Only add initial set if it has items
-        if initial_set.items.is_empty() {
-            // Handle empty initial set if needed
-        } else {
-            for _item in &initial_set.items {
-                // Debug: item.rule_id.0, item.position, item.lookahead.0
-            }
-        }
+/// How many states [`StateId`] can number. [`ParseTable::goto`] reserves
+/// `u16::MAX` for a missing transition.
+///
+/// [`ParseTable::goto`]: crate::ParseTable::goto
+pub(crate) const MAX_STATES: usize = u16::MAX as usize;
 
-        collection.sets.push(initial_set);
-        let mut state_counter = 1;
+/// Number the next state after `count` others, up to `limit` in total.
+pub(crate) fn next_state_id(count: usize, limit: usize) -> Result<u32, GLRError> {
+    match u32::try_from(count) {
+        Ok(id) if count < limit => Ok(id),
+        _ => Err(GLRError::StateMachine(
+            "State ID overflow in LR(1) collection".into(),
+        )),
+    }
+}
 
-        // Build all reachable states
-        let mut i = 0;
-        while i < collection.sets.len() {
-            let current_set = collection.sets[i].clone();
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-            // Debug: Print all items in this state
-            for item in &current_set.items {
-                if let Some(rule) = grammar
-                    .all_rules()
-                    .find(|r| r.production_id.0 == item.rule_id.0)
-                {
-                    let mut rhs_str = String::new();
-                    for (idx, sym) in rule.rhs.iter().enumerate() {
-                        if idx == item.position {
-                            rhs_str.push_str(" • ");
-                        }
-                        rhs_str.push_str(&format!("{:?} ", sym));
-                    }
-                    if item.position == rule.rhs.len() {
-                        rhs_str.push_str(" • ");
-                    }
-                    // "  [{}] {:?} -> {} , lookahead={}"
-                }
-            }
-
-            // Find all symbols that can be shifted from this state
-            let mut symbols = BTreeSet::new();
-            let mut _terminal_count = 0;
-            let mut _non_terminal_count = 0;
-            if i == 0 {
-                debug_trace!("\n=== State 0 Analysis ===");
-                debug_trace!("State 0 has {} items:", current_set.items.len());
-            }
-            for (_idx, item) in current_set.items.iter().enumerate() {
-                if i == 0 {
-                    // Print the item details
-                    if let Some(rule) = grammar
-                        .all_rules()
-                        .find(|r| r.production_id.0 == item.rule_id.0)
-                    {
-                        let mut item_str = String::new();
-                        item_str.push_str(&format!("NT({}) -> ", rule.lhs.0));
-                        for (pos, sym) in rule.rhs.iter().enumerate() {
-                            if pos == item.position {
-                                item_str.push_str("• ");
-                            }
-                            match sym {
-                                Symbol::Terminal(t) => item_str.push_str(&format!("T({}) ", t.0)),
-                                Symbol::NonTerminal(nt) => {
-                                    item_str.push_str(&format!("NT({}) ", nt.0))
-                                }
-                                Symbol::External(e) => item_str.push_str(&format!("EXT({}) ", e.0)),
-                                _ => item_str.push_str(&format!("{:?} ", sym)),
-                            }
-                        }
-                        if item.position == rule.rhs.len() {
-                            item_str.push_str("• ");
-                        }
-                        debug_trace!("  Item {}: {} (rule_id={})", _idx, item_str, item.rule_id.0);
-                    }
-                }
-
-                if let Some(symbol) = item.next_symbol(grammar) {
-                    match symbol {
-                        Symbol::Terminal(_id) => {
-                            _terminal_count += 1;
-                        }
-                        Symbol::NonTerminal(_id) => {
-                            _non_terminal_count += 1;
-                        }
-                        Symbol::External(_id) => {
-                            _terminal_count += 1; // Count externals as terminals
-                        }
-                        _ => {}
-                    }
-                    symbols.insert(symbol.clone());
-                    if i == 0 {
-                        debug_trace!("    -> next symbol: {:?}", symbol);
-                    }
-                }
-            }
-
-            if i == 0 {
-                debug_trace!("\nState 0 summary:");
-                debug_trace!("  Total symbols that can be shifted: {}", symbols.len());
-                debug_trace!("  Terminals: {}", _terminal_count);
-                debug_trace!("  Non-terminals: {}", _non_terminal_count);
-                debug_trace!("  Symbols: {:?}\n", symbols);
-            }
-
-            // Debug: symbols.len(), _terminal_count, _non_terminal_count
-            for item in &current_set.items {
-                if let Some(symbol) = item.next_symbol(grammar) {
-                    let _symbol_id = match &symbol {
-                        Symbol::Terminal(id) | Symbol::NonTerminal(id) | Symbol::External(id) => id,
-                        _ => panic!("Complex symbol"),
-                    };
-                    // "  Item rule_id={}, position={}, next_symbol={:?} (id={})"
-                }
-            }
-
-            for symbol in &symbols {
-                let _symbol_id = match symbol {
-                    Symbol::Terminal(id) | Symbol::NonTerminal(id) | Symbol::External(id) => id,
-                    _ => panic!("Complex symbol"),
-                };
-            }
-
-            // Compute GOTO for each symbol
-            for symbol in symbols {
-                let goto_set = current_set.goto(&symbol, grammar, first_follow);
-
-                if !goto_set.items.is_empty() {
-                    // Check if this set already exists
-                    let existing_state = collection
-                        .sets
-                        .iter()
-                        .find(|set| set.items == goto_set.items)
-                        .map(|set| set.id);
-
-                    let target_state = if let Some(existing_id) = existing_state {
-                        existing_id
-                    } else {
-                        // Add new state
-                        let new_id = StateId(state_counter);
-                        let mut new_set = goto_set;
-                        new_set.id = new_id;
-                        collection.sets.push(new_set);
-                        state_counter += 1;
-                        new_id
-                    };
-
-                    // Add to GOTO table
-                    let symbol_id = match symbol {
-                        Symbol::Terminal(id) | Symbol::NonTerminal(id) | Symbol::External(id) => id,
-                        Symbol::Optional(_)
-                        | Symbol::Repeat(_)
-                        | Symbol::RepeatOne(_)
-                        | Symbol::Choice(_)
-                        | Symbol::Sequence(_)
-                        | Symbol::Epsilon => {
-                            panic!(
-                                "Complex symbols should be normalized before LR item generation"
-                            );
-                        }
-                    };
-                    if current_set.id.0 == 0 {
-                        debug_trace!(
-                            "  State 0 GOTO: symbol {:?} -> state {}",
-                            symbol_id,
-                            target_state.0
-                        );
-                    }
-                    collection
-                        .goto_table
-                        .insert((current_set.id, symbol_id), target_state);
-
-                    // Track whether this symbol is a terminal or non-terminal
-                    let is_terminal = matches!(symbol, Symbol::Terminal(_) | Symbol::External(_));
-                    collection.symbol_is_terminal.insert(symbol_id, is_terminal);
-                    // "DEBUG: Added goto({}, {}) = {}"
-                }
-            }
-
-            i += 1;
-        }
-
-        collection
+    #[test]
+    fn test_state_id_capacity_is_checked_before_narrowing() {
+        let last = usize::from(u16::MAX - 1);
+        assert_eq!(
+            next_state_id(last, MAX_STATES).unwrap(),
+            u32::from(u16::MAX - 1)
+        );
+        assert!(matches!(
+            next_state_id(last + 2, MAX_STATES),
+            Err(GLRError::StateMachine(_))
+        ));
+        assert!(matches!(
+            next_state_id(last + 1, MAX_STATES),
+            Err(GLRError::StateMachine(_))
+        ));
     }
 }

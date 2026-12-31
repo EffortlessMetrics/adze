@@ -3,7 +3,15 @@
 This walkthrough builds a small arithmetic parser in a fresh Rust crate. The
 parser is generated from Rust types and returns those typed values directly.
 
-## Create a Project
+## Create a project
+
+Use Rust 1.95.0 or newer for this crate. A sibling crate does not inherit the
+Adze checkout's toolchain file, so make sure your own Cargo uses that version
+before continuing. For example, with rustup you can select it for a command
+with `cargo +1.95.0`.
+
+Create the library next to a checkout named `adze-swarm`. From their parent
+directory, run:
 
 ```bash
 cargo new adze-quickstart --lib
@@ -12,14 +20,16 @@ cd adze-quickstart
 
 ## Installation
 
-Add Adze to `Cargo.toml`:
+Keep the generated `[package]` section in `Cargo.toml` and replace its empty
+`[dependencies]` table with the tables below. Adjust the two paths if your
+checkout is elsewhere. No published Adze packages are needed for these steps.
 
 ```toml
 [dependencies]
-adze = { version = "0.8.0-dev", default-features = false }
+adze = { path = "../adze-swarm/runtime", default-features = false }
 
 [build-dependencies]
-adze-tool = "0.8.0-dev"
+adze-tool = { path = "../adze-swarm/tool" }
 
 [features]
 default = ["pure-rust"]
@@ -31,9 +41,10 @@ Create `build.rs` in the project root:
 ```rust
 use std::path::PathBuf;
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rustc-check-cfg=cfg(adze_unsafe_attrs)");
-    adze_tool::build_parsers(&PathBuf::from("src/lib.rs"));
+    adze_tool::try_build_parsers(&PathBuf::from("src/lib.rs"))?;
+    Ok(())
 }
 ```
 
@@ -48,7 +59,7 @@ pub mod grammar {
     #[derive(Debug, PartialEq)]
     pub enum Expr {
         Number(
-            #[adze::leaf(pattern = r"\d+", transform = |v| v.parse().unwrap())]
+            #[adze::leaf(pattern = r"\d+", try_transform = |v| v.parse::<i32>())]
             i32,
         ),
 
@@ -98,8 +109,7 @@ cargo test
 ```
 
 The generated `grammar::parse` function returns `Result<Expr, Vec<ParseError>>`.
-The value is the AST type you wrote, not a generic parse tree that needs a
-second hand-written mapping layer.
+A successful parse gives you the `Expr` you defined.
 
 ## Parse Errors
 
@@ -114,7 +124,7 @@ fn reports_expected_tokens_for_bad_input() {
     let first = errors.first().expect("at least one parse error");
 
     assert_eq!(first.byte_span(), 4..5);
-    assert!(first.expected.iter().any(|name| name == r"/\d+/"));
+    assert!(first.expected.iter().any(|name| name == "number"));
 
     let rendered = first.display_with_source(source).to_string();
     assert!(rendered.contains("bytes 4..5"));
@@ -130,8 +140,13 @@ During `cargo build`, `adze-tool` reads `src/lib.rs`, extracts the
 Cargo's build output directory. The compiled crate then exposes
 `grammar::parse(input)` from the generated parser module.
 
-## Next Steps
+## Next steps
 
-- [Grammar Definition](../guide/grammar-definition.md) covers the attributes in detail.
-- [GLR Precedence Resolution](../guide/glr-precedence-resolution.md) explains how conflicts are resolved.
-- [Error Recovery](../guide/error-recovery.md) covers parser diagnostics and recovery behavior.
+- [Grammar definition](../guide/grammar-definition.md) explains the attributes
+  used in this example.
+- [Diagnostics](../guide/error-recovery.md) describes syntax and diagnostic data
+  from `grammar::parse_document(source)`.
+- [Which API should I use?](https://github.com/EffortlessMetrics/adze-swarm/blob/main/docs/reference/which-api-should-i-use.md)
+  helps you choose a parser API.
+- [Support tiers](https://github.com/EffortlessMetrics/adze-swarm/blob/main/docs/status/SUPPORT_TIERS.md)
+  gives the scope and proof for each surface.

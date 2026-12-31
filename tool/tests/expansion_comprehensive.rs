@@ -289,7 +289,7 @@ fn skipped_field_does_not_appear_in_rules() {
             pub struct Root {
                 #[adze::leaf(pattern = r"[a-z]+")]
                 visible: String,
-                #[adze::skip]
+                #[adze::skip(())]
                 _hidden: (),
             }
         }
@@ -842,6 +842,68 @@ fn multiple_word_rules_error() {
 }
 
 #[test]
+fn test_duplicate_word_on_recursive_tuple_field_does_not_erase_the_body() {
+    let err = grammar_err(
+        r#"
+        #[adze::grammar("bindings")]
+        mod grammar {
+            #[adze::language]
+            pub enum Expr {
+                Var(#[adze::leaf(pattern = "[a-z]+")] String),
+                Binding(
+                    #[adze::word] #[adze::leaf(pattern = "[a-z]+")] String,
+                    #[adze::leaf(text = "=")] (),
+                    #[adze::word] Box<Expr>,
+                ),
+            }
+        }
+    "#,
+    );
+    assert!(matches!(err, adze_tool::ToolError::MultipleWordRules));
+}
+
+#[test]
+fn test_invalid_named_field_is_not_omitted_from_a_valid_prefix() {
+    let err = grammar_err(
+        r#"
+        #[adze::grammar("prefix")]
+        mod grammar {
+            #[adze::language]
+            pub struct Pair {
+                #[adze::leaf(text = "=")] eq: (),
+                #[adze::leaf(pattern = "")] value: String,
+            }
+        }
+    "#,
+    );
+    assert!(
+        matches!(err, adze_tool::ToolError::GrammarValidation { reason }
+        if reason.contains("Empty patterns") && reason.contains("Pair_value"))
+    );
+}
+
+#[test]
+fn test_invalid_operator_type_survives_precedence_lowering() {
+    let err = grammar_err(
+        r#"
+        #[adze::grammar("expr")]
+        mod grammar {
+            #[adze::language]
+            pub enum Expr {
+                #[adze::prec_left(1)]
+                Binary(Box<Expr>, #[adze::leaf(text = 123)] (), Box<Expr>),
+                Value(#[adze::leaf(text = "x")] ()),
+            }
+        }
+    "#,
+    );
+    assert!(
+        matches!(err, adze_tool::ToolError::ExpectedStringLiteral { context, .. }
+        if context == "text")
+    );
+}
+
+#[test]
 fn multiple_prec_attributes_error() {
     let e = grammar_err(
         r#"
@@ -866,9 +928,6 @@ fn multiple_prec_attributes_error() {
 
 #[test]
 fn empty_pattern_error() {
-    // Empty patterns cause a field-level error that is caught during
-    // struct generation. With a single field, this results in a
-    // StructHasNoFields error since the only field is dropped.
     let e = grammar_err(
         r#"
         #[adze::grammar("ep")]
@@ -881,10 +940,9 @@ fn empty_pattern_error() {
         }
         "#,
     );
-    let msg = format!("{e}");
     assert!(
-        msg.contains("no non-skipped fields") || msg.contains("no fields"),
-        "struct with only an invalid empty-pattern field should have no usable fields: got {msg}"
+        matches!(e, adze_tool::ToolError::GrammarValidation { reason }
+        if reason.contains("Empty patterns") && reason.contains("Root_bad"))
     );
 }
 
@@ -896,9 +954,9 @@ fn struct_with_all_skipped_fields_error() {
         mod grammar {
             #[adze::language]
             pub struct Root {
-                #[adze::skip]
+                #[adze::skip(())]
                 _a: (),
-                #[adze::skip]
+                #[adze::skip(())]
                 _b: (),
             }
         }
@@ -912,9 +970,8 @@ fn struct_with_all_skipped_fields_error() {
 }
 
 #[test]
-#[should_panic]
-fn missing_grammar_name_panics() {
-    // grammar attribute without a string name should panic
+fn test_missing_grammar_name_returns_spanned_error() {
+    // Malformed attributes retain a source-located error and repair guidance.
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("lib.rs");
     fs::write(
@@ -930,12 +987,20 @@ fn missing_grammar_name_panics() {
         "#,
     )
     .unwrap();
-    let _ = adze_tool::generate_grammars(&path);
+    let error = adze_tool::generate_grammars(&path).unwrap_err();
+    match error {
+        adze_tool::ToolError::SynError { syn_error } => assert!(
+            syn_error.to_string().ends_with(
+                "lib.rs:2:9: grammar module `grammar`: Expected string literal for grammar name; write `#[adze::grammar(\"my_grammar\")]`"
+            ),
+            "{syn_error}"
+        ),
+        other => panic!("expected a spanned syntax error, got {other}"),
+    }
 }
 
 #[test]
-#[should_panic]
-fn missing_language_annotation_panics() {
+fn test_missing_language_annotation_returns_spanned_error() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("lib.rs");
     fs::write(
@@ -950,7 +1015,16 @@ fn missing_language_annotation_panics() {
         "#,
     )
     .unwrap();
-    let _ = adze_tool::generate_grammars(&path);
+    let error = adze_tool::generate_grammars(&path).unwrap_err();
+    match error {
+        adze_tool::ToolError::SynError { syn_error } => assert!(
+            syn_error.to_string().ends_with(
+                "lib.rs:3:13: grammar `nolang`: Each parser must have the root type annotated with `#[adze::language]`; add `#[adze::language]` to the enum or struct that is the parse entry point"
+            ),
+            "{syn_error}"
+        ),
+        other => panic!("expected a spanned syntax error, got {other}"),
+    }
 }
 
 // =========================================================================
@@ -1256,4 +1330,85 @@ fn word_rule_set_on_struct_level() {
     let word = g["word"].as_str();
     assert!(word.is_some(), "word should be set at struct level");
     assert_eq!(word.unwrap(), "Identifier");
+}
+
+#[test]
+fn variant_level_leaf_text_is_the_single_leaf_token() {
+    // `#[adze::leaf(text = "true")] Literal(bool)` declares the variant's
+    // token on the variant, not the field. Generation must emit the STRING
+    // token, not a SYMBOL reference to the undefined rule `bool`.
+    let g = grammar_from(
+        r#"
+        #[adze::grammar("variant_leaf")]
+        mod grammar {
+            #[adze::language]
+            pub enum BoolExpr {
+                #[adze::leaf(text = "true", transform = |_| true)]
+                Literal(bool),
+                #[adze::leaf(text = "false", transform = |_| false)]
+                LiteralFalse(bool),
+            }
+        }
+        "#,
+    );
+    let serialized = serde_json::to_string(&g["rules"]).unwrap();
+    assert!(
+        !serialized.contains("\"name\":\"bool\""),
+        "no SYMBOL reference to undefined `bool` rule: {serialized}"
+    );
+    assert!(
+        serialized.contains("\"value\":\"true\""),
+        "variant leaf text emitted as token: {serialized}"
+    );
+    assert!(
+        serialized.contains("\"value\":\"false\""),
+        "second variant leaf text emitted as token: {serialized}"
+    );
+}
+
+#[test]
+fn test_sole_child_with_skipped_fields_keeps_variant_identity() {
+    let g = grammar_from(
+        r#"
+        #[adze::grammar("metadata")]
+        mod grammar {
+            #[adze::language]
+            pub enum Root {
+                Meta(#[adze::skip(1)] u8, #[adze::leaf(text = "x")] ()),
+                Plain(#[adze::leaf(text = "y")] ()),
+                Pair(#[adze::leaf(text = "z")] (), #[adze::skip(2)] u8, #[adze::leaf(text = "w")] ()),
+            }
+        }
+        "#,
+    );
+    let rules = g["rules"].as_object().unwrap();
+    assert_eq!(rules["Root"]["members"][0]["name"], "Root_Meta");
+    assert!(rules.contains_key("Root_Meta"));
+    assert!(!rules.contains_key("Root_Plain"));
+    assert!(!rules.contains_key("Root_Pair"));
+}
+
+#[test]
+fn test_invalid_declared_field_name_does_not_fall_back_to_the_rust_name() {
+    for attrs in [
+        r#"#[adze::field(7)]"#,
+        r#"#[adze::field("first")] #[adze::field("second")]"#,
+    ] {
+        let err = grammar_err(&format!(
+            r#"
+            #[adze::grammar("renamed")]
+            mod grammar {{
+                #[adze::language]
+                pub struct Label {{
+                    {attrs}
+                    #[adze::leaf(text = "x")] value: String,
+                }}
+            }}
+        "#
+        ));
+        assert!(
+            matches!(err, adze_tool::ToolError::SynError { .. }),
+            "{err}"
+        );
+    }
 }

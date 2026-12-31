@@ -18,4 +18,12 @@ Grammar {
     max_alias_sequence_length: 0,
     rule_names: {},
     symbol_registry: None,
+    word_token: None,
+    lexical_metadata: {},
+    start_symbol: None,
+    document_start_symbol: None,
+    wrapper_token_relations: {},
+    optional_origins: {},
+    optional_field_origins: [],
+    repeat_field_origins: [],
 }

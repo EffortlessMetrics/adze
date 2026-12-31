@@ -86,7 +86,7 @@ fn generated_parse_document_diagnostics_preserve_expected_tokens() {
     );
     assert_eq!(related_node.byte_range(), diagnostic.byte_span());
     assert!(
-        diagnostic.expected.iter().any(|token| token == r"/\d+/"),
+        diagnostic.expected.iter().any(|token| token == "number"),
         "document diagnostic should preserve generated expected token names: {:?}",
         diagnostic.expected
     );
@@ -116,9 +116,13 @@ fn generated_parse_document_diagnostics_preserve_expected_tokens() {
 
 #[test]
 fn generated_parse_document_diagnostics_byte_and_point_ranges_agree() {
-    let cases = ["1 +", "1 + \u{03bb}", "1 +\n@"];
+    let cases = [
+        ("1 +", "end of input", true),
+        ("1 + \u{03bb}", "λ", false),
+        ("1 +\n@", "@", false),
+    ];
 
-    for source in cases {
+    for (source, expected_found, allow_end) in cases {
         let document = adze_example::typed_ast_contract::grammar::parse_document(source)
             .expect("generated parse_document helper should return partial parse facts");
         let diagnostic = document
@@ -132,7 +136,58 @@ fn generated_parse_document_diagnostics_byte_and_point_ranges_agree() {
             diagnostic.point_range, expected_point_range,
             "diagnostic point range should describe the same source span as its byte range for {source:?}"
         );
+        assert_eq!(
+            diagnostic.found.as_deref(),
+            Some(expected_found),
+            "diagnostic should preserve the structured offending token for {source:?}"
+        );
+        assert!(
+            diagnostic
+                .message
+                .starts_with(&format!("{expected_found};")),
+            "diagnostic message should start with the offending token for {source:?}: {}",
+            diagnostic.message
+        );
+        assert!(
+            allow_end || !diagnostic.message.starts_with("end;"),
+            "diagnostic message should not present non-EOF input as EOF for {source:?}: {}",
+            diagnostic.message
+        );
     }
+}
+
+#[test]
+fn generated_parse_document_bad_token_message_names_offending_byte() {
+    let source = "1 + @";
+    let document = adze_example::typed_ast_contract::grammar::parse_document(source)
+        .expect("generated parse_document helper should return partial parse facts");
+
+    let diagnostic = document
+        .diagnostics()
+        .first()
+        .expect("parse_document should expose a bad-token diagnostic");
+
+    assert_eq!(diagnostic.byte_span(), 4..5);
+    assert!(
+        diagnostic.message.contains("@"),
+        "document diagnostic should name the offending source byte: {}",
+        diagnostic.message
+    );
+    assert!(
+        !diagnostic.message.contains("unexpected token \"end\""),
+        "document diagnostic should not present a non-EOF invalid byte as EOF: {}",
+        diagnostic.message
+    );
+
+    let rendered = diagnostic.display_with_source(source).to_string();
+    assert!(
+        rendered.contains("@; expected one of: number"),
+        "rendered document diagnostic should name the offending byte: {rendered}"
+    );
+    assert!(
+        rendered.contains("expected one of: number"),
+        "rendered document diagnostic should retain expected-token text: {rendered}"
+    );
 }
 
 #[test]
@@ -175,9 +230,15 @@ fn generated_parse_document_diagnostics_include_multibyte_byte_span() {
         diagnostic.point_range.end.column as usize + 1,
         source_span.end.column
     );
+    assert_eq!(diagnostic.found.as_deref(), Some("λ"));
+    assert!(
+        diagnostic.message.starts_with("λ; expected one of:"),
+        "document diagnostic should name the invalid UTF-8 scalar: {}",
+        diagnostic.message
+    );
     assert_eq!(diagnostic.expected, parse_error.expected);
     assert!(
-        diagnostic.expected.iter().any(|token| token == r"/\d+/"),
+        diagnostic.expected.iter().any(|token| token == "number"),
         "document diagnostic should preserve generated expected token names: {:?}",
         diagnostic.expected
     );
@@ -188,8 +249,8 @@ fn generated_parse_document_diagnostics_include_multibyte_byte_span() {
         "document diagnostic display should include byte-oriented multibyte location: {rendered}"
     );
     assert!(
-        rendered.contains("    ^^"),
-        "document diagnostic display should mark the full UTF-8 byte width: {rendered}"
+        rendered.ends_with("1 + λ\n    ^"),
+        "document diagnostic should mark the single visible cell occupied by λ: {rendered}"
     );
 }
 
@@ -232,6 +293,12 @@ fn generated_parse_document_diagnostics_include_multiline_point_range() {
         diagnostic.point_range.end.column as usize + 1,
         source_span.end.column
     );
+    assert_eq!(diagnostic.found.as_deref(), Some("@"));
+    assert!(
+        diagnostic.message.starts_with("@; expected one of:"),
+        "document diagnostic should name the offending second-line token: {}",
+        diagnostic.message
+    );
 
     let rendered = diagnostic.display_with_source(source).to_string();
     assert!(
@@ -251,9 +318,14 @@ fn generated_typed_cst_wrappers_cast_generic_document_nodes() {
         .expect("generated parse_document helper should return an AdzeDocument");
     let root = document.tree().root();
 
-    let syntax = adze_example::typed_ast_contract::grammar::syntax::source_file(&document)
-        .expect("generated source_file wrapper should cast the generic root");
-    assert_same_node(syntax, root);
+    let expr_node = find_node(root, "Expr", source)
+        .expect("generic CST should contain the root expression under source_file");
+    let syntax = adze_example::typed_ast_contract::grammar::syntax::Expr::cast(
+        &document,
+        expr_node.node_id(),
+    )
+    .expect("generated Expr wrapper should cast the generic root expression");
+    assert_same_node(syntax, expr_node);
 
     let add_node = find_node(root, "Expr_Add", source)
         .expect("generic CST should contain the root addition expression");
@@ -280,14 +352,19 @@ fn generated_typed_cst_wrappers_share_document_point_ranges() {
     let document = adze_example::typed_ast_contract::grammar::parse_document(source)
         .expect("generated parse_document helper should return a multiline AdzeDocument");
     let root = document.tree().root();
-    let syntax = adze_example::typed_ast_contract::grammar::syntax::source_file(&document)
-        .expect("generated source_file wrapper should cast the generic root");
+    let expr_node = find_node(root, "Expr", source)
+        .expect("generic CST should contain the root expression under source_file");
+    let syntax = adze_example::typed_ast_contract::grammar::syntax::Expr::cast(
+        &document,
+        expr_node.node_id(),
+    )
+    .expect("generated Expr wrapper should cast the generic root expression");
 
-    assert_eq!(syntax.point_range(), Some(root.point_range()));
-    assert_eq!(root.point_range().start.row, 0);
-    assert_eq!(root.point_range().start.column, 0);
-    assert_eq!(root.point_range().end.row, 1);
-    assert_eq!(root.point_range().end.column, 3);
+    assert_eq!(syntax.point_range(), Some(expr_node.point_range()));
+    assert_eq!(expr_node.point_range().start.row, 0);
+    assert_eq!(expr_node.point_range().start.column, 0);
+    assert_eq!(expr_node.point_range().end.row, 1);
+    assert_eq!(expr_node.point_range().end.column, 3);
 
     let second_number =
         find_node(root, "/\\d+/", "2").expect("generic CST should contain the second-line token");
@@ -510,4 +587,33 @@ fn find_node<'doc>(
     }
 
     None
+}
+
+#[test]
+fn generated_document_field_grants_validate_for_public_grammar_ids() {
+    let source = "123+";
+    let document = adze_example::fielded_typed_cst_contract::grammar::parse_document(source)
+        .expect("fielded generated grammar parses");
+    assert_eq!(document.metadata().error_count, 0);
+    let pair =
+        find_node(document.tree().root(), "Pair", source).expect("generated document exposes Pair");
+    let fields: Vec<_> = pair
+        .child_edges()
+        .filter_map(|edge| {
+            edge.field_name()
+                .map(|name| (name, edge.child().unwrap().utf8_text().ok()))
+        })
+        .collect();
+    assert_eq!(fields, vec![("left", Some("123")), ("right", Some("+"))]);
+    assert_eq!(pair.grammar_id(), adze_ir::SymbolId(4));
+    for (name, target) in [("left", 5), ("right", 6)] {
+        let fact = document
+            .language()
+            .field_semantics(pair.grammar_id(), name)
+            .expect("generated field has canonical semantics");
+        assert_eq!(fact.target_kinds, vec![adze_ir::SymbolId(target)], "{name}");
+        assert!(fact.required, "{name}");
+        assert!(!fact.multiple, "{name}");
+    }
+    assert_eq!(document.validate_fields(), Ok(()));
 }

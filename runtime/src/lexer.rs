@@ -1,176 +1,159 @@
 //! Lexer implementation and token processing.
-#![cfg_attr(feature = "strict_docs", allow(missing_docs))]
-
-// Lexer implementation for the Adze runtime
-// This module provides lexical analysis capabilities
 
 use adze_ir::{SymbolId, TokenPattern};
-use regex::Regex;
-use std::collections::HashMap;
+pub(crate) mod pattern;
+use pattern::CompiledPattern;
+use std::cmp::Reverse;
 
-/// Advanced lexer that uses token patterns from the grammar
+/// Token patterns compiled in descending priority and declaration order.
 pub struct GrammarLexer {
-    /// Token patterns indexed by symbol ID
-    patterns: HashMap<SymbolId, CompiledPattern>,
-    /// Priority order for matching (higher priority first)
-    priority_order: Vec<SymbolId>,
-    /// Symbol IDs that should be skipped (like whitespace)
-    skip_symbols: Vec<SymbolId>,
+    patterns: Vec<(SymbolId, CompiledPattern)>,
+    /// Indices in the order supplied by `set_skip_symbols`.
+    skip: Vec<usize>,
 }
 
-/// A compiled pattern ready for matching
-#[derive(Debug)]
-enum CompiledPattern {
-    /// Literal string match
-    Literal(String),
-    /// Regular expression match
-    Regex(Regex),
+/// No token pattern matched at the next byte after skipped symbols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("no token matched at byte {position}")]
+pub struct LexError {
+    /// Zero-based byte offset in the original input.
+    pub position: usize,
+}
+
+/// Borrow-free lookahead for the parser. Only public tokens need owned text.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TokenSpan {
+    pub symbol: SymbolId,
+    pub start: usize,
+    pub end: usize,
+}
+
+impl TokenSpan {
+    fn into_token(self, input: &[u8]) -> Token {
+        let text = if self.start == self.end {
+            Vec::new()
+        } else {
+            input[self.start..self.end].to_vec()
+        };
+        Token {
+            symbol: self.symbol,
+            text,
+            start: self.start,
+            end: self.end,
+        }
+    }
 }
 
 impl GrammarLexer {
-    /// Create a new lexer from token patterns
+    /// Compile token patterns once. Invalid regexes are skipped.
     pub fn new(tokens: &[(SymbolId, TokenPattern, i32)]) -> Self {
-        let mut patterns = HashMap::new();
-        let mut priority_order = Vec::new();
-
-        // Sort by priority (higher first)
-        let mut sorted_tokens = tokens.to_vec();
-        sorted_tokens.sort_by_key(|(_, _, priority)| -priority);
-
-        for (symbol_id, pattern, _) in sorted_tokens {
-            priority_order.push(symbol_id);
-
-            let compiled = match pattern {
-                TokenPattern::String(s) => CompiledPattern::Literal(s.clone()),
-                TokenPattern::Regex(r) => {
-                    // Add anchoring to ensure we match from the beginning
-                    let anchored = format!("^{}", r);
-                    match Regex::new(&anchored) {
-                        Ok(regex) => CompiledPattern::Regex(regex),
-                        Err(_) => continue, // Skip invalid regexes
-                    }
-                }
-            };
-
-            patterns.insert(symbol_id, compiled);
-        }
-
+        let mut sorted = tokens.iter().collect::<Vec<_>>();
+        sorted.sort_by_key(|(_, _, priority)| Reverse(*priority));
+        let patterns = sorted
+            .into_iter()
+            .filter_map(|(symbol, pattern, _)| Some((*symbol, CompiledPattern::compile(pattern)?)))
+            .collect();
         Self {
             patterns,
-            priority_order,
-            skip_symbols: Vec::new(),
+            skip: Vec::new(),
         }
     }
 
-    /// Mark certain symbols as skip tokens (like whitespace)
+    /// Skip symbols in first-requested order, then by pattern priority.
     pub fn set_skip_symbols(&mut self, symbols: Vec<SymbolId>) {
-        self.skip_symbols = symbols;
+        self.skip.clear();
+        if symbols.is_empty() {
+            return;
+        }
+        // Group each matching pattern once, even with repeated symbol IDs
+        // in both the grammar and the skip list.
+        let mut groups = indexmap::IndexMap::new();
+        for symbol in symbols {
+            groups.entry(symbol).or_insert_with(Vec::new);
+        }
+        for (index, (id, _)) in self.patterns.iter().enumerate() {
+            if let Some(matches) = groups.get_mut(id) {
+                matches.push(index);
+            }
+        }
+        self.skip.extend(groups.into_values().flatten());
     }
 
-    /// Get the next token from the input
-    pub fn next_token(&mut self, input: &[u8], mut position: usize) -> Option<Token> {
-        // Skip any skip symbols first
-        loop {
-            let skipped = self.try_skip_tokens(input, position);
-            if skipped == position {
-                break;
-            }
-            position = skipped;
-        }
+    /// Read the next token starting at a byte offset, skipping configured symbols.
+    ///
+    /// Advance to [`Token::end`] after each `Ok(Some(token))`. At or past the
+    /// end of the input, including after trailing skips, this returns `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LexError`] at the first unrecognized byte after any skips.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use adze::lexer::{GrammarLexer, LexError};
+    /// use adze_ir::{SymbolId, TokenPattern};
+    ///
+    /// let mut lexer = GrammarLexer::new(&[
+    ///     (SymbolId(1), TokenPattern::Regex("[0-9]+".into()), 0),
+    ///     (SymbolId(2), TokenPattern::String(" ".into()), 0),
+    /// ]);
+    /// lexer.set_skip_symbols(vec![SymbolId(2)]);
+    /// let mut position = 0;
+    /// while let Some(token) = lexer.try_next_token(b"12  34", position)? {
+    ///     position = token.end;
+    /// }
+    /// assert_eq!(position, 6);
+    /// assert_eq!(lexer.try_next_token(b"12  ?", 2), Err(LexError { position: 4 }));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn try_next_token(&self, input: &[u8], position: usize) -> Result<Option<Token>, LexError> {
+        let span = self
+            .next_span(input, position)
+            .map_err(|position| LexError { position })?;
+        // Only EOF is zero-width. A consuming token can also have symbol 0.
+        Ok((span.start != span.end).then(|| span.into_token(input)))
+    }
 
-        // Check if we're at EOF
-        if position >= input.len() {
-            return Some(Token {
-                symbol: SymbolId(0), // EOF
-                text: vec![],
-                start: position,
-                end: position,
-            });
-        }
+    /// Read a token using the original EOF convention.
+    ///
+    /// At or past EOF, this returns `Some` containing a zero-width token with
+    /// symbol 0. A failed match returns `None` and loses the failure offset.
+    /// Use [`Self::try_next_token`] to preserve that offset and stop at EOF.
+    pub fn next_token(&mut self, input: &[u8], position: usize) -> Option<Token> {
+        self.next_span(input, position)
+            .ok()
+            .map(|span| span.into_token(input))
+    }
 
-        // Try to match patterns in priority order
-        for symbol_id in &self.priority_order {
-            if let Some(pattern) = self.patterns.get(symbol_id)
-                && let Some(token) = self.try_match(pattern, *symbol_id, input, position)
+    /// Return the matched span or the first unrecognized byte after trivia.
+    pub(crate) fn next_span(&self, input: &[u8], mut position: usize) -> Result<TokenSpan, usize> {
+        while position < input.len() {
+            let remaining = &input[position..];
+            if let Some(len) = self
+                .skip
+                .iter()
+                .find_map(|&index| self.patterns[index].1.prefix_len(remaining))
             {
-                return Some(token);
+                position += len;
+                continue;
             }
-        }
-
-        // No match found - return error token
-        None
-    }
-
-    /// Try to skip tokens at the current position
-    fn try_skip_tokens(&self, input: &[u8], position: usize) -> usize {
-        let mut pos = position;
-
-        loop {
-            let mut skipped_any = false;
-
-            for skip_symbol in &self.skip_symbols {
-                if let Some(pattern) = self.patterns.get(skip_symbol)
-                    && let Some(token) = self.try_match(pattern, *skip_symbol, input, pos)
-                {
-                    pos = token.end;
-                    skipped_any = true;
-                    break;
-                }
-            }
-
-            if !skipped_any {
-                break;
-            }
-        }
-
-        pos
-    }
-
-    /// Try to match a pattern at the current position
-    fn try_match(
-        &self,
-        pattern: &CompiledPattern,
-        symbol_id: SymbolId,
-        input: &[u8],
-        position: usize,
-    ) -> Option<Token> {
-        let remaining = &input[position..];
-
-        match pattern {
-            CompiledPattern::Literal(s) => {
-                let bytes = s.as_bytes();
-                if remaining.starts_with(bytes) {
-                    Some(Token {
-                        symbol: symbol_id,
-                        text: bytes.to_vec(),
+            for (symbol, pattern) in &self.patterns {
+                if let Some(len) = pattern.prefix_len(remaining) {
+                    return Ok(TokenSpan {
+                        symbol: *symbol,
                         start: position,
-                        end: position + bytes.len(),
-                    })
-                } else {
-                    None
+                        end: position + len,
+                    });
                 }
             }
-
-            CompiledPattern::Regex(regex) => {
-                // Convert to string for regex matching
-                // This is not ideal for binary input, but works for UTF-8
-                if let Ok(text) = std::str::from_utf8(remaining) {
-                    if let Some(mat) = regex.find(text) {
-                        let matched_bytes = mat.as_str().as_bytes();
-                        Some(Token {
-                            symbol: symbol_id,
-                            text: matched_bytes.to_vec(),
-                            start: position,
-                            end: position + matched_bytes.len(),
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
+            return Err(position);
         }
+        Ok(TokenSpan {
+            symbol: SymbolId(0),
+            start: position,
+            end: position,
+        })
     }
 }
 
@@ -209,6 +192,8 @@ pub struct ErrorRecoveringLexer {
 }
 
 impl ErrorRecoveringLexer {
+    /// Create a lexer that delegates to `base` and synthesizes error tokens
+    /// tagged with `error_symbol`, starting in [`ErrorRecoveryMode::SkipChar`].
     pub fn new(base: GrammarLexer, error_symbol: SymbolId) -> Self {
         Self {
             base,
@@ -217,56 +202,46 @@ impl ErrorRecoveringLexer {
         }
     }
 
+    /// Switch the recovery strategy used when `base` yields no token.
     pub fn set_recovery_mode(&mut self, mode: ErrorRecoveryMode) {
         self.recovery_mode = mode;
     }
 
+    /// Return the next token at `position`, applying the selected recovery mode.
+    ///
+    /// Delegates to the base lexer first, including its EOF token (symbol 0).
+    /// At end of input, that token is returned unchanged in every recovery mode.
+    /// For an unrecognized in-bounds byte, [`ErrorRecoveryMode::SkipChar`]
+    /// emits a one-byte error token, [`ErrorRecoveryMode::SkipToKnown`] emits
+    /// an error token up to the next recognized token boundary, and
+    /// [`ErrorRecoveryMode::Fail`] returns `None`.
     pub fn next_token(&mut self, input: &[u8], position: usize) -> Option<Token> {
-        // Try normal lexing first
-        if let Some(token) = self.base.next_token(input, position) {
-            return Some(token);
-        }
-
-        // Handle error recovery
+        let start = match self.base.next_span(input, position) {
+            Ok(span) => return Some(span.into_token(input)),
+            Err(offset) => offset,
+        };
+        // A failed span always points inside the input.
+        let mut end = start + 1;
         match self.recovery_mode {
-            ErrorRecoveryMode::SkipChar => {
-                // Skip one character and return error token
-                if position < input.len() {
-                    Some(Token {
-                        symbol: self.error_symbol,
-                        text: vec![input[position]],
-                        start: position,
-                        end: position + 1,
-                    })
-                } else {
-                    None
-                }
-            }
-
+            ErrorRecoveryMode::Fail => return None,
+            ErrorRecoveryMode::SkipChar => {}
             ErrorRecoveryMode::SkipToKnown => {
-                // Skip characters until we find a known token
-                let mut end = position + 1;
                 while end < input.len() {
-                    if self.base.next_token(input, end).is_some() {
-                        break;
+                    match self.base.next_span(input, end) {
+                        Ok(_) => break,
+                        Err(offset) => end = offset + 1,
                     }
-                    end += 1;
-                }
-
-                if end > position {
-                    Some(Token {
-                        symbol: self.error_symbol,
-                        text: input[position..end].to_vec(),
-                        start: position,
-                        end,
-                    })
-                } else {
-                    None
                 }
             }
-
-            ErrorRecoveryMode::Fail => None,
         }
+        Some(
+            TokenSpan {
+                symbol: self.error_symbol,
+                start,
+                end,
+            }
+            .into_token(input),
+        )
     }
 }
 
@@ -290,6 +265,27 @@ mod tests {
         let token = lexer.next_token(b"-", 0).unwrap();
         assert_eq!(token.symbol, SymbolId(2));
         assert_eq!(token.text, b"-");
+    }
+
+    #[test]
+    fn test_shorthand_classes_are_ascii_as_in_generated_lexers() {
+        let length = |pattern: &str, input: &str| {
+            CompiledPattern::compile(&TokenPattern::Regex(pattern.to_string()))
+                .expect("valid pattern")
+                .prefix_len(input.as_bytes())
+        };
+        for (pattern, input, expected) in [
+            (r"\d+", "12٣", Some(2)),
+            (r"\d+", "٣", None),
+            (r"-?\d+", "-12٣", Some(3)),
+            (r"-?\d+", "٣", None),
+            (r"\w+", "aé", Some(1)),
+            (r"\s+", " \u{b}\u{a0}", Some(2)),
+            (r"\s", "\u{a0}", None),
+            (r"\p{Nd}+", "٣", Some(2)),
+        ] {
+            assert_eq!(length(pattern, input), expected, "{pattern} on {input:?}");
+        }
     }
 
     #[test]
@@ -326,6 +322,24 @@ mod tests {
         // "if" should match as keyword (SymbolId(2)) not identifier (SymbolId(1))
         let token = lexer.next_token(b"if", 0).unwrap();
         assert_eq!(token.symbol, SymbolId(2));
+    }
+
+    #[test]
+    fn test_repeated_skip_ids_keep_each_pattern_once_in_first_requested_order() {
+        let mut lexer = GrammarLexer::new(&[
+            (SymbolId(1), TokenPattern::String("a".into()), 3),
+            (SymbolId(2), TokenPattern::String("ab".into()), 2),
+            (SymbolId(1), TokenPattern::String("x".into()), 1),
+            (SymbolId(3), TokenPattern::String("b".into()), 0),
+        ]);
+        lexer.set_skip_symbols(vec![SymbolId(2), SymbolId(1), SymbolId(2), SymbolId(1)]);
+        assert_eq!(lexer.skip, [1, 0, 2]);
+        assert_eq!(lexer.next_token(b"xab", 0).unwrap().symbol, SymbolId(0));
+
+        lexer.set_skip_symbols(vec![SymbolId(1), SymbolId(2)]);
+        assert_eq!(lexer.next_token(b"xab", 0).unwrap().symbol, SymbolId(3));
+        lexer.set_skip_symbols(vec![]);
+        assert_eq!(lexer.next_token(b"xab", 0).unwrap().symbol, SymbolId(1));
     }
 
     #[test]

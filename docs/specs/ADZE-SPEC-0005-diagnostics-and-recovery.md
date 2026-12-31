@@ -52,6 +52,26 @@ finish/lex errors must return diagnostics or hard failures without panicking.
 Typed AST lowering may fail on recovered syntax unless explicitly configured to
 allow recovered or partial ASTs.
 
+## Normative Requirements
+
+```toml cargo-allow-requirements
+schema_version = "1.0"
+
+[[requirement]]
+id = "invalid-input-diagnostics"
+generation = 1
+status = "accepted"
+statement = "Invalid tokens, unexpected end of input, multibyte and multiline input, and GLR lexing or completion errors must produce diagnostics or a reported failure without panicking."
+claim_class = "runtime_behavior"
+
+[[requirement]]
+id = "structured-recovery"
+generation = 1
+status = "accepted"
+statement = "Retain structured byte and point ranges, expected and found symbols and available recovery facts. Render excerpts from those facts and preserve missing and error information in projections."
+claim_class = "runtime_behavior"
+```
+
 ## Non-Goals
 
 - No frozen diagnostic wording yet.
@@ -73,14 +93,14 @@ allow recovered or partial ASTs.
 ## Acceptance Examples
 
 ```rust
-let report = grammar::parse_document("1 +");
-assert!(!report.diagnostics().is_empty());
-assert!(report.diagnostics()[0].byte_range().start <= report.diagnostics()[0].byte_range().end);
+let document = grammar::parse_document("1 +")?;
+assert!(!document.diagnostics().is_empty());
+assert!(document.diagnostics()[0].byte_range().start <= document.diagnostics()[0].byte_range().end);
 ```
 
 ```rust
-let report = grammar::parse_document("é +");
-assert!(report.diagnostics().iter().all(|d| d.point_range().start.column <= d.point_range().end.column));
+let document = grammar::parse_document("é +")?;
+assert!(document.diagnostics().iter().all(|d| d.point_range().start.column <= d.point_range().end.column));
 ```
 
 ## Test Mapping

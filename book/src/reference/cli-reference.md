@@ -1,33 +1,51 @@
 # CLI Reference
 
-Complete reference for the adze command-line interface.
+Use the [command table](https://github.com/EffortlessMetrics/adze-swarm/blob/main/cli/README.md#command-reference)
+for a quick lookup of arguments, flags and aliases. The sections below
+show how to run each command and interpret its output.
 
 > **Current support note:** `adze init`, `adze check`, `adze stats`, `adze build`,
-> `adze test`, and `adze doc` are implemented. `adze parse` is present in the
-> CLI shape, but static parsing and dynamic parse output are not implemented yet;
-> both modes fail with explicit errors.
+> `adze test`, `adze doctor`, `adze version` and `adze doc` are implemented. Static `adze parse` emits
+> document-backed tree, S-expression, DOT, and JSON representations from a Rust
+> grammar file. The CLI remains **Stabilizing**, and public JSON projections
+> remain **Experimental**; see [Support Tiers](https://github.com/EffortlessMetrics/adze-swarm/blob/main/docs/status/SUPPORT_TIERS.md).
+> Dynamic (`--dynamic`) parsing is unavailable and rejects the request before
+> loading a library.
 
-## Installation
+## Run From a Checkout
 
-Install the CLI tool:
-
-```bash
-cargo install adze-cli
-```
-
-Or build from source:
+From the repository root, use the checkout's pinned Rust toolchain to
+build the CLI and list the available commands.
 
 ```bash
-git clone https://github.com/hydro-project/adze
-cd adze
-cargo build --release -p adze-cli
+cargo run --locked -p adze-cli -- --help
 ```
+
+The examples below use `adze` as shorthand. From the checkout root,
+replace the leading `adze` with `cargo run --locked -p adze-cli --`
+and supply paths relative to that directory. `build`, `test` and `doctor`
+default to the current directory. To test a grammar project in a sibling
+directory, pass the path explicitly.
+
+```bash
+cargo run --locked -p adze-cli -- test ../my-grammar
+```
+
+A crates.io install is not the verified path here. The
+[release decision tracker (#325)](https://github.com/EffortlessMetrics/adze-swarm/issues/325)
+tracks the separate release and post-publish install receipt.
 
 ## Global Options
 
 ### `--verbose, -v`
 
-Enable verbose output showing detailed processing information.
+Send debug logs to standard error when running an application command.
+Help requests and the `--version` flag return before logging starts.
+The first record shows the CLI version, architecture and operating system. Static
+parsing reports the requested format. For a temporary runner, the Cargo
+duration includes building and running it. An explicit
+[`RUST_LOG` filter](#rust_log) takes precedence. Standard output stays
+available for the requested result.
 
 ```bash
 adze --verbose parse grammar.rs input.txt
@@ -35,12 +53,19 @@ adze --verbose parse grammar.rs input.txt
 
 ### `--help, -h`
 
-Show help information for commands.
+Use `-h` for a summary and `--help` for the full description. For example,
+the long help for `parse` explains the output formats and JSON schemas.
 
 ```bash
 adze --help
 adze parse --help
+adze help parse
 ```
+
+### `--version, -V`
+
+Use `adze --version` or `adze -V` at the top level. The
+[`version` command](#version) prints the same version.
 
 ## Commands
 
@@ -54,14 +79,14 @@ adze init <NAME> [OPTIONS]
 ```
 
 **Arguments:**
-- `<NAME>` - Name of the grammar project
+- `<NAME>` - A single project-directory name; existing non-empty destinations are refused
 
 **Options:**
 - `--output, -o <DIR>` - Output directory (default: current directory)
 
 **Example:**
 ```bash
-# Create a new JSON grammar
+# Create an arithmetic starter project named json-parser
 adze init json-parser
 
 # Create in specific directory
@@ -77,10 +102,36 @@ json-parser/
 │   ├── lib.rs
 │   └── grammar.rs
 ├── tests/
-│   └── basic.rs
+│   └── parse.rs
 ├── examples/
+│   └── parse.rs
 └── README.md
 ```
+
+### `doctor`
+
+Check setup without building the selected project, resolving dependencies
+or creating a lockfile. The default target is the current directory.
+To check a different project, pass its directory or manifest.
+
+```bash
+adze doctor --path ./calc
+adze doctor --path ./calc/Cargo.toml --format json
+```
+
+Both formats report the same four checks. On Linux and Windows, doctor
+probes Rust and Cargo versions in the selected directory, then links an
+empty program in the temporary directory to find a missing linker. It reads the
+manifest, looks for matching direct dependencies in the project or workspace
+lockfile and checks the starter's feature declarations. It cannot verify
+parser behavior, registry availability or effective Cargo resolution.
+
+The `adze.doctor.v1` JSON report contains a `summary`, `exit_code` and
+`checks`. Each check has an `id`, `status`, `message` and `next_action`.
+A completed report returns 0 when all four checks pass, 1 for a known
+blocker and 2 for incomplete checks or an internal error.
+See [Troubleshooting](../guide/troubleshooting.md) for missing lockfiles,
+workspace selection and what to share in a bug report.
 
 ### `build`
 
@@ -95,6 +146,7 @@ adze build [PATH] [OPTIONS]
 - `[PATH]` - Path to grammar file or directory (default: current directory)
 
 **Options:**
+- `--output, -o <DIR>` - Parser artifact directory (default: `<project>/target/adze-build`)
 - `--watch, -w` - Watch for changes and rebuild automatically
 
 **Examples:**
@@ -109,19 +161,42 @@ adze build src/grammar.rs
 adze build --watch
 ```
 
-**Watch Mode:**
-Automatically rebuilds when `.rs` files change. Useful during grammar development.
+Use a unique name for each grammar. A failed grammar check or generation
+step leaves existing parsers in place. Each completed parser replaces its own
+output file, so an operating system error during replacement can leave some
+outputs updated. The CLI refuses to replace loaded source files, their hard
+links, symbolic links and read-only files.
+
+After the initial build succeeds, `--watch` watches for Rust file changes
+and retries when you save a repair. It ignores its own temporary parser
+files even if your temporary directory is inside the project.
 
 ### `parse`
 
-Parse input files using adze grammars.
+Choose the file with a single top-level `#[adze::grammar(...)]` module.
+For an initialized starter, run `adze parse src/grammar.rs input.txt`. The
+crate entry point imports the module and works for `check` and `build`.
 
-**Status:** experimental command shape only. The current CLI accepts these
-arguments so scripts can detect the intended interface, but it does not yet
-produce parse trees. Static mode returns `static parse mode is currently
-unimplemented`. Dynamic mode can attempt to load a library symbol when compiled
-with `--features dynamic`, then returns `dynamic parse mode is currently
-unimplemented`.
+**Status:** `adze parse <grammar.rs> <input>` implements the following static
+representations through the generated grammar's document path:
+
+| Format | Output |
+| --- | --- |
+| `tree` (default) | Indented selected tree on stdout. Parse problems appear on stderr with byte ranges, one-based lines and one-based byte columns. |
+| `sexp` | Selected-tree S-expression. |
+| `dot` | Selected-tree Graphviz graph. |
+| `json`, `document-json` | Full document JSON (`adze.document.v1`). |
+| `tree-json` | Tree projection (`adze.tree.v1`). |
+| `diagnostics-json` | Diagnostic projection (`adze.diagnostics.v1`). |
+| `ambiguity-json` | Ambiguity projection (`adze.ambiguity.v1`). |
+
+Static parsing compiles a temporary runner. Build progress goes to stderr;
+stdout contains the selected representation. The CLI is Stabilizing and these
+public JSON projections are Experimental. Their implementation does not change
+those [support tiers](https://github.com/EffortlessMetrics/adze-swarm/blob/main/docs/status/SUPPORT_TIERS.md).
+
+Dynamic mode is unavailable: `--dynamic` returns an error before loading any
+library.
 
 **Usage:**
 ```bash
@@ -129,31 +204,47 @@ adze parse <GRAMMAR> <INPUT> [OPTIONS]
 ```
 
 **Arguments:**
-- `<GRAMMAR>` - Grammar file path, or library path when using `--dynamic`
+- `<GRAMMAR>` - Rust grammar file path; shared-library parsing is unavailable
 - `<INPUT>` - Input file to parse
 
 **Options:**
-- `--format, -f <FORMAT>` - Output format: `tree` (default), `json`, `sexp`, `dot`
-- `--dynamic` - Use dynamic loading from shared library
-- `--symbol <SYMBOL>` - Symbol name for dynamic loading (default: "language")
+- `--format, -f <FORMAT>` - Output format (alias `--output`): `tree` (default), `json`, `sexp`, `dot`, `document-json`, `tree-json`, `diagnostics-json`, `ambiguity-json`
+- `--dynamic` - Request dynamic parsing (currently rejected before library loading)
+- `--symbol <SYMBOL>` reserves a dynamic symbol name (default `language`). Static parsing ignores it.
 
-**Static Parsing Example:**
+**Static Parsing Examples:**
+
 ```bash
+# Print the selected tree
 adze parse grammar.rs input.txt
+
+# Choose another static representation
+adze parse grammar.rs input.txt --format sexp
+adze parse grammar.rs input.txt --output dot
+adze parse grammar.rs input.txt --output document-json
 ```
 
-Expected result today: a non-zero exit with a message that static parse mode is
-not implemented. Use `adze check` to validate a grammar, `adze build` to
-generate parsers, and call `grammar::parse(input)` from Rust code.
+When `adze parse` exits zero, it has written the requested representation to
+stdout. Check `metadata.outcome` and `diagnostics` in `document-json` to
+distinguish complete syntax from recovered or failed syntax.
 
-**Dynamic Loading Example:**
+**Typed conversion is a separate step.** For example, `65536` matches
+`[0-9]+`. A document can report `complete` with no diagnostics even though
+converting the digits to `u16` fails. To check typed values, call
+`grammar::parse(source)` or extract the root with `document.ast::<Root>()`
+using your grammar's root type. Handle the returned errors in either case.
+
+Use `adze check` to validate a grammar or `adze build` to generate parsers for a
+Rust application.
+
+**Dynamic Mode Boundary:**
+
 ```bash
 adze parse --dynamic libtree-sitter-json.so input.json
 ```
 
-Expected result today: a non-zero exit unless dynamic support is unavailable
-even earlier. Dynamic loading is a developing surface and is not a supported
-parse-output path.
+This command returns a nonzero exit with an unavailable-mode error. It does not
+load the library or emit a parse result.
 
 ### `test`
 
@@ -165,7 +256,7 @@ adze test [PATH] [OPTIONS]
 ```
 
 **Arguments:**
-- `[PATH]` - Path to grammar directory (default: current directory)
+- `[PATH]` - Grammar project directory or its `Cargo.toml` (default: current directory)
 
 **Options:**
 - `--update, -u` - Update test snapshots
@@ -179,176 +270,157 @@ adze test
 adze test --update
 ```
 
-Uses `cargo test` internally with `insta` snapshot testing.
+This runs `cargo test` in the selected project. If the project uses `insta`,
+`--update` sets `INSTA_UPDATE=always` for that test run.
 
 ### `doc`
 
-Generate documentation from grammar files.
+Use `adze doc <GRAMMAR> [-o <FILE>]` to render Markdown from Rust doc
+comments on an Adze grammar and its items. From a generated project you can pass either the grammar file or the crate
+entry point. These two commands document the same starter grammar.
 
-**Usage:**
 ```bash
-adze doc <GRAMMAR> [OPTIONS]
-```
-
-**Arguments:**
-- `<GRAMMAR>` - Path to grammar file
-
-**Options:**
-- `--output, -o <FILE>` - Output file (default: stdout)
-
-**Example:**
-```bash
-# Output to console
 adze doc src/grammar.rs
-
-# Save to file
-adze doc src/grammar.rs --output docs/grammar.md
+adze doc src/lib.rs --output docs/grammar.md
 ```
 
-Extracts documentation from `///` comments in grammar files.
+Without `--output` the command writes Markdown alone to standard output.
+For a project with several grammars, each gets a heading. Use `///` above
+the grammar module, types, variants and fields. Each documented type gets a
+heading with its name and a list of its documented members. Blank lines and Markdown
+indentation are preserved. Literal `#[doc = "..."]` attributes also work.
+Module lookup follows the parser generator. It handles the starter's
+`#[path = "grammar.rs"]` in `src/lib.rs`. Some nested `#[path]` declarations
+resolve differently from rustc. If the reported location is wrong, pass the
+grammar file directly. Macros such as `include_str!` in doc attributes
+are not evaluated.
+
+`--output` (or `-o`) creates missing parent directories. Choose a separate
+Markdown file. The command refuses to replace any source file it read,
+a hard link to a source, a symbolic link or a read-only file. If a module
+is missing or invalid, fix the reported file and run the command again.
+The previous documentation stays in place.
 
 ### `check`
 
-Validate grammar syntax via parser construction.
+Run `adze check <GRAMMAR>` to parse the Rust source and construct the
+grammar's parser tables in a temporary directory. In a starter, use the
+entry point to follow module imports or select the grammar directly.
 
-**Usage:**
 ```bash
-adze check <GRAMMAR>
-```
-
-**Arguments:**
-- `<GRAMMAR>` - Path to grammar file
-
-**Example:**
-```bash
+adze check src/lib.rs
 adze check src/grammar.rs
 ```
 
-**Output:**
-```
-✅ Grammar syntax is valid (1 grammar definition(s))!
-```
+The command finds the grammar mistakes that stop a Cargo build. It doesn't
+check Rust types and names, such as the type that a `transform` returns. Run
+`cargo build` for those.
 
-Fast validation for CI/CD pipelines and editors.
+A valid grammar can still print a warning such as `true` can never match. The
+command succeeds, but the parser reads that text as something else. See
+[literals that can never match](https://github.com/EffortlessMetrics/adze-swarm/blob/main/docs/reference/diagnostics-and-recovery.md#literals-that-can-never-match).
+
+For a Rust syntax error, follow the first file, line and column to the source
+that needs fixing. The numbers start at one. When an imported file fails,
+the next line points to the module declaration. For instance, a missing
+enum name produces `expected identifier`. Restore the name in
+`pub enum Expr` and repeat the check.
+
+All commands that read a grammar refuse source nested more than 4,096 levels
+deep, counting module files inside the files that import them. The error gives
+the position. A long run of tokens without a comma, semicolon or closing brace
+counts as nested, so split a very long expression into several.
+
+If `src/lib.rs` declares `mod rules;` and neither candidate exists,
+the error lists `src/rules.rs` and `src/rules/mod.rs`. Restore the intended file
+or correct the declaration. With `#[path = "custom.rs"]`, check the named
+file instead.
+
+For a nested declaration in `src/rules.rs`, `mod child;` normally uses
+`src/rules/child.rs` or `src/rules/child/mod.rs`. An explicit
+`#[path = "custom.rs"] mod child;` in the same file uses `src/custom.rs`.
+Inside a function or other block, a file module needs an explicit path.
+For example, `fn f() { #[path = "helper.rs"] mod helper; }` in
+`src/rules.rs` reads `src/helper.rs`. Keep only one candidate for a
+declaration and remove any circular imports.
+
+The CLI checks the same Rust module bodies it passes to the generator.
+It does not expand macros or determine your Cargo features. A missing
+required import stops `check`, `stats`, `build` and `doc`. If a missing file
+depends on `#[cfg]`, the first three commands warn and inspect the available
+grammars. Documentation requires every input. Syntax errors in files that are
+present stop all four commands.
+
+As in Rust, `mod r#type;` looks for `type.rs` or `type/mod.rs`. Module
+identifiers use Unicode NFC normalization. An explicit `#[path = "..."]`
+uses the filename as written.
+
+The CLI recognizes constant conditions such as `true`, `any()` and
+`not(any())`. For example, `#[cfg(all())] mod rules;` requires the file.
+If a `cfg_attr` path depends on your target or features, select the
+grammar file directly and run your project's tests with the intended
+Cargo configuration.
 
 ### `stats`
 
-Show parser-construction statistics from the pure-Rust pipeline.
+Use `adze stats <GRAMMAR>` to see the state, symbol and conflict counts
+for each grammar that the parser builder constructs.
 
-**Usage:**
 ```bash
-adze stats <GRAMMAR>
+adze stats src/lib.rs
 ```
 
-**Arguments:**
-- `<GRAMMAR>` - Path to grammar file
+Under the conflict count, each line names the rules that compete and the
+tokens where they do. See [Find conflicts](https://github.com/EffortlessMetrics/adze-swarm/blob/main/docs/how-to/handle-precedence.md#find-conflicts).
 
-**Example:**
+The counts depend on your grammar and the generator version. A conflict
+alone does not tell you how an ambiguous input will parse. Test the
+expected tree for a specific expression.
+
+### `version`
+
+Run this when reporting an issue or checking which binary is on your
+`PATH`.
+
 ```bash
-adze stats src/grammar.rs
+adze version
 ```
 
-**Output:**
-```
-📊 Grammar statistics:
-  Grammar: simple
-    States: 124
-    Symbols: 67
-    Conflicts: 3
-```
-
-Useful for tracking grammar complexity and growth.
+For the 0.10.0 CLI the output is `adze 0.10.0`. Read the `schema` field
+of a JSON document separately to identify its format version.
 
 ## Dynamic Loading
 
-### Supported Formats
+Dynamic parsing is unavailable. `--dynamic` rejects the request before loading
+any shared library or resolving a symbol. Changing `--symbol`, choosing a
+platform-specific library suffix, or rebuilding with the `dynamic` feature does
+not provide a working CLI dynamic parser. Use a trusted Rust grammar with the
+static path instead.
 
-Dynamic loading support is developing. The CLI currently accepts standard
-Tree-sitter library paths, but parse output is not implemented.
+The remaining dynamic-mode contract is tracked in
+[#872](https://github.com/EffortlessMetrics/adze-swarm/issues/872). No supported
+plugin ABI, library validation or platform coverage is implied by the flag.
 
-**Linux:**
-- `.so` files (shared objects)
-- Example: `libtree-sitter-json.so`
+## Execution Trust and Resource Limits
 
-**macOS:**
-- `.dylib` files (dynamic libraries)  
-- Example: `libtree-sitter-json.dylib`
+Static parsing compiles and executes a temporary Rust runner that includes the
+supplied grammar. Treat the grammar, its dependencies and the Cargo build
+configuration as executable code under your normal local trust boundary. This
+is **not a sandbox**; do not run an untrusted grammar on the assumption that Adze
+restricts its filesystem access or prevents code execution.
 
-**Windows:**
-- `.dll` files (dynamic link libraries)
-- Example: `tree-sitter-json.dll`
+The current CLI has no enforced input-size cap, process deadline, bounded
+stdout/stderr capture or process-tree teardown guarantee. It collects the child
+process output before validating it. Output validation is not a memory, CPU,
+stack-depth or arbitrary-code safety guarantee. These process-boundary gaps
+remain tracked in
+[#1066](https://github.com/EffortlessMetrics/adze-swarm/issues/1066).
 
-### Common Library Locations
-
-**System Package Locations:**
-```bash
-# Ubuntu/Debian
-/usr/lib/x86_64-linux-gnu/libtree-sitter-*.so
-
-# Fedora/CentOS
-/usr/lib64/libtree-sitter-*.so
-
-# macOS (Homebrew)
-/opt/homebrew/lib/libtree-sitter-*.dylib
-
-# macOS (MacPorts)
-/opt/local/lib/libtree-sitter-*.dylib
-```
-
-**Language-Specific Locations:**
-```bash
-# Node.js installations
-node_modules/tree-sitter-*/bindings/node/
-
-# Python installations  
-~/.local/lib/python*/site-packages/tree_sitter_*/
-
-# Cargo target directory
-target/release/deps/libtree_sitter_*.so
-```
-
-### Symbol Names
-
-Common symbol naming patterns:
-
-```bash
-# Standard pattern: tree_sitter_{language}
-tree_sitter_json
-tree_sitter_python  
-tree_sitter_javascript
-tree_sitter_rust
-tree_sitter_cpp
-
-# Alternative patterns
-language                    # Generic name
-tree_sitter_{lang}_language # Extended format
-get_language               # Function-style name
-```
-
-Use `nm -D library.so | grep tree_sitter` to find available symbols.
-
-## FFI Safety and Security
-
-### Input Validation
-
-- **Library Path**: Existence and readability checks
-- **Input Files**: Size limits (100MB), UTF-8 validation
-- **Symbol Names**: Alphanumeric + underscore validation
-- **Memory Safety**: Pointer null checks, alignment validation
-
-### Error Handling
-
-- **Library Loading**: Detailed error messages for missing dependencies
-- **Symbol Resolution**: Clear indication of available symbols
-- **Parsing Errors**: Graceful failure with partial results when possible
-- **Stack Protection**: Depth limits prevent stack overflow
-
-### Security Considerations
-
-- **No Code Execution**: Only data extraction from compiled libraries
-- **Sandboxed Operation**: No file system access beyond specified paths
-- **Memory Bounds**: All memory access is bounds-checked
-- **Timeout Protection**: Automatic termination for runaway parsing
+Completed successful runner output must be valid UTF-8 and one JSON payload
+with the requested existing schema and required serializer fields. A nonzero
+child exit remains an error even if stdout looks valid. These checks validate
+the response format. Check the document's diagnostics for syntax problems
+and run typed extraction to validate the values.
 
 ## Environment Variables
 
@@ -358,184 +430,198 @@ Control logging output:
 
 ```bash
 # Show all debug information
-RUST_LOG=debug adze parse --dynamic lib.so input.txt
+RUST_LOG=debug adze parse grammar.rs input.txt
 
 # Show only warnings and errors
 RUST_LOG=warn adze build
 ```
 
-### `ADZE_LOG_PERFORMANCE`
+### `ADZE_RUNNER_CACHE` and `ADZE_RUNNER_CACHE_DIR`
 
-Enable performance monitoring for GLR parsing:
+These control the compiled dependencies that `adze parse` keeps on Linux and
+macOS. Set `ADZE_RUNNER_CACHE=off` to compile everything on each parse. Set
+`ADZE_RUNNER_CACHE_DIR` to a private directory to move them. The
+[CLI README](https://github.com/EffortlessMetrics/adze-swarm/blob/main/cli/README.md#static-runner-builds-and-cache-admission)
+has the default location, the size limit and what turns this off.
 
-```bash
-ADZE_LOG_PERFORMANCE=true cargo test
-```
+### `ADZE_EMIT_ARTIFACTS`
 
-Output example:
-```
-🚀 Forest->Tree conversion: 247 nodes, depth 12, took 0.8ms
-```
+Set `ADZE_EMIT_ARTIFACTS=true` when building a pure-Rust grammar with
+Cargo to inspect the grammar IR and node kinds. See
+[generated artifacts](../guide/parser-generation.md#generated-artifacts)
+for the command and file names.
+
+For CLI diagnostic logging, use [`RUST_LOG`](#rust_log) or `--verbose`.
+`ADZE_LOG_PERFORMANCE` belongs to the
+[experimental builder](https://github.com/EffortlessMetrics/adze-swarm/blob/main/runtime2/src/builder.rs) in the
+[unpublished runtime](https://github.com/EffortlessMetrics/adze-swarm/blob/main/runtime2/Cargo.toml). For timing a command or
+a parse, follow [Performance Optimization](../guide/performance.md).
 
 ### `INSTA_UPDATE`
 
-Control snapshot testing behavior:
+A normal `adze test` removes the inherited `INSTA_UPDATE` value before
+running Cargo in the selected project. Use `adze test --update` only when
+you intend to accept all snapshot changes from the run. It sets
+`INSTA_UPDATE=always` for that child process and can overwrite existing
+snapshots without a review prompt.
+
+For individual review, run Cargo directly in the project directory.
+These POSIX shell commands assume the project uses `insta` and the
+`cargo-insta` tool is installed. Changed tests fail and leave proposed
+snapshots for review.
 
 ```bash
-# Always update snapshots
-INSTA_UPDATE=always adze test
-
-# Never update snapshots (CI mode)
-INSTA_UPDATE=no adze test
+INSTA_UPDATE=new cargo test
+cargo insta review
 ```
 
-## Exit Codes
+See [Test a generated grammar](https://github.com/EffortlessMetrics/adze-swarm/blob/main/docs/how-to/test-grammars.md)
+for an example with the arithmetic starter.
 
-- `0` - Success
-- `1` - General error (parsing failure, invalid grammar, etc.)
-- `2` - Missing feature (e.g., dynamic loading not compiled)
-- `3` - Invalid arguments or usage
-- `4` - File system error (permission denied, file not found)
+## Exit Status
+
+The CLI has these ordinary exit statuses in 0.10.0.
+
+| Status | Meaning |
+| --- | --- |
+| 0 | The command completed, including a request for help or the version. |
+| 1 | The command failed, for example because a grammar is missing or dynamic parsing is unavailable. |
+| 2 | Argument parsing failed, for example because a required input is missing or a format name is invalid. |
+
+[`doctor`](#doctor) also uses 1 for a setup blocker and 2 for an
+incomplete check or internal error. Look for its report before interpreting
+the number. An interruption by a signal can have a different status.
+The CLI can report a child process's status in a diagnostic and return
+its own failure code.
+
+A successful `parse` can still carry a recovered document or diagnostics.
+Check `metadata.outcome` and `diagnostics` in `document-json` to decide
+whether the syntax was clean.
 
 ## Configuration Files
 
 ### `rust-toolchain.toml`
 
-Adze requires specific toolchain configuration:
+The repository tests the following Rust toolchain pin. The workspace and current
+`adze`, `adze-tool`, and `adze-cli` manifests declare `rust-version = "1.95.0"`.
+Use the tested pin for checkout-based development:
 
 ```toml
 [toolchain]
-channel = "1.92"
-edition = "2024"
+channel = "1.95.0"
 components = ["rustfmt", "clippy"]
 ```
 
+The package edition belongs in `Cargo.toml` (`edition = "2024"`), rather than
+inside the `[toolchain]` table.
+
 ### `.gitignore` Additions
 
-Generated parser files to ignore:
+In a new Cargo project, exclude the build output directory. Check the
+existing rules before adding an entry.
 
 ```gitignore
-# Adze generated files
-target/
-parser.c
-tree_sitter/
-src/tree_sitter/
-grammar.json
-node-types.json
+/target/
 ```
+
+Cargo puts the generated Rust parser in `OUT_DIR`. Keep your grammar
+source, `build.rs` and any hand-written scanner files under version
+control. Check [where Cargo writes the generated files](../guide/parser-generation.md#generated-artifacts)
+if you use custom build directories.
 
 ## Troubleshooting
 
-### Common Issues
+### Dynamic Requests
 
-**"symbol not found"**
-```bash
-# Check available symbols
-nm -D library.so | grep tree_sitter
+`adze parse --dynamic ...` is intentionally unavailable. It does not become a
+supported parser by changing a library path, exported symbol or Cargo feature.
+Use the static Rust grammar path; see [Dynamic Loading](#dynamic-loading).
 
-# Try common symbol names once dynamic parse output is implemented
-adze parse --dynamic lib.so input.txt --symbol language
-adze parse --dynamic lib.so input.txt --symbol get_language
-```
+### Static Runner Failures
 
-**"library not found"**
-```bash
-# Check library path
-ls -la /path/to/library.so
+Read stderr for the build or runner error. Check the grammar and input paths,
+the available Rust toolchain, and the referenced dependencies. Successful
+output goes to stdout; do not combine stderr with stdout when consuming JSON.
 
-# Check dependencies
-ldd /path/to/library.so
+Tree, S-expression and DOT rendering retain the existing recursive JSON decoder
+limit. JSON forwarding has separate deep-output controls, but those controls do
+not establish an arbitrary-depth or bounded-resource guarantee. Changing to GLR
+is not a general cure for a renderer-depth or process-resource failure.
 
-# Install system dependencies
-sudo apt install libtree-sitter-dev  # Ubuntu
-brew install tree-sitter              # macOS
-```
-
-**"Dynamic loading not enabled"**
-```bash
-# Rebuild with dynamic feature
-cargo build --features dynamic
-
-# Or install with dynamic support
-cargo install adze-cli --features dynamic
-```
-
-**"Parse tree too deep"**
-- Indicates possible grammar recursion
-- Check for left-recursive rules
-- Use GLR mode for ambiguous grammars
-
-**"Input too large"**
-- Files over 100MB require streaming
-- Consider splitting large inputs
-- Use incremental parsing for large files
-
-### Debug Mode
-
-Enable verbose debugging:
+### Debugging and Repeated Parsing
 
 ```bash
-adze --verbose parse --dynamic lib.so input.txt
+adze --verbose parse grammar.rs input.txt
 ```
 
-Shows:
-- Library loading steps
-- Symbol resolution details  
-- Failure point for currently unsupported parse modes
-
-### Performance Tips
-
-1. **Use Rust `grammar::parse`** for current parser execution
-2. **Enable Performance Monitoring** to identify bottlenecks
-3. **Treat CLI parse output formats as future work**
-4. **Limit Text Length** in serialization for large trees
-5. **Use GLR Runtime** for best performance and features
+Each static parse creates a temporary runner and invokes Cargo. The first
+one also compiles Adze and its dependencies. The CLI
+[keeps those](https://github.com/EffortlessMetrics/adze-swarm/blob/main/cli/README.md#static-runner-builds-and-cache-admission)
+for later parses. It always generates and compiles the parser from the
+current grammar. Reusing the finished runner is still open under
+[#1067](https://github.com/EffortlessMetrics/adze-swarm/issues/1067). Applications that repeatedly
+parse with an already compiled grammar can call `grammar::parse` or
+`grammar::parse_document` directly. No relative speed or GLR performance claim
+follows from this advice.
 
 ## Integration Examples
 
 ### Shell Scripting
 
-```bash
-#!/bin/bash
-# Future sketch: parse all Python files in a directory once CLI parse output exists
+This example records document output from a trusted static grammar. It reports
+command completion only; downstream tooling must inspect the document's
+canonical outcome and diagnostics to decide whether parsing was clean.
 
-for file in *.py; do
-    result=$(adze parse --dynamic libtree-sitter-python.so "$file" --format json)
-    status=$(echo "$result" | jq -r '.status')
-    
-    if [ "$status" = "ok" ]; then
-        echo "✅ $file parsed successfully"
-    else
-        echo "❌ $file failed to parse"
-    fi
-done
+```bash
+#!/usr/bin/env bash
+set -eu
+
+output=$(mktemp)
+trap 'rm -f -- "$output"' EXIT
+
+if adze parse grammar.rs input.txt --output document-json >"$output"; then
+    cat "$output"
+    printf '%s\n' 'Document emitted; inspect its outcome and diagnostics.' >&2
+else
+    printf '%s\n' 'Adze command failed; see stderr.' >&2
+    exit 1
+fi
 ```
 
 ### CI/CD Pipeline
+
+For a project with a committed `Cargo.lock`, run these steps from the
+project root with the CLI on `PATH`. Pass the snapshot policy directly
+to Cargo.
 
 ```yaml
 # GitHub Actions example
 - name: Validate Grammar
   run: adze check src/grammar.rs
 
-- name: Test Grammar  
-  run: adze test --update=no
-
-- name: Run Parser Tests
-  run: cargo test
+- name: Test Grammar
+  env:
+    INSTA_UPDATE: "no"
+  run: cargo test --locked
 ```
 
 ### Editor Integration
 
+In a starter project with `adze` on `PATH`, add this task to
+`.vscode/tasks.json`. If the file already has a `tasks` array, append
+just the task object.
+
 ```json
-// VS Code task
 {
-    "label": "Check Current Grammar",
-    "type": "shell", 
-    "command": "adze",
-    "args": [
-        "check",
-        "src/grammar.rs"
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Check Adze grammar",
+            "type": "process",
+            "command": "adze",
+            "args": ["check", "src/grammar.rs"],
+            "problemMatcher": []
+        }
     ]
 }
 ```

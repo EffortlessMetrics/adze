@@ -1,26 +1,60 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use xshell::Shell;
+use xtask::proof;
 
+mod api_facade;
+mod api_snapshot;
 mod badges;
 mod baseline;
 mod bench;
+/// Shared `cargo test` flag table (#1058); the library target exposes it as
+/// `xtask::cargo_flags`. `dead_code` is allowed because the binary only
+/// reaches the subset consumed through `mod executed_proof`.
+#[allow(dead_code)]
+mod cargo_flags;
 mod ci_plan;
 mod corpus;
 mod dashboard;
 mod debug_blocks;
 mod doctor;
+/// Local release receipts use the result parser. The proof CLI shares
+/// the library implementation with its integration tests.
+#[allow(dead_code)]
+mod executed_proof;
 mod fixtures;
 mod golden;
 mod goto_indexing;
-mod grammar_json;
 mod lint;
+mod local_registry;
+mod local_release_capture;
+mod local_release_command;
+mod local_release_install;
+mod local_release_predicates;
+mod local_release_receipt;
 mod no_mangle;
 mod perf_receipt;
 mod policy;
 mod profile;
+mod promotion_packet;
 mod publish_install;
+mod queue_admission;
+mod release_api;
+mod release_graph;
 mod ripr;
+// Use the exact CLI backends. xtask is private and never enters the release graph.
+#[cfg(target_os = "linux")]
+#[path = "../../cli/src/runner_process.rs"]
+mod runner_process;
+#[cfg(windows)]
+#[path = "../../cli/src/runner_windows.rs"]
+mod runner_windows;
+#[cfg(windows)]
+#[path = "../../cli/src/runner_windows_handles.rs"]
+mod runner_windows_handles;
+#[cfg(windows)]
+#[path = "../../cli/src/runner_windows_request.rs"]
+mod runner_windows_request;
 mod test_grammars;
 mod test_local_grammars;
 
@@ -33,7 +67,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Generate golden test files from tree-sitter
+    /// Generate golden node types (from the tree-sitter CLI, except arithmetic)
     GenerateGolden {
         /// Grammar to generate golden files for
         #[arg(value_enum)]
@@ -42,7 +76,7 @@ enum Commands {
         #[arg(short, long)]
         force: bool,
     },
-    /// Compare generated output against golden files
+    /// Compare Adze's node types with one grammar's golden file
     DiffGolden {
         /// Grammar to compare
         #[arg(value_enum)]
@@ -51,7 +85,7 @@ enum Commands {
         #[arg(short, long)]
         verbose: bool,
     },
-    /// Update golden files with current output
+    /// Update the arithmetic golden file with Adze's current output
     UpdateGolden {
         /// Grammar to update
         #[arg(value_enum)]
@@ -69,7 +103,9 @@ enum Commands {
         #[arg(short, long, default_value = "./corpus")]
         target: String,
     },
-    /// Test grammars against Tree-sitter corpus
+    /// Check that Adze can build a parser from each downloaded grammar.
+    ///
+    /// Does not run the parsers or the grammars' own corpus tests.
     TestCorpus {
         /// Path to corpus directory
         #[arg(short, long, default_value = "./corpus")]
@@ -78,7 +114,7 @@ enum Commands {
         #[arg(short, long, default_value = "./target/corpus-results")]
         output: String,
     },
-    /// Test a specific grammar from the corpus
+    /// Check that Adze can build a parser from one downloaded grammar
     TestGrammar {
         /// Grammar name (e.g., javascript, rust, python)
         grammar: String,
@@ -101,15 +137,15 @@ enum Commands {
         #[arg(short, long, default_value = "./dashboard")]
         dir: String,
     },
-    /// Test top 20 grammars for compatibility
+    /// Download 20 popular grammars and check that Adze can build a parser from each
     TestGrammars {
         /// Output format
         #[arg(short, long, value_enum, default_value = "markdown")]
         format: OutputFormat,
     },
-    /// Test local grammar examples
+    /// Build a parser from each local grammar example
     TestLocal,
-    /// Test fixture grammars with pure-Rust backend
+    /// Build a parser from a grammar submodule with the pure-Rust backend
     TestPureRust {
         /// Grammar to test (python, rust, c)
         #[arg(value_enum)]
@@ -132,7 +168,7 @@ enum Commands {
         /// Profile type: cpu or memory
         #[arg(value_enum)]
         profile_type: ProfileType,
-        /// Grammar to profile
+        /// Grammar to profile (only arithmetic has a parser benchmark)
         #[arg(value_enum)]
         grammar: ProfileGrammar,
         /// Fixture size
@@ -155,11 +191,29 @@ enum Commands {
         #[arg(long, default_value = "5.0")]
         threshold: f64,
     },
-    /// Print advisory performance receipt commands for product benchmark smoke.
+    /// Plan or run advisory product performance receipts.
     PerfReceipt {
         /// Receipt profile to print.
         #[arg(long, value_enum, default_value = "product-smoke")]
         profile: PerfReceiptProfile,
+        /// Actually run correctness oracle + timed product paths and emit a JSON receipt.
+        #[arg(long)]
+        run: bool,
+        /// Write the JSON receipt to this path (only with --run).
+        #[arg(long)]
+        output: Option<std::path::PathBuf>,
+        /// Runner class recorded in the receipt (e.g. developer-workstation, cx53).
+        #[arg(long, default_value = "developer-workstation")]
+        runner_class: String,
+        /// Timed iterations per case (only with --run).
+        #[arg(long, default_value = "30")]
+        iterations: u32,
+        /// Warmup iterations per case (only with --run).
+        #[arg(long, default_value = "3")]
+        warmup: u32,
+        /// Baseline receipt JSON to compare against (advisory, only with --run).
+        #[arg(long)]
+        compare: Option<std::path::PathBuf>,
     },
     /// Run local environment doctor checks (toolchain, targets, workspace)
     Doctor,
@@ -181,24 +235,22 @@ enum Commands {
         #[arg(long)]
         check: bool,
     },
-    /// Run all lint checks (fmt -> no-mangle -> debug-block validator -> clippy)
+    /// Check formatting, no-mangle attributes, debug blocks and Clippy
     ///
-    /// Examples:
-    ///   cargo xtask lint --fast               # 3-5s: fmt/validator/no-mangle + clippy on core crates
-    ///   cargo xtask lint --changed-only       # pre-commit mirror (staged .rs)
-    ///   cargo xtask lint --since origin/main  # PR-diff mirror
-    ///   cargo xtask lint --fix                # auto-fix formatting and debug blocks
+    /// By default Clippy checks the workspace with all features. Use
+    /// `cargo xtask lint --fast` for one Clippy run on the seven core crates.
+    /// Either mode returns an error if Clippy fails or cannot start.
     Lint {
-        /// Auto-fix debug blocks (adds `// );` where missing) and run `cargo fmt` write-mode
+        /// Apply cargo fmt and repair missing debug-block closers
         #[arg(long)]
         fix: bool,
-        /// Only scan staged .rs files (uses Git index)
-        #[arg(long)]
+        /// Limit the debug-block scan to staged Rust files
+        #[arg(long, conflicts_with = "since")]
         changed_only: bool,
-        /// Scan diff since a Git rev/range (e.g. `main`, `origin/main`, `abc123..HEAD`)
+        /// Limit the debug-block scan to Rust files changed from REV's merge base with HEAD
         #[arg(long, value_name = "REV")]
         since: Option<String>,
-        /// Fast mode: skip self-tests and limit clippy to core crates (3-5s checks)
+        /// Run Clippy on the seven core crates with default features
         #[arg(long)]
         fast: bool,
         /// Extra args passed to `cargo clippy` after `--`
@@ -232,12 +284,13 @@ enum Commands {
         #[arg(long)]
         fix: bool,
         /// Only check staged .rs files in the index.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "since")]
         changed_only: bool,
         /// Only check files changed since REV.
         #[arg(long, value_name = "REV")]
         since: Option<String>,
         /// Files to check (defaults to Git-tracked .rs files).
+        #[arg(conflicts_with = "since")]
         files: Vec<String>,
     },
     /// Check Rust source for bare #[no_mangle] attributes.
@@ -254,7 +307,7 @@ enum Commands {
     ///
     /// See docs/NO_PANIC_POLICY.md.
     CheckNoPanicFamily {
-        /// Operating mode: advisory | blocking-allowlist | blocking-strict
+        /// Operating mode: advisory | blocking-allowlist | blocking-strict | blocking-ceiling
         #[arg(long, default_value = "advisory")]
         mode: String,
     },
@@ -263,6 +316,16 @@ enum Commands {
         /// Treat every finding as a new entry, ignoring existing matches.
         #[arg(long)]
         baseline: bool,
+    },
+    /// Regenerate policy/no-panic-production-ceiling.toml from the current scan.
+    GenerateNoPanicCeiling,
+    /// Link panic locations in a replay or test log to the no-panic ledgers.
+    ///
+    /// Fails for production panics, unresolved locations or malformed headers.
+    /// An empty report does not verify the outcome of the original run.
+    NoPanicClassifyLog {
+        /// Log file containing Rust panic reports
+        log: std::path::PathBuf,
     },
     /// Verify non-Rust files against policy/non-rust-allowlist.toml.
     CheckFilePolicy {
@@ -278,6 +341,13 @@ enum Commands {
     },
     /// Run every policy check and emit a combined Markdown report.
     PolicyReport,
+    /// Require an explicit package.publish value in every workspace manifest.
+    CheckPublishStance,
+    /// Check package metadata and run cargo package --locked --list with VCS checks.
+    CheckPublishable {
+        /// Limit the check to this release crate.
+        crate_name: Option<String>,
+    },
     /// Verify workspace packages against policy/package-boundary.toml.
     CheckPackageBoundary {
         /// Operating mode: advisory | blocking-allowlist | blocking-strict
@@ -290,6 +360,43 @@ enum Commands {
         /// can track remaining work without making main permanently red.
         #[arg(long)]
         release_gate: bool,
+    },
+    /// Generate policy/release-graph.toml from the ledger-published crate set.
+    GenerateReleaseGraph,
+    /// Verify the committed release graph matches the ledger-selected order.
+    CheckReleaseGraph,
+    /// Print committed release-graph ordered crate names (one per line).
+    PrintReleaseGraph {
+        /// Calculate the order from Cargo's publishable workspace members for comparison.
+        #[arg(long)]
+        from_workspace: bool,
+        /// Validate the order against Cargo and include versions and dependencies.
+        #[arg(long, conflicts_with = "from_workspace")]
+        describe: bool,
+    },
+    /// Prove the package-first starter flow from an isolated local registry.
+    ///
+    /// Pre-release evidence only (#856). Use `--dry-run` to inspect the plan
+    /// without creating registries or publishing packages.
+    VerifyLocalReleaseInstall {
+        /// Exact workspace version to publish into the local registry.
+        #[arg(long)]
+        version: String,
+        /// CLI package to install from the local registry.
+        #[arg(long, default_value = local_release_install::DEFAULT_CLI_CRATE)]
+        cli_crate: String,
+        /// Binary expected after install.
+        #[arg(long, default_value = local_release_install::DEFAULT_CLI_BIN)]
+        bin: String,
+        /// Print the command plan without touching registries.
+        #[arg(long)]
+        dry_run: bool,
+        /// Export the receipt JSON to a new file outside the retained evidence directory.
+        #[arg(long)]
+        receipt_out: Option<std::path::PathBuf>,
+        /// Retain source, original/served archives and partial evidence in a new directory outside the checkout.
+        #[arg(long)]
+        artifacts_out: Option<std::path::PathBuf>,
     },
     /// Verify a published crates.io CLI install in an isolated temp root.
     ///
@@ -328,11 +435,74 @@ enum Commands {
         #[arg(long, default_value = "blocking")]
         mode: String,
     },
-    /// Validate .adze/goals/active.toml: fields present, IDs unique, references valid.
-    CheckActiveGoal {
+    /// Validate .allow current-v2 bootstrap parity with legacy doc-artifacts (#916).
+    CheckSpecSystem {
         /// Operating mode: advisory (warnings only) | blocking (fail on errors).
         #[arg(long, default_value = "blocking")]
         mode: String,
+    },
+    /// Cheap merge-queue admission (#1026): emit/validate/revoke admission records.
+    QueueAdmission {
+        #[command(subcommand)]
+        action: Box<QueueAdmissionAction>,
+    },
+    /// Durable executed-proof receipts (#1058): run the stable canary and
+    /// retain the receipt, or re-validate a retained receipt.
+    Proof {
+        #[command(subcommand)]
+        action: Box<ProofAction>,
+    },
+    /// Generate or check the promotion packet from one typed schema (#1123).
+    PromotionPacket {
+        /// Selected candidate swarm SHA.
+        #[arg(long)]
+        source: String,
+        /// Public target SHA (EffortlessMetrics/adze).
+        #[arg(long)]
+        public_target: String,
+        /// Release version.
+        #[arg(long, default_value = "0.10.0")]
+        version: String,
+        /// Output directory for promotion-packet-<version>.{md,json}.
+        #[arg(long)]
+        output: Option<std::path::PathBuf>,
+        /// Regenerate into a temp dir and diff against docs/release/.
+        #[arg(long)]
+        check: bool,
+        /// Receipt JSON file(s) to attach (repeatable).
+        #[arg(long = "receipt")]
+        receipts: Vec<std::path::PathBuf>,
+    },
+    /// Generate or compare the release-graph API inventory, including hidden public items.
+    ApiInventory {
+        /// Compare without rewriting the baseline.
+        #[arg(long)]
+        check: bool,
+        /// Path for a separate review copy or its baseline.
+        #[arg(long)]
+        output: Option<std::path::PathBuf>,
+    },
+    /// Generate or check a machine-readable `adze` public-API snapshot (#1072).
+    ///
+    /// Without `--check`, writes the selected profile. Use `--all-profiles --check`
+    /// for a read-only comparison against every checked-in runtime profile.
+    ApiSnapshot {
+        /// Feature profile: default|native-glr|serialization|ts-compat|tree-sitter-standard|tree-sitter-c2rust.
+        #[arg(long, default_value = "default")]
+        profile: String,
+        /// Check every profile separately. Requires --check. Uses the workspace baseline files.
+        #[arg(long, requires = "check", conflicts_with_all = ["profile", "output"])]
+        all_profiles: bool,
+        /// Snapshot/baseline path (default: docs/status/api-snapshot/adze-<profile>.json).
+        #[arg(long)]
+        output: Option<std::path::PathBuf>,
+        /// Diff mode: fail on unintentional public-API change.
+        #[arg(long)]
+        check: bool,
+        /// Check that policy/api-facade.toml classifies every item in the
+        /// checked-in baselines. Needs no nightly compiler.
+        #[arg(long, conflicts_with_all = ["profile", "output", "all_profiles", "check"])]
+        classification: bool,
     },
     /// Compute the CI plan for the current PR (LEM + lane selection).
     ///
@@ -400,16 +570,12 @@ impl From<ProfileType> for profile::ProfileType {
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
 enum ProfileGrammar {
-    Python,
-    Javascript,
     Arithmetic,
 }
 
 impl From<ProfileGrammar> for profile::ProfileGrammar {
     fn from(pg: ProfileGrammar) -> Self {
         match pg {
-            ProfileGrammar::Python => profile::ProfileGrammar::Python,
-            ProfileGrammar::Javascript => profile::ProfileGrammar::Javascript,
             ProfileGrammar::Arithmetic => profile::ProfileGrammar::Arithmetic,
         }
     }
@@ -434,13 +600,17 @@ impl From<FixtureSize> for profile::FixtureSize {
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug)]
 enum PerfReceiptProfile {
+    /// Arithmetic and CLI startup (schema 1).
     ProductSmoke,
+    /// Add generated GLR, recovery, projections, query and table generation (schema 2).
+    ProductPaths,
 }
 
 impl From<PerfReceiptProfile> for perf_receipt::Profile {
     fn from(profile: PerfReceiptProfile) -> Self {
         match profile {
             PerfReceiptProfile::ProductSmoke => perf_receipt::Profile::ProductSmoke,
+            PerfReceiptProfile::ProductPaths => perf_receipt::Profile::ProductPaths,
         }
     }
 }
@@ -467,7 +637,170 @@ impl Grammar {
     }
 }
 
+#[derive(Subcommand)]
+enum ProofAction {
+    /// Run the stable canary (or --command) and write ProofReceipt JSON +
+    /// raw log. Mirrors `--receipt-out` idiom: --ledger selects the receipt
+    /// JSON path, defaulting to <out>/proof-receipt.json.
+    Run {
+        /// Fresh attempt directory for proof-receipt.json and raw-output.log.
+        #[arg(long)]
+        out: std::path::PathBuf,
+        /// Unused receipt JSON path (defaults to <out>/proof-receipt.json).
+        #[arg(long)]
+        ledger: Option<std::path::PathBuf>,
+        /// Override the exercised `cargo test ...` command. Uncaptured runs retain diagnostics and use libtest --logfile for named outcomes.
+        /// Captured runs require complete libtest stdout outcomes.
+        #[arg(long)]
+        command: Option<String>,
+    },
+    /// Execute a group of package-wide support commands or recheck its saved outputs.
+    PackageWide {
+        /// Group to select. "all" runs every group in sequence and can take a long time.
+        #[arg(long, value_parser = proof::package_wide::group_names())]
+        group: String,
+        /// New results directory outside the checkout, or the existing directory for --check.
+        #[arg(long)]
+        out: std::path::PathBuf,
+        /// Check the saved rows against this clean revision and rustc without running tests.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Re-check a saved attempt, not the outcome of a newer run.
+    Validate {
+        /// Require a pre-run inventory of selected ignored IDs for each executable.
+        #[arg(long)]
+        require_ignore_intent: bool,
+        /// Receipt JSON path.
+        #[arg(long)]
+        receipt: Option<std::path::PathBuf>,
+        /// Alias of --receipt.
+        #[arg(long)]
+        ledger: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
+enum QueueAdmissionAction {
+    /// Emit a deterministic admission record binding H to proof/review evidence.
+    Emit {
+        #[arg(long)]
+        repository: String,
+        #[arg(long)]
+        pr: u64,
+        #[arg(long)]
+        head: String,
+        #[arg(long = "scope-issue")]
+        scope_issues: Vec<u64>,
+        #[arg(long)]
+        acceptance_ref: Option<String>,
+        #[arg(long)]
+        proof_command: String,
+        #[arg(long)]
+        proof_summary: String,
+        #[arg(long)]
+        proof_ref: String,
+        #[arg(long)]
+        proof_digest: Option<String>,
+        #[arg(long)]
+        proof_file: Option<std::path::PathBuf>,
+        #[arg(long)]
+        reviewer: String,
+        #[arg(long, value_enum, default_value = "approved")]
+        verdict: ReviewVerdictArg,
+        #[arg(long)]
+        findings_ref: String,
+        #[arg(long)]
+        requester: String,
+        #[arg(long)]
+        integration_sha: Option<String>,
+        #[arg(long = "group-pr")]
+        group_prs: Vec<u64>,
+        #[arg(long)]
+        decided_at: Option<String>,
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
+    /// Validate a record against live PR state from a fixture JSON (offline seam).
+    Validate {
+        #[arg(long)]
+        record: std::path::PathBuf,
+        #[arg(long)]
+        live: std::path::PathBuf,
+    },
+    /// Revoke/withdraw a record; validation then fails closed.
+    Revoke {
+        #[arg(long)]
+        record: std::path::PathBuf,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        at: Option<String>,
+        #[arg(long)]
+        withdraw: bool,
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum ReviewVerdictArg {
+    Approved,
+    ChangesRequested,
+    Commented,
+}
+impl From<ReviewVerdictArg> for queue_admission::ReviewVerdict {
+    fn from(v: ReviewVerdictArg) -> Self {
+        match v {
+            ReviewVerdictArg::Approved => queue_admission::ReviewVerdict::Approved,
+            ReviewVerdictArg::ChangesRequested => queue_admission::ReviewVerdict::ChangesRequested,
+            ReviewVerdictArg::Commented => queue_admission::ReviewVerdict::Commented,
+        }
+    }
+}
+
+/// Stack for the worker thread that runs the CLI (#1098).
+///
+/// Windows reserves only 1 MiB for the main thread. The clap-derived
+/// `Commands` dispatch uses a large fraction of that in debug builds, so
+/// `verify-local-release-install --dry-run` could overflow the main stack
+/// before printing its plan. Running the real entry point on a spawned
+/// thread with an explicit large stack removes that ceiling regardless of
+/// the PE stack reserve.
+const CLI_WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 fn main() -> Result<()> {
+    // The native job's bootstrap must run in this executable, before clap
+    // or the CLI worker gets to see its private handle arguments.
+    #[cfg(windows)]
+    if let Some(result) = runner_windows::bootstrap_if_requested() {
+        std::process::exit(result? as i32);
+    }
+    let result = run_worker();
+    #[cfg(any(target_os = "linux", windows))]
+    if let Err(error) = &result {
+        local_release_capture::relay_cancellation(error);
+    }
+    result
+}
+
+fn run_worker() -> Result<()> {
+    match std::thread::Builder::new()
+        .name("xtask-cli".to_string())
+        .stack_size(CLI_WORKER_STACK_SIZE)
+        .spawn(run_cli)
+    {
+        Ok(handle) => match handle.join() {
+            Ok(result) => result,
+            Err(payload) => std::panic::resume_unwind(payload),
+        },
+        // Fall back to running inline if the worker cannot be spawned.
+        Err(_) => run_cli(),
+    }
+}
+
+fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     let sh = Shell::new()?;
 
@@ -488,29 +821,24 @@ fn main() -> Result<()> {
             golden::generate_golden(&sh, grammar, force)?;
         }
         Commands::DiffGolden { grammar, verbose } => {
-            golden::diff_golden(&sh, grammar, verbose)?;
+            golden::diff_golden(grammar, verbose)?;
         }
         Commands::UpdateGolden { grammar } => {
-            golden::update_golden(&sh, grammar)?;
+            golden::update_golden(grammar)?;
         }
         Commands::TestGolden { verbose } => {
-            golden::test_all_golden(&sh, verbose)?;
+            golden::test_all_golden(verbose)?;
         }
         Commands::DownloadCorpus { target } => {
             corpus::download_corpus(std::path::Path::new(&target))?;
         }
         Commands::TestCorpus { corpus, output } => {
             let runner = corpus::CorpusRunner::new(corpus.into(), output.into());
-            let results = runner.run_all()?;
-            println!(
-                "\nCorpus test complete: {:.1}% pass rate",
-                results.pass_rate
-            );
+            runner.run_all()?;
         }
         Commands::TestGrammar { grammar, corpus } => {
             let runner = corpus::CorpusRunner::new(corpus.into(), "./target/corpus-results".into());
-            let result = runner.test_grammar(&grammar)?;
-            println!("Grammar {} status: {:?}", grammar, result.status);
+            runner.run_one(&grammar)?;
         }
         Commands::DashboardData { input, output } => {
             dashboard::generate_dashboard_data(
@@ -521,14 +849,14 @@ fn main() -> Result<()> {
         Commands::InitDashboard { dir } => {
             dashboard::init_dashboard(std::path::Path::new(&dir))?;
         }
-        Commands::TestGrammars { format: _ } => {
-            test_grammars::run_corpus_tests()?;
+        Commands::TestGrammars { format } => {
+            test_grammars::run_corpus_tests(format)?;
         }
         Commands::TestLocal => {
             test_local_grammars::test_local_grammars()?;
         }
         Commands::TestPureRust { grammar, verbose } => {
-            test_grammars::test_pure_rust(&sh, grammar, verbose)?;
+            test_grammars::test_pure_rust(grammar, verbose)?;
         }
         Commands::Bench {
             save_baseline,
@@ -545,16 +873,34 @@ fn main() -> Result<()> {
             profile::profile(&sh, profile_type.into(), grammar.into(), size.into(), json)?;
         }
         Commands::SaveBaseline { version } => {
-            baseline::save_baseline(&sh, &version)?;
+            baseline::save_baseline(&proof::workspace_root()?, &version)?;
         }
         Commands::CompareBaseline {
             baseline_version,
             threshold,
         } => {
-            baseline::compare_baseline(&sh, &baseline_version, threshold)?;
+            baseline::compare_baseline(&proof::workspace_root()?, &baseline_version, threshold)?;
         }
-        Commands::PerfReceipt { profile } => {
-            perf_receipt::run(profile.into())?;
+        Commands::PerfReceipt {
+            profile,
+            run,
+            output,
+            runner_class,
+            iterations,
+            warmup,
+            compare,
+        } => {
+            perf_receipt::run(
+                profile.into(),
+                &perf_receipt::RunOptions {
+                    run,
+                    output,
+                    runner_class,
+                    iterations,
+                    warmup,
+                    compare,
+                },
+            )?;
         }
         Commands::Lint {
             fix,
@@ -594,11 +940,17 @@ fn main() -> Result<()> {
             fixtures::info_fixtures(&dir)?;
         }
         Commands::CheckNoPanicFamily { mode } => {
-            let mode = policy::Mode::parse(&mode)?;
+            let mode = policy::no_panic::CheckMode::parse(&mode)?;
             policy::no_panic::run_check(mode)?;
         }
         Commands::NoPanicPropose { baseline } => {
             policy::no_panic::run_propose(baseline)?;
+        }
+        Commands::GenerateNoPanicCeiling => {
+            policy::no_panic::run_generate_ceiling()?;
+        }
+        Commands::NoPanicClassifyLog { log } => {
+            policy::no_panic::run_classify_log(&log)?;
         }
         Commands::CheckFilePolicy { mode } => {
             let mode = policy::Mode::parse(&mode)?;
@@ -611,9 +963,42 @@ fn main() -> Result<()> {
         Commands::PolicyReport => {
             policy::report::run()?;
         }
+        Commands::CheckPublishStance => policy::package_boundary::check_publish_stance()?,
         Commands::CheckPackageBoundary { mode, release_gate } => {
             let mode = policy::Mode::parse(&mode)?;
             policy::package_boundary::run_check(mode, release_gate)?;
+        }
+        Commands::GenerateReleaseGraph => {
+            release_graph::run_generate()?;
+        }
+        Commands::CheckReleaseGraph => {
+            release_graph::run_check()?;
+        }
+        Commands::CheckPublishable { crate_name } => {
+            release_graph::check_publishable(crate_name.as_deref())?
+        }
+        Commands::PrintReleaseGraph {
+            from_workspace,
+            describe,
+        } => {
+            release_graph::run_print(from_workspace, describe)?;
+        }
+        Commands::VerifyLocalReleaseInstall {
+            version,
+            cli_crate,
+            bin,
+            dry_run,
+            receipt_out,
+            artifacts_out,
+        } => {
+            local_release_install::run(
+                &version,
+                &cli_crate,
+                &bin,
+                dry_run,
+                receipt_out.as_deref(),
+                artifacts_out.as_deref(),
+            )?;
         }
         Commands::VerifyCratesIoInstall {
             crate_name,
@@ -631,8 +1016,135 @@ fn main() -> Result<()> {
         Commands::CheckDocArtifacts { mode } => {
             policy::doc_artifacts::run(&mode)?;
         }
-        Commands::CheckActiveGoal { mode } => {
-            policy::active_goal::run(&mode)?;
+        Commands::CheckSpecSystem { mode } => {
+            policy::spec_system::run(&mode)?;
+        }
+        Commands::QueueAdmission { action } => match *action {
+            QueueAdmissionAction::Emit {
+                repository,
+                pr,
+                head,
+                scope_issues,
+                acceptance_ref,
+                proof_command,
+                proof_summary,
+                proof_ref,
+                proof_digest,
+                proof_file,
+                reviewer,
+                verdict,
+                findings_ref,
+                requester,
+                integration_sha,
+                group_prs,
+                decided_at,
+                out,
+            } => {
+                queue_admission::run_emit(queue_admission::EmitArgs {
+                    repository,
+                    pr,
+                    head,
+                    scope_issues,
+                    acceptance_ref,
+                    proof_command,
+                    proof_summary,
+                    proof_ref,
+                    proof_digest,
+                    proof_file,
+                    reviewer,
+                    verdict: verdict.into(),
+                    findings_ref,
+                    requester,
+                    integration_sha,
+                    group_prs,
+                    decided_at,
+                    out,
+                })?;
+            }
+            QueueAdmissionAction::Validate { record, live } => {
+                queue_admission::run_validate(&record, &live)?
+            }
+            QueueAdmissionAction::Revoke {
+                record,
+                reason,
+                at,
+                withdraw,
+                out,
+            } => queue_admission::run_revoke(&record, &reason, at, withdraw, out.as_deref())?,
+        },
+        Commands::Proof { action } => match *action {
+            ProofAction::Run {
+                out,
+                ledger,
+                command,
+            } => {
+                let written =
+                    proof::run_stable_canary(&out, ledger.as_deref(), command.as_deref())?;
+                println!("proof receipt: {}", written.display());
+            }
+            ProofAction::PackageWide { group, out, check } => {
+                proof::package_wide::run(&group, &out, check)?;
+            }
+            ProofAction::Validate {
+                receipt,
+                ledger,
+                require_ignore_intent,
+            } => {
+                let path = receipt
+                    .or(ledger)
+                    .ok_or_else(|| anyhow::anyhow!("--receipt (or --ledger) is required"))?;
+                if require_ignore_intent {
+                    proof::validate_receipt_with_mode(&path, true)?;
+                    println!(
+                        "proof receipt valid with listed ignore intent: {}",
+                        path.display()
+                    );
+                } else {
+                    proof::validate_receipt_file(&path)?;
+                    println!("proof receipt valid: {}", path.display());
+                }
+            }
+        },
+        Commands::PromotionPacket {
+            source,
+            public_target,
+            version,
+            output,
+            check,
+            receipts,
+        } => {
+            promotion_packet::run(promotion_packet::PacketArgs {
+                source,
+                public_target,
+                version,
+                output,
+                check,
+                receipts,
+            })?;
+        }
+        Commands::ApiInventory { check, output } => {
+            release_api::run(&policy::workspace_root()?, output, check)?;
+        }
+        Commands::ApiSnapshot {
+            profile,
+            all_profiles,
+            output,
+            check,
+            classification,
+        } => {
+            let root = policy::workspace_root()?;
+            if classification {
+                api_facade::check(&root)?;
+            } else if all_profiles {
+                api_snapshot::check_all(&root)?;
+            } else {
+                api_snapshot::run(
+                    &root,
+                    api_snapshot::Profile::parse(&profile)?,
+                    output,
+                    check,
+                )?;
+            }
         }
         Commands::CiPlan {
             base,
@@ -669,4 +1181,27 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CLI_WORKER_STACK_SIZE;
+
+    #[test]
+    fn cli_worker_stack_is_well_above_windows_main_thread_default() {
+        // Windows reserves 1 MiB for the main thread (#1098). The worker
+        // stack must stay a large multiple of that so clap dispatch and
+        // the release-install dry-run cannot overflow it.
+        const { assert!(CLI_WORKER_STACK_SIZE >= 8 * 1024 * 1024) }
+    }
+
+    #[test]
+    fn cli_worker_thread_runs_with_configured_stack() {
+        let handle = std::thread::Builder::new()
+            .name("xtask-cli-test".to_string())
+            .stack_size(CLI_WORKER_STACK_SIZE)
+            .spawn(|| 42)
+            .expect("spawn cli worker");
+        assert_eq!(handle.join().expect("join cli worker"), 42);
+    }
 }

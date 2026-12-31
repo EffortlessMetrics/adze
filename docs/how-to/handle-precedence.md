@@ -1,55 +1,225 @@
-# Precedence Troubleshooting
+# Set and test operator precedence
 
-Adze handles operator precedence and associativity using macro attributes. This guide explains how to resolve common precedence issues in your grammar.
+Start with the [calculator from the quickstart](../tutorials/quickstart-10-minutes.md).
+Its `Expr` enum in `calc/src/grammar.rs` gives `Add` level 1 and `Mul` level 2.
+To see how Adze groups an expression, run these commands from `calc`.
 
-## Precedence Attributes
+```sh
+cargo run --quiet --example parse -- "1 + 2 * 3"
+cargo run --quiet --example parse -- "1 + 2 + 3"
+```
 
-- **`#[adze::prec_left(n)]`**: Left-associative (e.g., `1 - 2 - 3` is `(1 - 2) - 3`).
-- **`#[adze::prec_right(n)]`**: Right-associative (e.g., `x = y = 1` is `x = (y = 1)`).
-- **`#[adze::prec(n)]`**: Non-associative (e.g., `x < y < z` is a syntax error).
+```text
+Add(Number(1), (), Mul(Number(2), (), Number(3)))
+Add(Add(Number(1), (), Number(2)), (), Number(3))
+```
 
-Higher numbers bind tighter (have higher precedence).
+In the first tree multiplication sits inside addition because it has the
+higher level. In the second tree the left operand is itself an addition.
+The `()` in each node stands for the operator token.
 
-## Common Patterns
+## Choose a grouping
 
-### Binary Operators
+Put one attribute on each operator variant that needs a precedence level.
+Operators in the same group can share a level. The highest level is 32767.
+
+| Goal | Attribute | Example |
+| --- | --- | --- |
+| Group from the left | `#[adze::prec_left(1)]` | `1 - 2 - 3` becomes `(1 - 2) - 3` |
+| Group from the right | `#[adze::prec_right(3)]` | `2^3^4` becomes `2^(3^4)` |
+| Set a level and leave ties open | `#[adze::prec(2)]` | A recursive comparison can still accept `x < y < z` |
+
+The level applies to every token in the rule. Put `#[adze::prec_left(5)]` on
+an `Index` variant such as `Expr "[" Expr "]"` to make `-a[i]` negate the
+indexed value when negation has a lower level. The level also applies when
+the token is inside a separate type, such as `Call(Box<Expr>, Arguments)` or
+`Sum(Box<Expr>, SumOperator, Box<Expr>)`. An optional or repeated part, such as
+the `Option<()>` for `not` in `a not in b`, does not change the level of the
+rule around it.
+
+A rule that ends with an optional or repeated part can compete with itself, as
+in `if a then if b then c else d`. `prec_right` keeps the `else` with the inner
+`if`. With `prec_left` or `prec` the choice stays open.
+
+Put the attribute on the rule that holds the operands, not on the operator.
+All operators in one `SumOperator` enum share the level of `Sum`. If `*` must
+bind before `+`, give it its own variant, such as `Product`, with a higher
+level.
+
+A rule without a level has none, even when another rule ranks the same
+token. When one rule can end and the other can go on, give a level to both. A
+level on one of them alone leaves the choice open. When both rules can end at
+the same token, a rule without a level counts as level 0, so a positive level
+on the other rule chooses it.
+
+`build.rs` prints a Cargo warning when two rules can claim the same operand
+and no level decides between them. Without the `glr` feature the later
+operator takes that operand, so `a - b - c` becomes `a - (b - c)`. It also
+warns about a level on a rule that is only a token.
+
+## Find conflicts
+
+A conflict is a place where the next token does not decide which rule
+applies. Without the `glr` feature the parser follows one rule there, so it
+can reject valid input. `build.rs` prints a Cargo warning for the first
+conflict. It stays quiet when the crate enables `glr` on its `adze`
+dependency, because GLR follows every rule.
+
+List every conflict, with or without `glr`:
+
+```bash
+adze stats src/lib.rs
+```
+
+A list field followed by an optional separator gives output such as:
+
+```text
+Conflicts: 2 (each line below can cover several)
+  empty `Next+?` in `Table` can end, or `Table` can go on, at `,`
+  `Next+` in `Table` can end or go on, at `,`
+```
+
+`Next+` is a `Vec<Next>` field and `?` marks an optional part. A variant
+appears as `Expr_Sub`, or as `Expr: Expr "-" Expr` when it has no rule of
+its own. Rewrite the rules so that the next token decides, add a level, or
+enable `glr`.
+
+A level removes a conflict from this list by choosing one rule. If that is
+the wrong rule, the parser still rejects valid input. Test an input for each
+rule that was listed.
+
+## Check the grouping
+
+Check the shape even when evaluation gives the same number for both
+groupings. Add `tests/grouping.rs` to `calc`.
 
 ```rust
-#[adze::language]
-pub enum Expression {
-    Number(#[adze::leaf(pattern = r"\d+")] String),
+use calc::grammar::{self, Expr::*};
 
-    #[adze::prec_left(1)]
-    Add(Box<Expression>, #[adze::leaf(text = "+")] (), Box<Expression>),
-
-    #[adze::prec_left(2)]
-    Multiply(Box<Expression>, #[adze::leaf(text = "*")] (), Box<Expression>),
+#[test]
+fn addition_groups_to_the_left() {
+    let expected = Add(Box::new(Number(1)), (), Box::new(Number(2)));
+    let parsed = grammar::parse("1 + 2 + 3").unwrap();
+    assert_eq!(parsed, Add(Box::new(expected), (), Box::new(Number(3))));
 }
 ```
 
-In this example, `1 + 2 * 3` correctly parses as `1 + (2 * 3)` because `Multiply` has a higher precedence level (2) than `Add` (1).
+Run `cargo test --test grouping`. To see a failure, change the attribute
+above `Add` to `#[adze::prec_right(1)]` and run the test again. The inner
+`Add` moves to the right operand. Restore `prec_left(1)` before continuing.
 
-## Troubleshooting Steps
+## Repair a duplicate attribute
 
-### 1. "Ambiguous Parse" or GLR Forks
-If your parser is forking unexpectedly, it usually means two rules could match the same input and they have the same precedence.
+If two edits both set the level on `Add`, the generator reports a conflict.
+For example, this pair is invalid even though both names are the same.
 
-**Fix**: Ensure all conflicting operators have distinct precedence levels.
+```rust
+#[adze::prec_left(1)]
+#[adze::prec_left(2)]
+Add(Box<Expr>, #[adze::leaf(text = "+")] (), Box<Expr>),
+```
 
-### 2. Infinite Recursion
-Recursive rules without precedence or terminal tokens can cause the parser generator to fail or the parser to hang.
+From the checkout root, check the edited file without running the parser.
 
-**Fix**: Ensure recursive calls are wrapped in variants with precedence or are preceded by a unique terminal (like an opening parenthesis).
+```sh
+cargo run --locked -p adze-cli -- check calc/src/grammar.rs
+```
 
-### 3. Associativity Mismatch
-If `1 - 2 - 3` is parsing as `1 - (2 - 3)`, you likely used `prec_right` or a plain `prec` instead of `prec_left`.
+The error includes `found: prec_left, prec_left`. Remove the second
+attribute so addition stays below multiplication. To change the grouping,
+replace the original attribute. Run the check again, then run `cargo test`
+in `calc`. The check validates the grammar and the tests verify its behavior.
 
-**Fix**: Change the attribute to `#[adze::prec_left(n)]`.
+## Prefer one reading of ambiguous input
 
-## Debugging
+Levels remove a choice when the parser is generated. Some choices depend on
+what follows. In `a * b;` the first name could start a pointer declaration
+or a product. Score the reading you prefer with `#[adze::prec_dynamic(1)]`.
 
-To see how Adze is resolving conflicts:
+```rust
+#[adze::language]
+#[derive(Debug, PartialEq, Eq)]
+pub enum Statement {
+    Multiply(
+        Value,
+        #[adze::leaf(text = "*")] (),
+        Value,
+        #[adze::leaf(text = ";")] (),
+    ),
+    #[adze::prec_dynamic(1)]
+    Declare(
+        Name,
+        #[adze::leaf(text = "*")] (),
+        Name,
+        #[adze::leaf(text = ";")] (),
+    ),
+}
 
-1. Enable artifact emission: `export ADZE_EMIT_ARTIFACTS=true`
-2. Build your project: `cargo build`
-3. Inspect `adze_debug_{grammar}.log` in your system's temp directory. Look for "Conflict" entries to see which rules are competing.
+pub struct Value {
+    pub name: Name,
+}
+```
+
+The GLR parser keeps both readings and selects the tree whose rules have the
+highest total. A rule without a score counts as zero, and a negative score
+makes a reading less likely. Scores run from -128 to 127. A rule can have
+either a score or one of the level attributes. Error-free trees are still
+preferred over recovered ones.
+
+Give competing readings the same token type, as `Name` is here. Two fields that
+each repeat a regular expression are separate tokens, and the lexer picks one
+before scores apply.
+
+Enable the `glr` feature. Without it the parser follows a single path and
+ignores the score. The
+[tests](../../runtime/tests/dynamic_precedence.rs) check a positive and a
+negative score on the same input.
+
+## Reject chained comparisons
+
+A rule with an expression on each side of `<` can accept another comparison
+as an operand. Plain `prec` assigns a level without forbidding that nesting.
+To accept exactly one comparison between two names, make each side a
+name token. Append this separate grammar and its test to `calc/src/lib.rs`,
+keeping the existing arithmetic module and its re-export.
+
+```rust
+#[adze::grammar("comparison")]
+pub mod comparison {
+    #[adze::language]
+    #[derive(Debug, PartialEq)]
+    pub struct Comparison {
+        #[adze::leaf(pattern = r"[a-z]+", transform = |s| s.to_owned())]
+        pub left: String,
+        #[adze::leaf(text = "<")]
+        _less: (),
+        #[adze::leaf(pattern = r"[a-z]+", transform = |s| s.to_owned())]
+        pub right: String,
+    }
+
+    #[adze::extra]
+    #[allow(dead_code)]
+    struct Whitespace {
+        #[adze::leaf(pattern = r"\s+")]
+        _ws: (),
+    }
+}
+
+#[test]
+fn comparison_requires_two_names() {
+    let pair = comparison::parse("x < y").unwrap();
+    assert_eq!(pair.left, "x");
+    assert_eq!(pair.right, "y");
+    assert!(comparison::parse("x < y < z").is_err());
+}
+```
+
+Run `cargo test --lib comparison_requires_two_names -- --exact` in `calc`.
+The first case checks both names. The second checks that a second `<`
+cannot produce a typed value. An editor can still inspect diagnostics on
+a [syntax document](../reference/which-api-should-i-use.md).
+
+For a language that *allows* multiple readings, inspect the selected tree
+and any ambiguity summaries on the GLR path. See the
+[GLR precedence guide](../../book/src/guide/glr-precedence-resolution.md)
+and the [tested grammar shapes](../../runtime/tests/generated_grammar_matrix.rs).

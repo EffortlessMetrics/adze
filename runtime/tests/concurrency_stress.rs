@@ -65,6 +65,7 @@ fn arithmetic_grammar() -> Grammar {
     });
 
     g.rule_names.insert(expr, "expr".into());
+    g.set_start_symbol(expr);
     g
 }
 
@@ -94,6 +95,7 @@ fn ident_grammar() -> Grammar {
     });
 
     g.rule_names.insert(ident, "ident".into());
+    g.set_start_symbol(ident);
     g
 }
 
@@ -427,7 +429,6 @@ fn load_test_100_plus_parses() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore] // Flaky under concurrent test execution — passes in isolation
 fn deterministic_across_threads() {
     let grammar = Arc::new(arithmetic_grammar());
     let table = Arc::new(build_table(&grammar));

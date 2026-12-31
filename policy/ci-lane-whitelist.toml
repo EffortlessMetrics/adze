@@ -19,7 +19,7 @@ schema_version = "1.0"
 policy = "ci-lane-whitelist"
 owner = "release/ci"
 status = "advisory"
-updated = "2026-05-15"
+updated = "2026-12-27"
 
 [budget]
 # All values in LEM (Linux-equivalent minutes).
@@ -33,9 +33,12 @@ ubuntu_latest = 1.0
 ubuntu_22_04 = 1.0
 ubuntu_24_04 = 1.0
 windows_latest = 2.0
+windows_2022 = 2.0
 macos_latest = 10.0
 docker_build = 6.0
 external_ai_review = 4.0
+self_hosted = 1.0
+mixed = 1.0
 
 # ---------------------------------------------------------------------------
 # Tier 0/1 — frontdoor lanes
@@ -48,7 +51,7 @@ job = "plan"
 display_name = "PR Plan"
 kind = "control"
 tier = "frontdoor"
-default_pr = true
+default_pr = false
 blocking = false
 runner = "ubuntu_latest"
 base_lem = 1
@@ -57,52 +60,75 @@ intent = "Forecast CI lanes and Linux-equivalent minutes for this PR."
 failure_mode = "CI spend and selected verification lanes are invisible."
 proof_obligation = "Compute changed areas, selected lanes, budget band, and emit ci-plan.json."
 evidence = ["target/ci/ci-plan.json", "GitHub step summary"]
-allowed_triggers = ["pull_request", "workflow_dispatch"]
+allowed_triggers = ["workflow_call", "merge_group", "workflow_dispatch"]
 duplicate_of = []
-review_after = "2026-06-07"
-expires = "2026-11-07"
+review_after = "2027-05-27"
+expires = "2027-06-27"
 
 [[lane]]
+# Keep the canonical id used by risk packs and the Python planner fallback.
+# #1027 retires the duplicate pr-gate job, not this proof obligation.
 id = "ci-supported"
-workflow = ".github/workflows/pr-gate.yml"
-job = "supported"
-display_name = "Supported Rust Gate"
+workflow = ".github/workflows/em-ci-routed-rust.yml"
+job = "supported-proof"
+display_name = "Supported Proof (fmt + clippy + tests)"
 kind = "rust"
 tier = "frontdoor"
-default_pr = true
+default_pr = false
 blocking = true
 runner = "ubuntu_latest"
 base_lem = 20
 owner = "core/build"
-intent = "Run the supported adze PR proof lane."
-failure_mode = "Supported parser/runtime/tooling surface breaks on ordinary PR."
-proof_obligation = "Run just ci-supported: fmt, clippy, supported crate tests, and required doc tests."
-evidence = ["nextest results", "step summary"]
-allowed_triggers = ["pull_request", "merge_group", "push", "workflow_dispatch"]
+intent = "Run supported core proof once per integration composition through Rust Small Result (ADZE-SPEC-0015 B1)."
+failure_mode = "An integration composition merges without supported formatting, lint, and test proof."
+proof_obligation = "Run just ci-supported: fmt, clippy, supported crate tests, and required doc tests. Run just check-api check-api-inventory: the documented API snapshots and the release API inventory match the code."
+evidence = ["job logs", "executed test summaries"]
+allowed_triggers = ["merge_group", "workflow_dispatch"]
 duplicate_of = ["justfile:ci-supported"]
-review_after = "2026-06-07"
-expires = "2026-11-07"
+review_after = "2027-05-27"
+expires = "2027-06-27"
 
 [[lane]]
 id = "pr-gate-success"
 workflow = ".github/workflows/pr-gate.yml"
 job = "success"
-display_name = "PR Gate Success"
+display_name = "PR Planning Result"
 kind = "control"
-tier = "frontdoor"
-default_pr = true
-blocking = true
+tier = "advisory"
+default_pr = false
+blocking = false
 runner = "ubuntu_latest"
 base_lem = 1
 owner = "release/ci"
-intent = "Single stable summary check intended to become the future required check."
-failure_mode = "Required check name churn would break branch protection during the rollout."
-proof_obligation = "Aggregate pr-plan + supported / docs gate results into a stable status."
+intent = "Report optional planning and selected docs-only workspace formatting; emit per-run cost telemetry."
+failure_mode = "Missing or failed planning/formatting is presented as successful optional evidence."
+proof_obligation = "Require a successful plan, exact docs_only output, and a consistent selected Docs Gate result. This result does not qualify Rust or product behavior."
 evidence = ["job summary"]
+allowed_triggers = ["merge_group", "workflow_dispatch"]
+duplicate_of = []
+review_after = "2027-05-27"
+expires = "2027-06-27"
+
+[[lane]]
+id = "em-rust-path-detect"
+workflow = ".github/workflows/em-ci-routed-rust.yml"
+job = "detect-rust-paths"
+display_name = "Detect Rust Paths"
+kind = "control"
+tier = "frontdoor"
+default_pr = true
+blocking = false
+runner = "ubuntu_latest"
+base_lem = 1
+owner = "release/ci"
+intent = "Select Rust verification for every ready PR, merge group and manual request."
+failure_mode = "The router and required result cannot determine whether Rust verification ran."
+proof_obligation = "Emit rust_needed=true and an event-specific reason for the router and Rust Small Result."
+evidence = ["job logs", "rust_needed", "reason"]
 allowed_triggers = ["pull_request", "merge_group", "workflow_dispatch"]
 duplicate_of = []
-review_after = "2026-06-07"
-expires = "2026-11-07"
+review_after = "2027-03-15"
+expires = "2027-06-15"
 
 [[lane]]
 id = "em-rust-small-route"
@@ -113,17 +139,41 @@ kind = "control"
 tier = "frontdoor"
 default_pr = true
 blocking = false
-runner = "ubuntu_latest"
+runner = "mixed"
 base_lem = 1
 owner = "release/ci"
-intent = "Select the CX43 self-hosted Rust small runner when idle, otherwise fall back to GitHub-hosted."
+intent = "Route merge-queue entries directly to GitHub-hosted qualification and ready PRs to the cheap admission target; workflow_dispatch keeps the self-hosted capacity probe for manual runs."
 failure_mode = "The swarm base gate cannot choose a trusted execution lane."
-proof_obligation = "Query runner availability and emit the selected rust-small target."
+proof_obligation = "Query runner availability, exclude the current route runner from idle selected-lane counts, log CX53 candidate state while it remains quarantined, and emit the selected rust-small target plus explicit fallback allowance."
 evidence = ["job logs", "GitHub job outputs"]
 allowed_triggers = ["pull_request", "merge_group", "workflow_dispatch"]
 duplicate_of = []
-review_after = "2026-06-15"
-expires = "2026-11-15"
+review_after = "2027-05-27"
+expires = "2027-06-27"
+
+[[lane]]
+id = "em-rust-small-cpx42"
+workflow = ".github/workflows/em-ci-routed-rust.yml"
+job = "rust-small-cpx42"
+display_name = "Rust Small on CPX42"
+kind = "rust"
+tier = "frontdoor"
+default_pr = false
+blocking = false
+runner = "mixed"
+base_lem = 10
+owner = "core/build"
+intent = "Run the routed medium Rust lane on CPX42 using direct Rust 1.95 host toolchain setup."
+failure_mode = "Same-repo swarm PRs miss the preferred medium-capacity trusted runner."
+proof_obligation = "Prepare CPX42 scratch before toolchain setup, then run cargo fetch/check on host."
+evidence = ["job logs", "disk and toolchain preflight output"]
+allowed_triggers = ["pull_request", "merge_group", "workflow_dispatch"]
+duplicate_of = ["ci-supported"]
+# This job succeeded in none of the 22 merge-queue runs sampled
+# since September. Reviewed 2026-12-27: confirm this runner class is still
+# wanted by the expiry date, or remove its job and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
 
 [[lane]]
 id = "em-rust-small-cx43"
@@ -132,7 +182,7 @@ job = "rust-small-cx43"
 display_name = "Rust Small on CX43"
 kind = "rust"
 tier = "frontdoor"
-default_pr = true
+default_pr = false
 blocking = false
 runner = "mixed"
 base_lem = 10
@@ -143,8 +193,59 @@ proof_obligation = "Run cargo fetch and cargo check --workspace --locked in the 
 evidence = ["job logs", "sccache stats"]
 allowed_triggers = ["pull_request", "merge_group", "workflow_dispatch"]
 duplicate_of = ["ci-supported"]
-review_after = "2026-06-15"
-expires = "2026-11-15"
+# This job succeeded in none of the 22 merge-queue runs sampled
+# since September. Reviewed 2026-12-27: confirm this runner class is still
+# wanted by the expiry date, or remove its job and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
+
+[[lane]]
+id = "em-rust-small-cx33"
+workflow = ".github/workflows/em-ci-routed-rust.yml"
+job = "rust-small-cx33"
+display_name = "Rust Small on CX33"
+kind = "rust"
+tier = "frontdoor"
+default_pr = false
+blocking = false
+runner = "mixed"
+base_lem = 10
+owner = "core/build"
+intent = "Run the swarm base Rust check on the CX33 self-hosted trusted runner when preferred small lanes are unavailable."
+failure_mode = "Same-repo swarm PRs miss available trusted CX33 backfill capacity and fail capacity policy unnecessarily."
+proof_obligation = "Run cargo fetch and cargo check --workspace --locked in the routed Rust container with smaller job limits."
+evidence = ["job logs", "sccache stats"]
+allowed_triggers = ["pull_request", "merge_group", "workflow_dispatch"]
+duplicate_of = ["ci-supported"]
+# This job succeeded in none of the 22 merge-queue runs sampled
+# since September. Reviewed 2026-12-27: confirm this runner class is still
+# wanted by the expiry date, or remove its job and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
+
+[[lane]]
+id = "em-rust-small-cx53"
+workflow = ".github/workflows/em-ci-routed-rust.yml"
+job = "rust-small-cx53"
+display_name = "Rust Small on CX53"
+kind = "rust"
+tier = "frontdoor"
+default_pr = false
+blocking = false
+runner = "mixed"
+base_lem = 10
+owner = "core/build"
+intent = "Run the swarm base Rust check on the CX53 self-hosted trusted runner when CX43 is unavailable and CX53 is idle."
+failure_mode = "Same-repo swarm PRs cannot use the trusted CX53 overflow runner for the Rust Small base gate."
+proof_obligation = "Run cargo fetch and cargo check --workspace --locked in the routed Rust container."
+evidence = ["job logs", "sccache stats"]
+allowed_triggers = ["pull_request", "merge_group", "workflow_dispatch"]
+duplicate_of = ["ci-supported"]
+# This job succeeded in none of the 22 merge-queue runs sampled
+# since September. Reviewed 2026-12-27: confirm this runner class is still
+# wanted by the expiry date, or remove its job and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
 
 [[lane]]
 id = "em-rust-small-github"
@@ -153,19 +254,40 @@ job = "rust-small-github"
 display_name = "Rust Small on GitHub Hosted"
 kind = "rust"
 tier = "frontdoor"
-default_pr = true
+default_pr = false
 blocking = false
 runner = "ubuntu_latest"
 base_lem = 12
 owner = "core/build"
-intent = "Run the swarm base Rust check on GitHub-hosted runners when CX43 is unavailable."
-failure_mode = "Swarm PRs stall when the preferred self-hosted runner is busy or unavailable."
-proof_obligation = "Run cargo fetch and cargo check --workspace --locked on GitHub-hosted Ubuntu."
+intent = "Run the swarm base Rust check on GitHub-hosted runners only for an explicitly recorded fallback exception."
+failure_mode = "An explicit fallback exception loses the base Rust proof."
+proof_obligation = "Run cargo fetch and cargo check --workspace --locked on GitHub-hosted Ubuntu when fallback is explicitly allowed."
 evidence = ["job logs"]
 allowed_triggers = ["pull_request", "merge_group", "workflow_dispatch"]
 duplicate_of = ["ci-supported"]
-review_after = "2026-06-15"
-expires = "2026-11-15"
+review_after = "2027-05-27"
+expires = "2027-06-27"
+
+[[lane]]
+id = "em-rust-small-capacity-policy"
+workflow = ".github/workflows/em-ci-routed-rust.yml"
+job = "runner-capacity-exhausted"
+display_name = "Runner Capacity / Fallback Policy"
+kind = "control"
+tier = "frontdoor"
+default_pr = false
+blocking = false
+runner = "mixed"
+base_lem = 1
+owner = "release/ci"
+intent = "Backstop the router: fail explicitly if a queue or manual run ever routes to GitHub-hosted without fallback allowance."
+failure_mode = "Capacity exhaustion silently becomes hosted spend or an ambiguous queued state."
+proof_obligation = "Report the routing reason and fail unless hosted fallback has an explicit exception."
+evidence = ["job logs", "target_reason"]
+allowed_triggers = ["pull_request", "merge_group", "workflow_dispatch"]
+duplicate_of = []
+review_after = "2027-05-27"
+expires = "2027-06-27"
 
 [[lane]]
 id = "em-rust-small-result"
@@ -176,17 +298,82 @@ kind = "control"
 tier = "frontdoor"
 default_pr = true
 blocking = true
-runner = "ubuntu_latest"
+runner = "mixed"
 base_lem = 1
 owner = "release/ci"
-intent = "Provide the single required aggregate result for the routed swarm Rust small gate."
+intent = "Provide the single required aggregate result for the routed swarm Rust small gate. Two-tier meaning: on pull_request it attests cheap admission (formatting clean); on merge_group and workflow_dispatch it attests the selected lane plus the supported proof."
 failure_mode = "Branch protection cannot distinguish the selected routed lane from the skipped fallback lane."
 proof_obligation = "Pass only when the selected Rust Small implementation lane succeeds."
 evidence = ["job summary", "selected lane result"]
 allowed_triggers = ["pull_request", "merge_group", "workflow_dispatch"]
-duplicate_of = ["em-rust-small-cx43", "em-rust-small-github"]
-review_after = "2026-06-15"
-expires = "2026-11-15"
+duplicate_of = ["em-rust-small-cpx42", "em-rust-small-cx43", "em-rust-small-cx33", "em-rust-small-cx53", "em-rust-small-github"]
+review_after = "2027-05-27"
+expires = "2027-06-27"
+
+[[lane]]
+id = "em-pr-admission"
+workflow = ".github/workflows/em-ci-routed-rust.yml"
+job = "pr-admission"
+display_name = "PR Admission (fmt)"
+kind = "rust"
+tier = "frontdoor"
+default_pr = true
+blocking = false
+runner = "ubuntu_latest"
+base_lem = 2
+owner = "release/ci"
+intent = "Cheap real admission signal on ready PRs: formatting must be clean for the entry to stay queueable. Full proof runs once per merge-queue entry."
+failure_mode = "Unformatted changes reach the merge queue and burn a full qualification cycle."
+proof_obligation = "cargo fmt --all -- --check passes on ubuntu-latest."
+evidence = ["job logs"]
+allowed_triggers = ["pull_request"]
+duplicate_of = []
+review_after = "2027-05-27"
+expires = "2027-06-27"
+
+[[lane]]
+id = "cx53-rust-large-diagnostic-probe"
+workflow = ".github/workflows/cx53-rust-large-diagnostic.yml"
+job = "probe-cx53-rust-large"
+display_name = "Probe CX53 Rust Large Capacity"
+kind = "control"
+tier = "manual"
+default_pr = false
+blocking = false
+runner = "mixed"
+base_lem = 1
+owner = "release/ci"
+intent = "Manually inspect CX53 rust-large candidate visibility before running a selected smoke job."
+failure_mode = "CX53 rust-large burn-in cannot distinguish missing capacity from missing labels."
+proof_obligation = "Log matching CX53 rust-large runner labels and emit whether an idle candidate exists."
+evidence = ["job logs", "GitHub job outputs"]
+allowed_triggers = ["workflow_dispatch"]
+duplicate_of = []
+# Manual only and not run lately. Reviewed 2026-12-27: run it by the expiry date, or delete the workflow and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
+
+[[lane]]
+id = "cx53-rust-large-diagnostic-smoke"
+workflow = ".github/workflows/cx53-rust-large-diagnostic.yml"
+job = "cx53-rust-large-smoke"
+display_name = "CX53 Rust Large Smoke"
+kind = "control"
+tier = "manual"
+default_pr = false
+blocking = false
+runner = "mixed"
+base_lem = 1
+owner = "release/ci"
+intent = "Manually prove that a CX53 rust-large selected job can start and run basic host diagnostics."
+failure_mode = "CX53 appears eligible in runner inventory but cannot schedule a selected job."
+proof_obligation = "Run only after the probe sees idle CX53 rust-large capacity, then print runner identity and host basics."
+evidence = ["job logs"]
+allowed_triggers = ["workflow_dispatch"]
+duplicate_of = []
+# Manual only and not run lately. Reviewed 2026-12-27: run it by the expiry date, or delete the workflow and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
 
 [[lane]]
 id = "ci-lane-whitelist-lint"
@@ -195,7 +382,7 @@ job = "ci-lane-whitelist"
 display_name = "CI Lane Whitelist"
 kind = "policy"
 tier = "frontdoor"
-default_pr = true
+default_pr = false
 blocking = false
 runner = "ubuntu_latest"
 base_lem = 2
@@ -204,10 +391,32 @@ intent = "Lint workflows against the CI lane whitelist; flag undeclared, expensi
 failure_mode = "Workflow sprawl reintroduces expensive PR-default jobs."
 proof_obligation = "Run cargo xtask check-ci-lane-whitelist and upload the receipt."
 evidence = ["target/receipts/ci-lane-whitelist.json"]
-allowed_triggers = ["pull_request", "push", "workflow_dispatch"]
+allowed_triggers = ["push", "workflow_dispatch"]
 duplicate_of = []
-review_after = "2026-06-07"
-expires = "2026-11-07"
+review_after = "2027-05-27"
+expires = "2027-06-27"
+
+[[lane]]
+id = "no-panic-policy"
+workflow = ".github/workflows/ci-policy.yml"
+job = "no-panic"
+display_name = "No-Panic Policy"
+kind = "policy"
+tier = "frontdoor"
+default_pr = false
+blocking = false
+runner = "ubuntu_latest"
+base_lem = 2
+owner = "policy/no-panic"
+intent = "Enforce the audited production panic-family debt ceiling from the committed no-panic ledgers."
+failure_mode = "An unreceipted production unwrap/expect/panic/indexing call can merge without a reviewed exception or a regenerated ceiling."
+proof_obligation = "Run cargo xtask check-no-panic-family --mode blocking-ceiling and upload the JSON/Markdown/log receipt."
+evidence = ["target/policy/no-panic.json", "target/policy/no-panic.md", "target/policy/no-panic.log"]
+allowed_triggers = ["push", "workflow_dispatch"]
+routing_note = "Qualification enforcement runs through `just ci-supported` (required `Rust Small Result`); this job adds a named main/dispatch receipt."
+duplicate_of = ["justfile:ci-supported"]
+review_after = "2027-03-14"
+expires = "2027-06-14"
 
 [[lane]]
 id = "source-of-truth-policy"
@@ -216,19 +425,19 @@ job = "source-of-truth"
 display_name = "Source of Truth"
 kind = "policy"
 tier = "frontdoor"
-default_pr = true
+default_pr = false
 blocking = false
 runner = "ubuntu_latest"
 base_lem = 2
 owner = "docs/release"
-intent = "Validate the source-of-truth artifact ledger and active goal manifest."
+intent = "Validate the native artifact ledger, its current-v2 import and the absence of a repository-wide goal manifest. Compare pinned spec-system coverage."
 failure_mode = "Agent-operable docs drift from their machine-readable ledgers."
-proof_obligation = "Run check-doc-artifacts and check-active-goal in blocking mode and upload receipts."
-evidence = ["target/policy/doc-artifacts.log", "target/policy/active-goal.log"]
-allowed_triggers = ["pull_request", "push", "workflow_dispatch"]
+proof_obligation = "Run check-doc-artifacts and check-spec-system in blocking mode. Upload their receipts and a separate advisory comparison with fresh reports and worklists. Fail on the rehearsed structural rules in that comparison, except overlapping seams, and on a missing or partial comparison. Upload an advisory rehearsal of each enforced rule."
+evidence = ["target/policy/doc-artifacts.log", "target/policy/spec-system-bootstrap.log", "spec-system-review/review.json", "spec-system-review/review-worklist.json", "spec-system-rehearsal/rehearsal.json"]
+allowed_triggers = ["push", "workflow_dispatch"]
 duplicate_of = []
-review_after = "2026-06-07"
-expires = "2026-11-07"
+review_after = "2027-05-27"
+expires = "2027-06-27"
 
 [[lane]]
 id = "glr-invariants"
@@ -237,7 +446,7 @@ job = "glr-invariants"
 display_name = "GLR Invariants"
 kind = "policy"
 tier = "frontdoor"
-default_pr = true
+default_pr = false
 blocking = false
 runner = "ubuntu_latest"
 base_lem = 2
@@ -246,11 +455,11 @@ intent = "Run GOTO indexing and symbol-indexing guardrails on GLR, runtime parse
 failure_mode = "A parser/tablegen change can corrupt GOTO indexing or SymbolId(0) conventions without an explicit receipt."
 proof_obligation = "Run cargo xtask check-goto-indexing and the xtask goto_indexing tests when invariant-sensitive paths change."
 evidence = ["target/policy/goto-indexing.log", "target/policy/goto-indexing-tests.log"]
-allowed_triggers = ["pull_request", "push", "workflow_dispatch"]
+allowed_triggers = ["push", "workflow_dispatch"]
 routing_note = "The job wakes with ci-policy but runs the guard only for runtime/parser/tablegen/glr-core/goto-indexing paths, push, or manual dispatch."
 duplicate_of = []
-review_after = "2026-06-15"
-expires = "2026-11-15"
+review_after = "2027-05-27"
+expires = "2027-06-27"
 
 [[lane]]
 id = "ripr-advisory"
@@ -259,20 +468,23 @@ job = "ripr"
 display_name = "ripr advisory"
 kind = "static-exposure"
 tier = "frontdoor"
-default_pr = true
+default_pr = false
 blocking = false
-runner = "ubuntu_latest"
+runner = "self_hosted"
 base_lem = 4
 owner = "core/test"
 intent = "Static RIPR exposure analysis on changed Rust code; flags weakly tested or unrevealed paths."
 failure_mode = "Subtle runtime/parser changes ship without an oracle that can distinguish behavior."
 proof_obligation = "Run ripr in diff mode through xtask and emit PR/review evidence artifacts."
 evidence = ["target/ripr/pr/repo-exposure.json", "target/ripr/review/comments.json"]
-allowed_triggers = ["pull_request", "workflow_dispatch"]
+allowed_triggers = ["workflow_dispatch"]
 duplicate_of = []
 provisioning_note = "Stub (no-op) until ripr binary provisioned via workspace MSRV toolchain. See docs/ci/ripr.md."
-review_after = "2026-06-07"
-expires = "2026-11-07"
+# Targets self-hosted runners, where recent runs were cancelled or never started.
+# Reviewed 2026-12-27: move it to a hosted runner by the expiry date, or delete
+# the workflow and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
 
 [[lane]]
 id = "badge-endpoints"
@@ -283,7 +495,7 @@ kind = "static-exposure"
 tier = "advisory"
 default_pr = false
 blocking = false
-runner = "ubuntu_latest"
+runner = "self_hosted"
 base_lem = 4
 owner = "release/ci"
 intent = "Refresh committed public Shields endpoint JSON when explicitly requested."
@@ -293,8 +505,11 @@ evidence = ["badges/ripr-plus.json", "badge refresh PR"]
 allowed_triggers = ["workflow_dispatch"]
 duplicate_of = ["ripr-advisory"]
 routing_note = "Manual-only to avoid adding recurring PR or main-push CI cost."
-review_after = "2026-06-07"
-expires = "2026-11-07"
+# Targets self-hosted runners, where recent runs were cancelled or never started.
+# Reviewed 2026-12-27: move it to a hosted runner by the expiry date, or delete
+# the workflow and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
 
 [[lane]]
 id = "test-policy"
@@ -305,7 +520,7 @@ kind = "policy"
 tier = "advisory"
 default_pr = false
 blocking = false
-runner = "ubuntu_latest"
+runner = "self_hosted"
 base_lem = 2
 owner = "core/test"
 intent = "Enforce test hygiene, ignored-test documentation, .rs.disabled policy, and static minimum counts on policy/test-inventory changes; runtime bounds run on manual dispatch."
@@ -313,10 +528,13 @@ failure_mode = "Tests are silently disabled, undocumented, insufficient, or too 
 proof_obligation = "Run the test policy checks and upload the inventory report."
 evidence = ["TEST_INVENTORY_REPORT.md", "step summary"]
 routing_note = "Path-routed on PRs that change the test-policy workflow, inventory script, CI test-policy docs, or lane policy. Routine test-file PRs rely on Rust Small Result and risk-routed test lanes. Runtime-cap execution remains available through workflow_dispatch; the compile timeout is only a coarse hang guard."
-allowed_triggers = ["pull_request", "workflow_dispatch"]
+allowed_triggers = ["workflow_dispatch"]
 duplicate_of = []
-review_after = "2026-06-07"
-expires = "2026-11-07"
+# Targets self-hosted runners, where recent runs were cancelled or never started.
+# Reviewed 2026-12-27: move it to a hosted runner by the expiry date, or delete
+# the workflow and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
 
 # ---------------------------------------------------------------------------
 # Tier 2/3 — lanes with routing (cost below reflects routed default PR scope)
@@ -329,22 +547,24 @@ job = "multiple"
 display_name = "Test Pure Rust Implementation"
 kind = "platform"
 tier = "compatibility"
-default_pr = true
-blocking = true
-runner = "mixed"
+default_pr = false
+blocking = false
+runner = "self_hosted"
 base_lem = 18
 owner = "core/runtime"
 intent = "Validate pure-Rust implementation across OS/toolchain matrix."
 failure_mode = "Pure-Rust parser path passes Linux but fails on Windows, macOS, stable, or nightly."
 proof_obligation = "Run clippy, build, tests, and bench compile checks across OS/toolchain matrix."
 evidence = ["job logs"]
-allowed_triggers = ["pull_request", "workflow_dispatch"]
+allowed_triggers = ["workflow_dispatch"]
 routing_note = "matrix-setup job skips docs/policy-only PRs, limits code-path PRs to ubuntu/stable (~18 LEM), and gates the full OS*toolchain matrix (was 180 LEM) to 'platform-matrix'/'full-ci' labels and workflow_dispatch."
 expensive = true
-default_pr_exception = "ci-exception-pure-rust-os-matrix-default-pr"
 duplicate_of = ["ci-supported", "microcrate-ci"]
-review_after = "2026-06-07"
-expires = "2026-08-07"
+# Targets self-hosted runners, where recent runs were cancelled or never started.
+# Reviewed 2026-12-27: move it to a hosted runner by the expiry date, or delete
+# the workflow and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
 
 [[lane]]
 id = "microcrate-ci"
@@ -352,90 +572,24 @@ workflow = ".github/workflows/microcrate-ci.yml"
 job = "multiple"
 kind = "microcrate"
 tier = "frontdoor"
-default_pr = true
-blocking = true
-runner = "ubuntu_latest"
+default_pr = false
+blocking = false
+runner = "self_hosted"
 base_lem = 18
 owner = "core/build"
 intent = "Validate microcrate governance, parser, BDD, concurrency, WASM, docs, and strict features."
 failure_mode = "Microcrate split surfaces drift independently from supported runtime lane."
 proof_obligation = "Run crate-group tests, docs, WASM check, strict feature checks, and formatting."
 evidence = ["job logs"]
-allowed_triggers = ["pull_request", "workflow_dispatch"]
+allowed_triggers = ["workflow_dispatch"]
 routing_note = "changes setup job routes each PR to matching crate groups and receipt jobs. Formatting/docs/WASM/strict checks run only on matching Rust/package paths. Full run on 'ci:microcrate'/'full-ci' labels, microcrate workflow edits, and workflow_dispatch."
 expensive = true
-default_pr_exception = "ci-exception-microcrate-ci-default-pr"
 duplicate_of = ["ci-supported", "core-tests"]
-review_after = "2026-06-07"
-expires = "2026-08-07"
-
-[[lane]]
-id = "fuzz-pr"
-workflow = ".github/workflows/fuzz.yml"
-job = "multiple"
-display_name = "Fuzz Testing (PR)"
-kind = "fuzz"
-tier = "deep"
-default_pr = false
-blocking = false
-runner = "ubuntu_latest"
-base_lem = 45
-owner = "core/parser"
-intent = "Run bounded fuzz targets for lexer, GLR parser, and incremental edits."
-failure_mode = "Parser crash or robustness defect not caught by unit/oracle tests."
-proof_obligation = "Run cargo-fuzz targets for 300 seconds each."
-evidence = ["fuzz artifacts on failure"]
-allowed_triggers = ["push", "schedule", "workflow_dispatch", "pull_request"]
-routing_note = "Runtime fuzz gated to 'fuzz'/'full-ci' labels, push, and schedule since rollout PR 10. Default PR uses fuzz-build-smoke lane only (3 LEM). base_lem=45 reflects cost when the lane actually runs."
-duplicate_of = ["fuzz-build-smoke"]
-review_after = "2026-06-07"
-expires = "2026-08-07"
-
-[[lane]]
-id = "performance-regression"
-workflow = ".github/workflows/performance.yml"
-job = "multiple"
-display_name = "Performance Regression Check"
-kind = "performance"
-tier = "advisory"
-default_pr = true
-blocking = false
-runner = "ubuntu_latest"
-base_lem = 35
-owner = "core/perf"
-intent = "Compare baseline and PR benchmark results on performance-sensitive paths."
-failure_mode = "Runtime/GLR/tablegen performance regresses silently."
-proof_obligation = "Run baseline and PR Criterion benchmarks and report >5% deltas."
-evidence = ["performance_report.txt", "PR comment"]
-allowed_triggers = ["pull_request"]
-routing_note = "performance-check job uses path filter on PR. ci/benchmark-dedup will gate baseline comparison to 'ci:perf'/'full-ci' labels; quick-smoke-test remains default."
-expensive = true
-default_pr_exception = "ci-exception-performance-default-pr"
-duplicate_of = ["benchmarks-pr"]
-review_after = "2026-06-07"
-expires = "2026-08-07"
-
-[[lane]]
-id = "benchmarks-pr"
-workflow = ".github/workflows/benchmarks.yml"
-job = "multiple"
-display_name = "Performance Benchmarks"
-kind = "performance"
-tier = "advisory"
-default_pr = false
-blocking = false
-runner = "ubuntu_latest"
-base_lem = 35
-owner = "core/perf"
-intent = "Run benchmark suites and post comparison output."
-failure_mode = "Benchmark drift not visible to reviewers."
-proof_obligation = "Run adze benchmark suites and compare to cached baseline when available."
-evidence = ["bench-results/", "benchmark-report.md", "PR comment"]
-allowed_triggers = ["pull_request", "push", "workflow_dispatch"]
-routing_note = "Benchmark comparison is gated to 'ci:perf'/'benchmarks'/'full-ci' labels, workflow_dispatch, and main/push since rollout PR 11. Criterion HTML publishing is manual-only; compile/no-run benchmark proof lives in criterion-smoke/performance lanes. Does not run on unlabeled PR. base_lem=35 reflects cost when it runs."
-duplicate_of = ["performance-regression"]
-review_after = "2026-06-07"
-expires = "2026-08-07"
+# Targets self-hosted runners, where recent runs were cancelled or never started.
+# Reviewed 2026-12-27: move it to a hosted runner by the expiry date, or delete
+# the workflow and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
 
 [[lane]]
 id = "golden-path-detect"
@@ -444,7 +598,7 @@ job = "paths"
 display_name = "Golden path detector"
 kind = "control"
 tier = "compatibility"
-default_pr = true
+default_pr = false
 blocking = false
 runner = "ubuntu_latest"
 base_lem = 1
@@ -453,11 +607,12 @@ intent = "Detect whether a PR touches grammar or golden-test surfaces."
 failure_mode = "Golden tests either run unnecessarily or miss a routed grammar change."
 proof_obligation = "Compute grammar_changed output for golden-tests routing."
 evidence = ["job logs", "grammar_changed output"]
-allowed_triggers = ["pull_request", "workflow_dispatch"]
+allowed_triggers = ["workflow_dispatch"]
 routing_note = "Cheap setup job; matrix work remains gated by changed paths, workflow_dispatch, or ci:golden/full-ci labels."
 duplicate_of = ["pr-plan"]
-review_after = "2026-06-07"
-expires = "2026-11-07"
+# Manual only and not run lately. Reviewed 2026-12-27: run it by the expiry date, or delete the workflow and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
 
 [[lane]]
 id = "golden-tests"
@@ -466,8 +621,8 @@ job = "golden-tests"
 display_name = "Golden Tests"
 kind = "golden"
 tier = "compatibility"
-default_pr = true
-blocking = true
+default_pr = false
+blocking = false
 runner = "ubuntu_latest"
 base_lem = 20
 owner = "grammar/fixtures"
@@ -475,13 +630,13 @@ intent = "Validate Python and JavaScript golden parse tree references."
 failure_mode = "Grammar parity / golden output drifts."
 proof_obligation = "Run golden tests for python and javascript grammar surfaces."
 evidence = ["golden-test-failures-* artifacts on failure"]
-allowed_triggers = ["pull_request", "workflow_dispatch"]
+allowed_triggers = ["workflow_dispatch"]
 routing_note = "paths job detects grammar/golden/corpus/glr-core changes; job skips on non-matching PRs unless 'ci:golden'/'full-ci' label present. workflow_dispatch runs the matrix explicitly."
 expensive = true
-default_pr_exception = "ci-exception-golden-tests-default-pr"
 duplicate_of = ["product-proof-advisory"]
-review_after = "2026-06-07"
-expires = "2026-08-07"
+# Manual only and not run lately. Reviewed 2026-12-27: run it by the expiry date, or delete the workflow and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
 
 [[lane]]
 id = "core-tests"
@@ -490,7 +645,7 @@ job = "core"
 display_name = "Core Tests"
 kind = "rust"
 tier = "frontdoor"
-default_pr = true
+default_pr = false
 blocking = false
 runner = "ubuntu_latest"
 base_lem = 18
@@ -499,10 +654,79 @@ intent = "Run the core crate test surface."
 failure_mode = "Core crates regress without a supported gate failure."
 proof_obligation = "Run cargo test on the core crate set."
 evidence = ["job logs"]
-allowed_triggers = ["pull_request", "push"]
+allowed_triggers = ["schedule", "workflow_dispatch"]
 duplicate_of = ["ci-supported"]
-review_after = "2026-06-07"
-expires = "2026-09-07"
+review_after = "2027-05-27"
+expires = "2027-06-27"
+
+[[lane]]
+id = "windows-tests"
+workflow = ".github/workflows/windows.yml"
+job = "test"
+display_name = "Windows workspace tests"
+kind = "rust"
+tier = "advisory"
+default_pr = false
+blocking = false
+expensive = true
+runner = "windows_2022"
+# Sum of the six test jobs on 2026-12-27. The planner applies the platform multiplier.
+base_lem = 98
+owner = "core/build"
+intent = "Run every workspace test on Windows."
+failure_mode = "Windows-only failures stay unseen because merge groups run a selection of Windows tests."
+proof_obligation = "Run cargo test for each part of the workspace without stopping at the first failure."
+evidence = ["job logs"]
+allowed_triggers = ["schedule", "workflow_dispatch"]
+duplicate_of = []
+review_after = "2027-03-27"
+expires = "2027-06-27"
+
+[[lane]]
+id = "windows-release-scripts"
+workflow = ".github/workflows/windows.yml"
+job = "scripts"
+display_name = "Windows release script tests"
+kind = "release"
+tier = "advisory"
+default_pr = false
+blocking = false
+expensive = false
+runner = "windows_2022"
+# Measured on 2026-12-27. The planner applies the platform multiplier.
+base_lem = 1
+owner = "core/build"
+intent = "Test the installed-package checks with Windows paths."
+failure_mode = "The release checks fail on Windows for the first time during a release."
+proof_obligation = "Run the three installed-package script tests with Python."
+evidence = ["job logs"]
+allowed_triggers = ["schedule", "workflow_dispatch"]
+duplicate_of = []
+review_after = "2027-03-27"
+expires = "2027-06-27"
+
+[[lane]]
+id = "windows-new-user"
+workflow = ".github/workflows/windows.yml"
+job = "journey"
+display_name = "Windows new user commands"
+kind = "product-proof"
+tier = "advisory"
+default_pr = false
+blocking = false
+expensive = false
+runner = "windows_2022"
+# Measured on 2026-12-27. The planner applies the platform multiplier.
+base_lem = 4
+owner = "core/build"
+intent = "Follow a new user's first commands on Windows."
+failure_mode = "The documented first steps break on Windows, for example with spaces, accents or CRLF."
+proof_obligation = "Install the CLI, then create, test and parse a starter in a path with a space and an accent."
+evidence = ["job logs"]
+allowed_triggers = ["schedule", "workflow_dispatch"]
+duplicate_of = []
+review_after = "2027-03-27"
+expires = "2027-06-27"
 
 [[lane]]
 id = "criterion-smoke"
@@ -522,8 +746,29 @@ proof_obligation = "cargo bench -p adze-benchmarks --no-run."
 evidence = ["job logs"]
 allowed_triggers = ["schedule", "workflow_dispatch"]
 duplicate_of = []
-review_after = "2026-06-07"
-expires = "2026-11-07"
+review_after = "2027-05-27"
+expires = "2027-06-27"
+
+[[lane]]
+id = "generated-replay"
+workflow = ".github/workflows/generated-replay.yml"
+job = "replay"
+display_name = "Generated Replay (bounded)"
+kind = "rust"
+tier = "advisory"
+default_pr = false
+blocking = false
+runner = "ubuntu_latest"
+base_lem = 20
+owner = "core/runtime"
+intent = "Replay the five #1071 generated-route suites and one seeded mutation campaign of at most 2048 cases outside PR and merge-group CI (#879)."
+failure_mode = "A generated LR, streaming GLR or document regression on mutated input is found only by a manual local run."
+proof_obligation = "python3 fuzz/replay_generated.py for the fixed suites and for --mutations with the recorded seed; final lines `complete suites=5 passed=36` and `complete cases=<count>`."
+evidence = ["generated-replay-<run id>-<attempt> artifact: receipt.md, replay/ and campaign/ with replay.log and build.jsonl"]
+allowed_triggers = ["schedule", "workflow_dispatch"]
+duplicate_of = []
+review_after = "2027-03-25"
+expires = "2027-06-25"
 
 [[lane]]
 id = "ts-bridge-matrix-setup"
@@ -534,18 +779,21 @@ kind = "ffi"
 tier = "advisory"
 default_pr = false
 blocking = false
-runner = "ubuntu_latest"
+runner = "self_hosted"
 base_lem = 1
 owner = "core/runtime"
 intent = "Select the scoped ts-bridge smoke runner matrix."
 failure_mode = "ts-bridge smoke runs too broadly or skips unexpectedly."
 proof_obligation = "Emit the OS matrix for ts-bridge smoke routing."
 evidence = ["job logs"]
-allowed_triggers = ["pull_request", "push", "workflow_dispatch"]
+allowed_triggers = ["push", "workflow_dispatch"]
 routing_note = "Runs only when the path-routed ts-bridge smoke workflow wakes. Linux-only by default; full OS matrix on 'platform-matrix'/'full-ci' labels or workflow_dispatch matrix=full-os."
 duplicate_of = []
-review_after = "2026-06-15"
-expires = "2026-09-15"
+# Targets self-hosted runners, where recent runs were cancelled or never started.
+# Reviewed 2026-12-27: move it to a hosted runner by the expiry date, or delete
+# the workflow and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
 
 [[lane]]
 id = "ts-bridge-smoke"
@@ -556,18 +804,21 @@ kind = "ffi"
 tier = "advisory"
 default_pr = false
 blocking = false
-runner = "ubuntu_latest"
+runner = "self_hosted"
 base_lem = 2
 owner = "core/runtime"
 intent = "Smoke test for ts-bridge tooling."
 failure_mode = "ts-bridge tooling regresses silently."
 proof_obligation = "Run ts-bridge smoke harness."
 evidence = ["job logs"]
-allowed_triggers = ["pull_request", "push", "workflow_dispatch"]
+allowed_triggers = ["push", "workflow_dispatch"]
 routing_note = "Workflow is path-routed to tools/ts-bridge, scripts/smoke-link.sh, or its own workflow file. Ordinary PRs run Ubuntu only; 'platform-matrix'/'full-ci' labels and workflow_dispatch matrix=full-os run Ubuntu/macOS/Windows."
 duplicate_of = ["ts-bridge-parity"]
-review_after = "2026-06-15"
-expires = "2026-09-15"
+# Targets self-hosted runners, where recent runs were cancelled or never started.
+# Reviewed 2026-12-27: move it to a hosted runner by the expiry date, or delete
+# the workflow and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
 
 [[lane]]
 id = "ts-bridge-parity"
@@ -576,40 +827,19 @@ job = "parity"
 display_name = "ts-bridge parity"
 kind = "ffi"
 tier = "compatibility"
-default_pr = true
+default_pr = false
 blocking = false
 runner = "ubuntu_latest"
 base_lem = 8
 owner = "core/runtime"
-intent = "Parity tests between adze ts-bridge and reference tree-sitter."
+intent = "Parity tests between adze ts-bridge and the linked tree-sitter-json grammar."
 failure_mode = "ABI parity drift goes unnoticed."
-proof_obligation = "Run ts-bridge parity harness on canonical grammars."
+proof_obligation = "Compare every extracted action and goto with the linked tree-sitter-json tables."
 evidence = ["job logs"]
-allowed_triggers = ["pull_request", "push"]
+allowed_triggers = ["workflow_dispatch", "schedule"]
 duplicate_of = []
-review_after = "2026-06-07"
-expires = "2026-09-07"
-
-[[lane]]
-id = "clippy-quarantine-report"
-workflow = ".github/workflows/clippy-quarantine-report.yml"
-job = "quarantine-report"
-display_name = "Clippy Quarantine Report"
-kind = "policy"
-tier = "advisory"
-default_pr = true
-blocking = false
-runner = "ubuntu_latest"
-base_lem = 4
-owner = "release/ci"
-intent = "Report on quarantined clippy lints and ledger drift."
-failure_mode = "Quarantine list grows without owner."
-proof_obligation = "Run quarantine report and upload markdown."
-evidence = ["quarantine-report.md"]
-allowed_triggers = ["pull_request", "push"]
-duplicate_of = []
-review_after = "2026-06-07"
-expires = "2026-11-07"
+review_after = "2027-05-27"
+expires = "2027-06-27"
 
 [[lane]]
 id = "ci-main"
@@ -629,12 +859,34 @@ proof_obligation = "Run scheduled or manually dispatched ci.yml with run_full_ci
 evidence = ["job logs"]
 allowed_triggers = ["schedule", "workflow_dispatch"]
 duplicate_of = ["ci-supported"]
-review_after = "2026-06-07"
-expires = "2026-11-07"
+review_after = "2027-05-27"
+expires = "2027-06-27"
 
 # ---------------------------------------------------------------------------
 # Tier 2/3/4 — path-routed product proof and non-PR-default heavy lanes
 # ---------------------------------------------------------------------------
+
+[[lane]]
+id = "product-proof-path-detect"
+workflow = ".github/workflows/product-proof.yml"
+job = "detect-stable-product-paths"
+display_name = "Detect Product Proof Paths"
+kind = "product-proof"
+tier = "product"
+default_pr = true
+blocking = false
+runner = "ubuntu_latest"
+base_lem = 1
+owner = "core/product"
+intent = "Detect whether Stable README/support-tier or claim-boundary surfaces changed before running Stable product canaries."
+failure_mode = "Product Proof cannot safely decide whether Stable canaries are required for the queued change."
+proof_obligation = "Emit run_stable and reason outputs from the checked Stable product surface path list."
+evidence = ["job logs"]
+allowed_triggers = ["pull_request", "merge_group", "schedule", "workflow_dispatch"]
+routing_note = "Compare actual changed paths for ready PRs and merge groups. Manual and scheduled runs select both platforms."
+duplicate_of = []
+review_after = "2027-05-27"
+expires = "2027-06-27"
 
 [[lane]]
 id = "product-proof-stable"
@@ -643,7 +895,7 @@ job = "ci-product-stable"
 display_name = "ci-product stable canaries"
 kind = "product-proof"
 tier = "product"
-default_pr = true
+default_pr = false
 blocking = false
 runner = "ubuntu_latest"
 base_lem = 25
@@ -652,11 +904,79 @@ intent = "Run bounded Stable README/support-tier canaries when stable-claim surf
 failure_mode = "README Stable claims drift from the support-tier proof map or from clean downstream quickstart behavior."
 proof_obligation = "Run scripts/ci-product-stable.sh and fail on missing Stable-claim proof."
 evidence = ["job logs"]
-allowed_triggers = ["pull_request", "schedule", "workflow_dispatch"]
-routing_note = "Path-routed to README, support-tier/product-proof docs, quickstart tests, downstream demo, the stable canary script, and this workflow. Manual dispatch defaults to stable-only."
+allowed_triggers = ["merge_group", "schedule", "workflow_dispatch"]
+routing_note = "Selected by Product Proof path detection for README/FAQ/quickstart/book claim-boundary docs, support-tier/product-proof/status docs, quickstart tests, downstream demo, the stable canary script, and this workflow. Manual dispatch defaults to stable-only."
 duplicate_of = ["ci-supported"]
-review_after = "2026-06-15"
-expires = "2026-11-15"
+review_after = "2027-05-27"
+expires = "2027-06-27"
+
+[[lane]]
+id = "product-proof-windows"
+workflow = ".github/workflows/product-proof.yml"
+job = "ci-product-windows"
+display_name = "ci-product Windows runner qualification"
+kind = "product-proof"
+tier = "product"
+default_pr = false
+blocking = false
+expensive = true
+runner = "windows_2022"
+# Median of seven successful Windows merge-group jobs on 2026-12-15
+# was 16m53s. The planner applies the platform multiplier separately.
+base_lem = 17
+owner = "core/product"
+intent = "Check the selected Windows CLI, native runner and local release contracts on MSVC."
+failure_mode = "Platform-specific failures could reach main after passing only Linux checks."
+proof_obligation = "Verify checkout identity, run native Windows checks and require their selected tests to pass."
+evidence = ["job logs", "checkout SHA", "executed test summaries"]
+allowed_triggers = ["merge_group", "schedule", "workflow_dispatch"]
+routing_note = "Follows run_stable together with the Linux canaries. Product Proof Result checks both outcomes."
+duplicate_of = []
+review_after = "2027-03-15"
+expires = "2027-06-15"
+
+[[lane]]
+id = "product-proof-result"
+workflow = ".github/workflows/product-proof.yml"
+job = "product-proof-result"
+display_name = "Product Proof Result"
+kind = "product-proof"
+tier = "product"
+default_pr = true
+blocking = true
+runner = "ubuntu_latest"
+base_lem = 1
+owner = "core/product"
+intent = "Aggregate product path detection, the ready-PR dry run and the selected Linux and Windows qualification jobs."
+failure_mode = "Missing or unsuccessful selected evidence passes the required product check."
+proof_obligation = "Require successful detection. Accept a no-work decision only with a reason. When selected, require the PR plan on ready PRs and both platforms on qualification runs."
+evidence = ["job logs"]
+allowed_triggers = ["pull_request", "merge_group", "schedule", "workflow_dispatch"]
+routing_note = "Product Proof Result evaluates skipped, failed and cancelled prerequisites as well as successful runs."
+duplicate_of = ["product-proof-stable", "product-proof-windows"]
+review_after = "2027-05-27"
+expires = "2027-06-27"
+
+[[lane]]
+id = "product-proof-pr-canary-plan"
+workflow = ".github/workflows/product-proof.yml"
+job = "pr-canary-plan"
+display_name = "PR Canary Plan (dry-run)"
+kind = "product-proof"
+tier = "product"
+default_pr = true
+blocking = false
+runner = "ubuntu_latest"
+base_lem = 1
+owner = "core/product"
+intent = "Cheap real product signal on ready PRs: the stable canary plan must resolve. Canary execution happens once per merge-queue entry."
+failure_mode = "A broken canary plan reaches the merge queue and burns a full qualification cycle."
+proof_obligation = "scripts/ci-product-stable.sh --dry-run passes on ubuntu-latest."
+evidence = ["job logs"]
+allowed_triggers = ["pull_request"]
+duplicate_of = []
+review_after = "2027-05-27"
+expires = "2027-06-27"
 
 [[lane]]
 id = "product-proof-advisory"
@@ -676,113 +996,8 @@ proof_obligation = "Run scripts/ci-product.sh on schedule or manual dispatch wit
 evidence = ["job logs"]
 allowed_triggers = ["schedule", "workflow_dispatch"]
 duplicate_of = ["golden-tests", "product-proof-stable", "ci-supported"]
-review_after = "2026-06-07"
-expires = "2026-11-07"
-
-[[lane]]
-id = "release"
-workflow = ".github/workflows/release.yml"
-job = "multiple"
-display_name = "release"
-kind = "release"
-tier = "release"
-default_pr = false
-blocking = false
-runner = "ubuntu_latest"
-base_lem = 30
-owner = "release/ci"
-intent = "Release automation for adze."
-failure_mode = "Tagged release fails to publish."
-proof_obligation = "Build, test, and publish artifacts."
-evidence = ["release artifacts"]
-allowed_triggers = ["workflow_dispatch", "push"]
-duplicate_of = []
-review_after = "2026-06-07"
-expires = "2026-11-07"
-
-[[lane]]
-id = "mdbook"
-workflow = ".github/workflows/mdbook.yml"
-job = "multiple"
-display_name = "mdbook"
-kind = "docs"
-tier = "release"
-default_pr = false
-blocking = false
-runner = "ubuntu_latest"
-base_lem = 4
-owner = "core/docs"
-intent = "Build the documentation site."
-failure_mode = "Docs site build breaks silently."
-proof_obligation = "Run mdbook build on docs/."
-evidence = ["site artifact"]
-allowed_triggers = ["push", "workflow_dispatch"]
-duplicate_of = []
-review_after = "2026-06-07"
-expires = "2026-11-07"
-
-[[lane]]
-id = "droid-review"
-workflow = ".github/workflows/droid-review.yml"
-job = "droid-review"
-display_name = "droid review"
-kind = "external"
-tier = "advisory"
-default_pr = false
-blocking = false
-runner = "external_ai_review"
-base_lem = 10
-owner = "release/ci"
-intent = "External AI-assisted review hook."
-failure_mode = "External review service drifts from policy."
-proof_obligation = "Invoke external review service when explicitly requested."
-evidence = ["service-side artifacts"]
-allowed_triggers = ["pull_request"]
-routing_note = "Job runs only when the PR title/body contains @droid or the droid-review label is present."
-duplicate_of = []
-review_after = "2026-06-07"
-expires = "2026-11-07"
-
-[[lane]]
-id = "droid"
-workflow = ".github/workflows/droid.yml"
-job = "droid"
-kind = "external"
-tier = "advisory"
-default_pr = false
-blocking = false
-runner = "external_ai_review"
-base_lem = 10
-owner = "release/ci"
-intent = "External droid integration hook."
-failure_mode = "External integration regresses."
-proof_obligation = "Invoke external droid integration."
-evidence = ["service-side artifacts"]
-allowed_triggers = ["workflow_dispatch"]
-duplicate_of = ["droid-review"]
-review_after = "2026-06-07"
-expires = "2026-11-07"
-
-[[lane]]
-id = "droid-security-scan"
-workflow = ".github/workflows/droid-security-scan.yml"
-job = "droid-security-scan"
-display_name = "Droid security scan"
-kind = "external"
-tier = "deep"
-default_pr = false
-blocking = false
-runner = "external_ai_review"
-base_lem = 10
-owner = "release/security"
-intent = "Scheduled/manual external security scan."
-failure_mode = "External security scan drifts from release policy."
-proof_obligation = "Invoke external security scan when scheduled or manually requested."
-evidence = ["service-side artifacts"]
-allowed_triggers = ["workflow_dispatch", "schedule"]
-duplicate_of = ["droid"]
-review_after = "2026-06-07"
-expires = "2026-11-07"
+review_after = "2027-05-27"
+expires = "2027-06-27"
 
 # ---------------------------------------------------------------------------
 # Sub-jobs surfaced by the new rollout workflows
@@ -794,20 +1009,41 @@ workflow = ".github/workflows/pr-gate.yml"
 job = "plan"
 display_name = "PR Gate / PR Plan (workflow_call)"
 kind = "control"
-tier = "frontdoor"
-default_pr = true
+tier = "advisory"
+default_pr = false
 blocking = false
 runner = "ubuntu_latest"
 base_lem = 1
 owner = "release/ci"
-intent = "Reuses pr-plan.yml via workflow_call to feed PR Gate Success."
-failure_mode = "Without the plan, PR Gate Success cannot decide which lane is required."
+intent = "Reuses pr-plan.yml via workflow_call to feed PR Planning Result and ci-actuals."
+failure_mode = "Planning, docs-only formatting selection, and cost estimates cannot be verified."
 proof_obligation = "Run pr-plan.yml as a reusable workflow under pr-gate."
 evidence = ["pr-plan.yml outputs"]
-allowed_triggers = ["pull_request", "merge_group", "workflow_dispatch"]
+allowed_triggers = ["merge_group", "workflow_dispatch"]
 duplicate_of = ["pr-plan"]
-review_after = "2026-06-07"
-expires = "2026-11-07"
+review_after = "2027-05-27"
+expires = "2027-06-27"
+
+[[lane]]
+id = "pr-gate-queue-admission"
+workflow = ".github/workflows/pr-gate.yml"
+job = "queue-admission"
+display_name = "Queue Admission (observed)"
+kind = "control"
+tier = "advisory"
+default_pr = false
+blocking = false
+runner = "ubuntu_latest"
+base_lem = 1
+owner = "release/ci"
+intent = "Compare each merge group with the live pull request it claims to integrate (#1026)."
+failure_mode = "A merge group is trusted although its content or review state differs from the current pull request head."
+proof_obligation = "Rebuild the merge of the live head into the group's base and require the same tree. Refuse closed, draft or fork pull requests, unresolved review threads, requested changes and unreadable state."
+evidence = ["queue-admission/observation.json", "queue-admission/live-state.json"]
+allowed_triggers = ["merge_group"]
+duplicate_of = []
+review_after = "2027-03-20"
+expires = "2027-05-07"
 
 [[lane]]
 id = "pr-gate-docs"
@@ -815,20 +1051,20 @@ workflow = ".github/workflows/pr-gate.yml"
 job = "docs-gate"
 display_name = "Docs Gate"
 kind = "control"
-tier = "frontdoor"
-default_pr = true
+tier = "advisory"
+default_pr = false
 blocking = false
 runner = "ubuntu_latest"
 base_lem = 2
 owner = "release/ci"
-intent = "Cheap fmt-only gate for docs-only PRs so they bypass the supported lane."
-failure_mode = "Docs-only PRs incur full ci-supported cost."
-proof_obligation = "cargo fmt --check on docs-only PRs."
+intent = "Retain all-workspace formatting when the successful plan selects docs-only work."
+failure_mode = "Selected docs-only workspace formatting is missing or fails."
+proof_obligation = "cargo fmt --all -- --check on the selected composition."
 evidence = ["job logs"]
-allowed_triggers = ["pull_request", "merge_group", "workflow_dispatch"]
+allowed_triggers = ["merge_group", "workflow_dispatch"]
 duplicate_of = []
-review_after = "2026-06-07"
-expires = "2026-11-07"
+review_after = "2027-05-27"
+expires = "2027-06-27"
 
 [[lane]]
 id = "ripr-plan"
@@ -837,40 +1073,22 @@ job = "plan"
 display_name = "ripr advisory / PR Plan (workflow_call)"
 kind = "control"
 tier = "frontdoor"
-default_pr = true
+default_pr = false
 blocking = false
-runner = "ubuntu_latest"
+runner = "self_hosted"
 base_lem = 1
 owner = "release/ci"
 intent = "Reuses pr-plan.yml under ripr.yml to skip docs-only PRs."
 failure_mode = "Without the plan, ripr would run on docs-only PRs unnecessarily."
 proof_obligation = "Run pr-plan.yml as a reusable workflow under ripr."
 evidence = ["pr-plan.yml outputs"]
-allowed_triggers = ["pull_request", "workflow_dispatch"]
+allowed_triggers = ["workflow_dispatch"]
 duplicate_of = ["pr-plan"]
-review_after = "2026-06-07"
-expires = "2026-11-07"
-
-[[lane]]
-id = "fuzz-build-smoke"
-workflow = ".github/workflows/fuzz.yml"
-job = "fuzz-build-smoke"
-display_name = "Fuzz Build Smoke"
-kind = "fuzz"
-tier = "frontdoor"
-default_pr = true
-blocking = false
-runner = "ubuntu_latest"
-base_lem = 3
-owner = "core/parser"
-intent = "Compile-only smoke check on parser/glr PRs to catch fuzz harness rot without paying the runtime cost."
-failure_mode = "Fuzz harness silently breaks; nightly fuzz becomes the first signal."
-proof_obligation = "cargo +nightly fuzz build fuzz_glr_parser when parser/glr risk pack matches."
-evidence = ["job logs"]
-allowed_triggers = ["pull_request"]
-duplicate_of = ["fuzz-pr"]
-review_after = "2026-06-07"
-expires = "2026-11-07"
+# Targets self-hosted runners, where recent runs were cancelled or never started.
+# Reviewed 2026-12-27: move it to a hosted runner by the expiry date, or delete
+# the workflow and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
 
 [[lane]]
 id = "coverage-paths"
@@ -879,20 +1097,23 @@ job = "paths"
 display_name = "Detect Coverage Paths"
 kind = "control"
 tier = "advisory"
-default_pr = true
+default_pr = false
 blocking = false
-runner = "ubuntu_latest"
+runner = "self_hosted"
 base_lem = 1
 owner = "release/ci"
 intent = "Detect whether coverage-lite or coverage-full should run for this PR."
 failure_mode = "Coverage runs broadly or skips unexpectedly because path/label routing is not visible."
 proof_obligation = "Emit coverage_changed and full routing outputs from PR labels and changed paths."
 evidence = ["job logs"]
-allowed_triggers = ["pull_request", "workflow_dispatch"]
+allowed_triggers = ["workflow_dispatch"]
 routing_note = "Cheap setup job; coverage-lite/full carry the actual cargo-llvm-cov cost."
 duplicate_of = []
-review_after = "2026-06-07"
-expires = "2026-11-07"
+# Targets self-hosted runners, where recent runs were cancelled or never started.
+# Reviewed 2026-12-27: move it to a hosted runner by the expiry date, or delete
+# the workflow and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
 
 [[lane]]
 id = "coverage-lite"
@@ -903,18 +1124,21 @@ kind = "execution_surface"
 tier = "advisory"
 default_pr = false
 blocking = false
-runner = "ubuntu_latest"
+runner = "self_hosted"
 base_lem = 8
 owner = "release/ci"
 intent = "Lower-cost execution-surface reporting for the primary runtime package via cargo-llvm-cov."
 failure_mode = "A runtime change removes test execution visibility, but full coverage is too expensive for ordinary PR routing."
 proof_obligation = "Generate lcov.info for the adze runtime library and upload the coverage-lite-lcov artifact; upload to Codecov as non-blocking publication when CODECOV_TOKEN is present."
 evidence = ["lcov.info", "coverage-lite-lcov GitHub artifact"]
-allowed_triggers = ["pull_request", "workflow_dispatch"]
+allowed_triggers = ["workflow_dispatch"]
 routing_note = "Path-routed for runtime/test coverage paths, label-routed with 'coverage', and manually runnable with workflow_dispatch mode=lite. Additional packages require measured runtime evidence before inclusion."
 duplicate_of = []
-review_after = "2026-06-07"
-expires = "2026-11-07"
+# Targets self-hosted runners, where recent runs were cancelled or never started.
+# Reviewed 2026-12-27: move it to a hosted runner by the expiry date, or delete
+# the workflow and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
 
 [[lane]]
 id = "coverage-full"
@@ -925,15 +1149,63 @@ kind = "execution_surface"
 tier = "deep"
 default_pr = false
 blocking = false
-runner = "ubuntu_latest"
+runner = "self_hosted"
 base_lem = 45
 owner = "release/ci"
 intent = "Explicit broader coverage evidence for the Adze Rust workspace via cargo-llvm-cov and Codecov."
 failure_mode = "Broad feature/workspace execution coverage drifts without an on-demand proof lane."
 proof_obligation = "Generate lcov.info for the broader workspace/features command and upload the coverage-full-lcov artifact; upload to Codecov as non-blocking publication when CODECOV_TOKEN is present."
 evidence = ["lcov.info", "coverage-full-lcov GitHub artifact"]
-allowed_triggers = ["pull_request", "workflow_dispatch"]
+allowed_triggers = ["workflow_dispatch"]
 routing_note = "Runs on workflow_dispatch mode=full and PRs labeled 'full-ci'. Not an ordinary PR default."
 duplicate_of = ["coverage-lite"]
-review_after = "2026-06-07"
-expires = "2026-11-07"
+# Targets self-hosted runners, where recent runs were cancelled or never started.
+# Reviewed 2026-12-27: move it to a hosted runner by the expiry date, or delete
+# the workflow and this entry.
+review_after = "2027-01-27"
+expires = "2027-02-27"
+
+[[lane]]
+id = "local-release-receipt"
+workflow = ".github/workflows/local-release-receipt.yml"
+job = "local-release-receipt"
+display_name = "Isolated local-registry package-first receipt"
+kind = "product"
+tier = "deep"
+default_pr = false
+blocking = false
+runner = "ubuntu_latest"
+base_lem = 45
+owner = "release/product"
+intent = "Prove the #856 package-first starter flow from an isolated local registry on Linux."
+failure_mode = "Release graph cannot be packaged, published in order, installed, and exercised by a generated starter project."
+proof_obligation = "Run `cargo xtask verify-local-release-install` and upload the machine-readable receipt artifact."
+evidence = ["target/local-release-receipt.json", "local-release-receipt GitHub artifact"]
+allowed_triggers = ["workflow_dispatch"]
+routing_note = "Manual/scheduled Linux receipt lane for #856. Pre-release local-registry evidence only; not a crates.io install claim."
+duplicate_of = []
+review_after = "2027-05-27"
+expires = "2027-06-27"
+
+[[lane]]
+id = "package-wide-proof"
+workflow = ".github/workflows/package-wide-proof.yml"
+job = "package-wide-proof"
+display_name = "Run and recheck the package-wide support commands"
+kind = "product-proof"
+tier = "deep"
+default_pr = false
+blocking = false
+runner = "ubuntu_latest"
+base_lem = 75
+expensive = true
+owner = "core/product"
+intent = "Retain current, independently checkable execution results for the package-wide support rows in #1058."
+failure_mode = "A missing, failed or stale test selection can be mistaken for executed support evidence."
+proof_obligation = "Run xtask proof package-wide --group all at the dispatch commit, recheck every saved row offline and verify the checksum list."
+evidence = ["package-wide GitHub artifact", "SHA256SUMS", "*/proof-receipt.json", "*/raw-output.log"]
+allowed_triggers = ["workflow_dispatch"]
+routing_note = "Manual Linux verification at a single commit. No PR or merge-group trigger."
+duplicate_of = []
+review_after = "2027-01-20"
+expires = "2027-03-20"

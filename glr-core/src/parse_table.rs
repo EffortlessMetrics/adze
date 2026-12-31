@@ -89,6 +89,23 @@ pub struct ParseRule {
     pub rhs_len: u16,
 }
 
+impl ParseRule {
+    /// Number of children consumed by a reduction in either automaton.
+    /// The IR encodes an empty alternative as either [] or [Epsilon].
+    pub(crate) fn from_ir(rule: &Rule) -> Result<Self, crate::GLRError> {
+        let width = match rule.rhs.as_slice() {
+            [Symbol::Epsilon] => 0,
+            rhs => rhs.len(),
+        };
+        Ok(Self {
+            lhs: rule.lhs,
+            rhs_len: u16::try_from(width).map_err(|_| {
+                crate::GLRError::StateMachine("Rule RHS length would overflow u16".into())
+            })?,
+        })
+    }
+}
+
 impl Default for ParseTable {
     fn default() -> Self {
         Self {
@@ -121,6 +138,26 @@ impl Default for ParseTable {
 }
 
 impl ParseTable {
+    /// The state from which an extra with parts can be parsed on its own, if
+    /// `opening` is the token that begins one.
+    ///
+    /// Only the initial state shifts such a token. The rule that follows it
+    /// leads to a state that accepts.
+    #[doc(hidden)]
+    pub fn structured_extra(&self, opening: SymbolId) -> Option<StateId> {
+        let [Action::Shift(inside)] = self.actions(self.initial_state, opening) else {
+            return None;
+        };
+        let accepts = |&rule: &SymbolId| {
+            self.goto(*inside, rule)
+                .is_some_and(|state| self.actions(state, self.eof_symbol) == [Action::Accept])
+        };
+        self.nonterminal_to_index
+            .keys()
+            .any(accepts)
+            .then_some(*inside)
+    }
+
     /// Builder method to auto-detect GOTO indexing
     pub fn with_detected_goto_indexing(mut self) -> Self {
         self.detect_goto_indexing();
@@ -178,30 +215,26 @@ impl ParseTable {
         self
     }
 
-    /// Auto-detect the GOTO indexing mode based on table contents
+    /// Detect a GOTO layout when exactly one candidate has a start edge.
+    /// If both columns are populated, the declared layout is authoritative.
     pub fn detect_goto_indexing(&mut self) {
-        // Try to determine if the start symbol has a valid GOTO from state 0
-        let start_nt = self.start_symbol;
-
-        // Check if start symbol has entry via nonterminal_to_index
-        let col_map = self
+        let Some(row) = self.goto_table.get(usize::from(self.initial_state.0)) else {
+            return;
+        };
+        let has_target = |column: usize| {
+            row.get(column)
+                .is_some_and(|target| target.0 != 0 && target.0 != u16::MAX)
+        };
+        let mapped = self
             .nonterminal_to_index
-            .get(&start_nt)
-            .and_then(|&c| self.goto_table.first().and_then(|row| row.get(c)))
-            .copied();
-
-        // Check if start symbol has entry via direct symbol ID
-        let col_direct = self
-            .goto_table
-            .first()
-            .and_then(|row| row.get(start_nt.0 as usize))
-            .copied();
-
-        self.goto_indexing = match (col_map, col_direct) {
-            (Some(s), _) if s.0 != 0 => GotoIndexing::NonterminalMap,
-            (_, Some(s)) if s.0 != 0 => GotoIndexing::DirectSymbolId,
-            // Default to nonterminal map; unit tests will catch a mismatch
-            _ => GotoIndexing::NonterminalMap,
+            .get(&self.start_symbol)
+            .copied()
+            .is_some_and(has_target);
+        let direct = has_target(usize::from(self.start_symbol.0));
+        self.goto_indexing = match (mapped, direct) {
+            (true, false) => GotoIndexing::NonterminalMap,
+            (false, true) => GotoIndexing::DirectSymbolId,
+            _ => self.goto_indexing,
         };
     }
 
@@ -211,20 +244,27 @@ impl ParseTable {
         self.token_count + self.external_token_count
     }
 
-    /// Check if a symbol is a terminal
+    /// Classify a symbol by its ACTION column. Grammar symbol IDs may be
+    /// sparse or interleaved. Tables without an index use dense IDs.
+    /// Some formats store EOF outside the ordinary terminal columns.
     #[inline]
     pub fn is_terminal(&self, sym: SymbolId) -> bool {
-        (sym.0 as usize) < self.terminal_boundary()
+        if self.symbol_to_index.is_empty() {
+            return usize::from(sym.0) < self.terminal_boundary();
+        }
+        self.symbol_to_index
+            .get(&sym)
+            .is_some_and(|&col| sym == self.eof_symbol || col < self.terminal_boundary())
     }
 
     /// Get valid symbols mask for a state (terminals that have actions)
     pub fn valid_symbols(&self, state: StateId) -> Vec<bool> {
         let n = self.terminal_boundary();
         let mut v = vec![false; n];
-        let s = state.0 as usize;
-        if s < self.action_table.len() {
-            for t in 0..n.min(self.action_table[s].len()) {
-                v[t] = !self.action_table[s][t].is_empty();
+        if let Some(row) = self.action_table.get(usize::from(state.0)) {
+            for (valid, cell) in v.iter_mut().zip(row) {
+                // v2 represents an unavailable action by an explicit Error.
+                *valid = cell.iter().any(Action::uses_lookahead);
             }
         }
         v
@@ -299,9 +339,21 @@ impl ParseTable {
     #[inline]
     pub fn goto(&self, state: StateId, nt: SymbolId) -> Option<StateId> {
         let s = state.0 as usize;
-        let &col = self.nonterminal_to_index.get(&nt)?;
-        // Allow "no edge" to be represented as a sentinel (e.g., u16::MAX)
+        let col = match self.goto_indexing {
+            GotoIndexing::NonterminalMap => *self.nonterminal_to_index.get(&nt)?,
+            GotoIndexing::DirectSymbolId => usize::from(nt.0),
+        };
         let ns = *self.goto_table.get(s)?.get(col)?;
+        // A remapped row has zero padding between sparse nonterminals.
+        // Direct producers can have a partial or absent reverse map, so
+        // a real target must not depend on membership in that map.
+        if ns.0 == 0
+            && self.goto_indexing == GotoIndexing::DirectSymbolId
+            && !self.nonterminal_to_index.is_empty()
+            && !self.nonterminal_to_index.contains_key(&nt)
+        {
+            return None;
+        }
         (ns.0 != u16::MAX).then_some(ns)
     }
 
@@ -310,6 +362,18 @@ impl ParseTable {
     pub fn rule(&self, id: RuleId) -> (SymbolId, u16) {
         let r = &self.rules[id.0 as usize];
         (r.lhs, r.rhs_len)
+    }
+
+    /// Get rule information by ID without panicking.
+    ///
+    /// Returns `None` for rules a malformed table omits. Prefer this over
+    /// [`ParseTable::rule`] when the ID comes from a decoded or deserialized
+    /// table: such tables are untrusted bytes and may reference rules that do
+    /// not exist. Mirrors the fail-closed [`ParseTable::actions`] and
+    /// [`ParseTable::goto`] contract.
+    #[inline]
+    pub fn try_rule(&self, id: RuleId) -> Option<(SymbolId, u16)> {
+        self.rules.get(id.0 as usize).map(|r| (r.lhs, r.rhs_len))
     }
 
     /// Get EOF symbol
@@ -341,15 +405,7 @@ impl ParseTable {
     /// Get valid symbols mask for a state (terminals that have actions)
     #[inline]
     pub fn valid_symbols_mask(&self, state: StateId) -> Vec<bool> {
-        let n = self.terminal_boundary();
-        let mut v = vec![false; n];
-        let s = state.0 as usize;
-        if s < self.action_table.len() {
-            for t in 0..n.min(self.action_table[s].len()) {
-                v[t] = !self.action_table[s][t].is_empty();
-            }
-        }
-        v
+        self.valid_symbols(state)
     }
 
     /// Get lex mode for a state
@@ -379,16 +435,9 @@ impl ParseTable {
     /// - EOF symbol is a proper sentinel:
     ///   Tree-sitter-style `0` or `>= token_count + external_token_count`
     /// - EOF symbol is present in symbol_to_index mapping
-    /// - EOF symbol is present in symbol_to_index mapping
     #[must_use = "validation result must be checked"]
     pub fn validate(&self) -> Result<(), TableError> {
-        let terminal_boundary = self.token_count + self.external_token_count;
-
-        debug_assert_ne!(
-            self.eof_symbol,
-            parse_forest::ERROR_SYMBOL,
-            "EOF symbol cannot be the ERROR sentinel"
-        );
+        let terminal_boundary = self.terminal_boundary();
 
         if self.eof_symbol == parse_forest::ERROR_SYMBOL {
             return Err(TableError::EofIsError);
@@ -411,44 +460,6 @@ impl ParseTable {
         if !self.symbol_to_index.contains_key(&self.eof_symbol) {
             return Err(TableError::EofMissingFromIndex);
         }
-
-        // Validate terminal partitions
-        let tb = self.terminal_boundary();
-
-        // All extras must be regular terminals
-        debug_assert!(
-            self.extras
-                .iter()
-                .all(|&sym| (sym.0 as usize) < self.token_count),
-            "all extras must be within [0..token_count)"
-        );
-
-        // Regular terminals must not be external
-        for sym_id in 0..self.token_count {
-            let sym = SymbolId(sym_id as u16);
-            debug_assert!(self.is_terminal(sym), "0..token_count are terminals");
-            // Regular terminals are not external - we verify this by the band
-            debug_assert!(
-                (sym.0 as usize) < self.token_count,
-                "regular terminals are in [0..token_count)"
-            );
-        }
-
-        // External tokens must be in their band
-        for sym_id in self.token_count..tb {
-            let sym = SymbolId(sym_id as u16);
-            debug_assert!(self.is_terminal(sym), "external tokens are terminals");
-            // External tokens are in the external band by definition
-            debug_assert!(
-                (sym.0 as usize) >= self.token_count && (sym.0 as usize) < tb,
-                "external tokens are in [token_count..terminal_boundary)"
-            );
-        }
-
-        debug_assert!(
-            self.symbol_to_index.contains_key(&self.eof_symbol),
-            "EOF must exist in ACTION map"
-        );
 
         Ok(())
     }
@@ -544,6 +555,21 @@ pub enum Action {
     Fork(Vec<Action>),
 }
 
+impl Action {
+    /// Whether this action licenses an ordinary lexer lookahead candidate.
+    ///
+    /// Reductions and acceptance consume the identity of the current lookahead
+    /// even before a shift. Nested forks license it when any branch can use it;
+    /// errors and recovery-only actions do not admit ordinary grammar tokens.
+    pub fn uses_lookahead(&self) -> bool {
+        match self {
+            Self::Shift(_) | Self::Reduce(_) | Self::Accept => true,
+            Self::Fork(actions) => actions.iter().any(Self::uses_lookahead),
+            _ => false,
+        }
+    }
+}
+
 /// Action cell that can hold multiple actions for GLR
 pub type ActionCell = Vec<Action>;
 
@@ -565,7 +591,7 @@ pub struct SymbolMetadata {
     pub is_terminal: bool,
     /// Whether the symbol is an extra (e.g., whitespace, comments).
     pub is_extra: bool,
-    /// Whether the symbol is fragile (invalidated by edits).
+    /// Whether the grammar marks this token as fragile. Always false for a rule.
     pub is_fragile: bool,
     /// Unique identifier for this symbol.
     pub symbol_id: SymbolId,

@@ -11,6 +11,7 @@ expression: "serde_json::to_string_pretty(&json).expect(\"document JSON should r
     "name": "fielded_precedence_typed_cst_contract"
   },
   "metadata": {
+    "outcome": "complete",
     "error_count": 0,
     "incremental_requested": false,
     "incremental_used": false,
@@ -27,6 +28,8 @@ expression: "serde_json::to_string_pretty(&json).expect(\"document JSON should r
       "grammar_id": 1,
       "alias_symbol_id": null,
       "has_alias": false,
+      "visible_is_named": true,
+      "grammar_is_named": true,
       "range": {
         "start_byte": 0,
         "end_byte": 3,
@@ -63,6 +66,8 @@ expression: "serde_json::to_string_pretty(&json).expect(\"document JSON should r
             "grammar_id": 4,
             "alias_symbol_id": null,
             "has_alias": false,
+            "visible_is_named": true,
+            "grammar_is_named": true,
             "range": {
               "start_byte": 0,
               "end_byte": 3,
@@ -99,6 +104,8 @@ expression: "serde_json::to_string_pretty(&json).expect(\"document JSON should r
                   "grammar_id": 2,
                   "alias_symbol_id": null,
                   "has_alias": false,
+                  "visible_is_named": true,
+                  "grammar_is_named": true,
                   "range": {
                     "start_byte": 0,
                     "end_byte": 3,
@@ -135,6 +142,8 @@ expression: "serde_json::to_string_pretty(&json).expect(\"document JSON should r
                         "grammar_id": 4,
                         "alias_symbol_id": null,
                         "has_alias": false,
+                        "visible_is_named": true,
+                        "grammar_is_named": true,
                         "range": {
                           "start_byte": 0,
                           "end_byte": 1,
@@ -171,6 +180,8 @@ expression: "serde_json::to_string_pretty(&json).expect(\"document JSON should r
                               "grammar_id": 9,
                               "alias_symbol_id": null,
                               "has_alias": false,
+                              "visible_is_named": true,
+                              "grammar_is_named": true,
                               "range": {
                                 "start_byte": 0,
                                 "end_byte": 1,
@@ -212,6 +223,8 @@ expression: "serde_json::to_string_pretty(&json).expect(\"document JSON should r
                         "grammar_id": 7,
                         "alias_symbol_id": null,
                         "has_alias": false,
+                        "visible_is_named": false,
+                        "grammar_is_named": false,
                         "range": {
                           "start_byte": 1,
                           "end_byte": 2,
@@ -250,6 +263,8 @@ expression: "serde_json::to_string_pretty(&json).expect(\"document JSON should r
                         "grammar_id": 4,
                         "alias_symbol_id": null,
                         "has_alias": false,
+                        "visible_is_named": true,
+                        "grammar_is_named": true,
                         "range": {
                           "start_byte": 2,
                           "end_byte": 3,
@@ -286,6 +301,8 @@ expression: "serde_json::to_string_pretty(&json).expect(\"document JSON should r
                               "grammar_id": 9,
                               "alias_symbol_id": null,
                               "has_alias": false,
+                              "visible_is_named": true,
+                              "grammar_is_named": true,
                               "range": {
                                 "start_byte": 2,
                                 "end_byte": 3,

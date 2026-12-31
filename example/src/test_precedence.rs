@@ -1,57 +1,60 @@
-use crate::arithmetic;
-use crate::arithmetic::grammar::Expression;
+//! Multiplication binds more tightly than subtraction. Both associate left.
+use crate::arithmetic::grammar;
 
 pub fn test_precedence() {
-    println!("Testing operator precedence:");
+    println!("Operator precedence and associativity");
+    for input in ["1 - 2 * 3", "1 * 2 - 3", "1 - 2 - 3", "1 * 2 * 3"] {
+        match grammar::parse(input) {
+            Ok(tree) => println!("  {input} = {tree:?}"),
+            Err(errors) => eprintln!("  {input}: {errors:?}"),
+        }
+    }
+}
 
-    let test_cases = vec![
-        ("1 - 2 * 3", "Sub(1, Mul(2, 3))"),
-        ("1 * 2 - 3", "Sub(Mul(1, 2), 3)"),
-        ("1 + 2 * 3", "Add(1, Mul(2, 3))"),
-        ("1 * 2 + 3", "Add(Mul(1, 2), 3)"),
-        ("1 - 2 - 3", "Sub(Sub(1, 2), 3)"), // left associative
-        ("1 * 2 * 3", "Mul(Mul(1, 2), 3)"), // left associative
-    ];
-
-    // Check if using pure-Rust parser
-    if std::env::var("ADZE_USE_PURE_PARSER").is_ok() {
-        println!("  Using pure-Rust parser");
-    } else {
-        println!("  Using C parser");
+/// Prefix negation and left-associative subtraction use the same token.
+#[adze::grammar("signed_expression")]
+pub mod signed {
+    #[adze::language]
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Expr {
+        Number(#[adze::leaf(pattern = r"[0-9]+", try_transform = |s| s.parse::<u16>())] u16),
+        #[adze::prec_left(1)]
+        Sub(Box<Expr>, #[adze::leaf(text = "-")] (), Box<Expr>),
+        #[adze::prec_left(2)]
+        Mul(Box<Expr>, #[adze::leaf(text = "*")] (), Box<Expr>),
+        #[adze::prec(3)]
+        Neg(#[adze::leaf(text = "-")] (), Box<Expr>),
     }
 
-    for (input, expected_desc) in test_cases {
-        println!("\n  Test: '{}'", input);
-        println!("  Expected: {}", expected_desc);
+    #[adze::extra]
+    pub struct Whitespace {
+        #[adze::leaf(pattern = r"\s+")]
+        _space: (),
+    }
+}
 
-        match arithmetic::grammar::parse(input) {
-            Ok(expr) => {
-                println!("  Parsed: {:?}", expr);
-
-                // Check specific cases
-                match (input, &expr) {
-                    ("1 - 2 * 3", Expression::Sub(_l, _, r)) => match r.as_ref() {
-                        Expression::Mul(_, _, _) => {
-                            println!(
-                                "  ✓ Precedence correct: multiplication has higher precedence"
-                            );
-                        }
-                        _ => {
-                            println!("  ✗ PRECEDENCE ERROR: Expected Mul on right side of Sub");
-                        }
-                    },
-                    ("1 - 2 * 3", Expression::Mul(l, _, _)) => {
-                        println!("  ✗ PRECEDENCE ERROR: Top-level should be Sub, not Mul");
-                        if let Expression::Sub(_, _, _) = l.as_ref() {
-                            println!("    (Currently parsing as Mul(Sub(1, 2), 3))");
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Err(errs) => {
-                println!("  Parse errors: {:?}", errs);
-            }
-        }
+#[cfg(all(test, feature = "pure-rust"))]
+#[test]
+fn prefix_and_infix_minus_have_distinct_precedence() {
+    use signed::Expr::{Mul, Neg, Number, Sub};
+    let n = |value| Box::new(Number(value));
+    let neg = |value| Box::new(Neg((), n(value)));
+    for (text, expected) in [
+        ("8 - 3 - 1", Sub(Box::new(Sub(n(8), (), n(3))), (), n(1))),
+        ("8--3-1", Sub(Box::new(Sub(n(8), (), neg(3))), (), n(1))),
+        ("-8*2-1", Sub(Box::new(Mul(neg(8), (), n(2))), (), n(1))),
+        ("8-3*-1", Sub(n(8), (), Box::new(Mul(n(3), (), neg(1))))),
+    ] {
+        let parsed = signed::parse(text).expect("typed expression");
+        let doc = signed::parse_document(text).expect("expression document");
+        assert!(
+            doc.diagnostics().is_empty(),
+            "{text}: {:?}",
+            doc.diagnostics()
+        );
+        assert_eq!(doc.outcome().as_str(), "complete", "{text}");
+        assert_eq!(doc.tree().root().byte_range(), 0..text.len(), "{text}");
+        let extracted = doc.ast::<signed::Expr>().expect("document AST");
+        assert_eq!((&parsed, &extracted), (&expected, &expected), "{text}");
     }
 }

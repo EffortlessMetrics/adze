@@ -1,26 +1,30 @@
-//! Version 4 parser implementation with GLR support.
+//! Table-driven LR parser for hand-built grammars and parse tables.
+//!
+//! Generated `parse()` and `parse_document()` don't use it. It refuses a table
+//! with conflicts instead of picking one action.
+//! [`ParseNode`] is also the tree that generated documents are built from.
+//!
+//! [`ParseNode`]: crate::parser_v4::ParseNode
 #![cfg_attr(feature = "strict_docs", allow(missing_docs))]
-
-// Enhanced Pure-Rust parser with external scanner support
-// This module extends parser_v3 with full external scanner integration
 
 use crate::arena_allocator::{ArenaMetrics, NodeHandle, TreeArena, TreeNode};
 use crate::external_scanner::ExternalScannerRuntime;
-use crate::glr_forest::{ForestNode, GLRParserState, PackedNode};
+use crate::glr_forest::GLRParserState;
 use crate::lexer::{GrammarLexer, Token as LexerToken};
-use crate::scanner_registry::{DynExternalScanner, get_global_registry};
+use crate::pure_parser::timeout::ParseTimeout;
+use crate::scanner_registry::DynExternalScanner;
+use crate::tree_node_data::TreeNodeData;
 use adze_glr_core::{Action, ParseRule, ParseTable, conflict_inspection::state_has_conflicts};
-use adze_ir::{Grammar, Rule, RuleId, StateId, SymbolId, TokenPattern};
-use anyhow::{Result, anyhow, bail};
+use adze_ir::{Grammar, RuleId, StateId, SymbolId, TokenPattern};
+use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashSet;
-use std::rc::Rc;
-use std::time::Instant;
+
+use crate::parser_v4_action_utils::action_priority as rank_action_priority;
+use crate::parser_v4_external_setup::build_external_scanner;
 
 const PARSE_WITH_CUSTOM_LEXER_UNSUPPORTED: &str = "Custom lexer functions are not yet supported by parser_v4 runtime. \
      Provide a grammar/tokenization path without a custom transform lexer.";
 const GLR_CONFLICT_REQUIRES_TRUE_GLR: &str = "GLR conflict encountered in parser_v4: refusing ordered first-success fallback. Route conflicted tables to the GLR parser runtime.";
-
-// Define types directly in parser_v4 (no longer dependent on parser_v3)
 
 /// Error type for parsing operations
 #[derive(Debug, thiserror::Error)]
@@ -38,7 +42,11 @@ pub enum ParseError {
 }
 
 /// A node in the parse tree
-#[derive(Debug, Clone)]
+///
+/// Cloning and dropping traverse iteratively so a deep selected tree
+/// (for example a long left-associative chain from the streaming GLR
+/// owner) does not consume call-stack depth proportional to its depth.
+#[derive(Debug)]
 pub struct ParseNode {
     pub symbol: SymbolId,
     pub symbol_id: SymbolId, // Keep both for compatibility
@@ -49,6 +57,46 @@ pub struct ParseNode {
     pub children: Vec<ParseNode>,
 }
 
+impl Clone for ParseNode {
+    fn clone(&self) -> Self {
+        let mut frames = vec![(self, Vec::with_capacity(self.children.len()))];
+        loop {
+            let (node, child_index) = {
+                let (node, children) = frames.last().expect("root frame exists");
+                (*node, children.len())
+            };
+            if let Some(child) = node.children.get(child_index) {
+                frames.push((child, Vec::with_capacity(child.children.len())));
+                continue;
+            }
+            let (node, children) = frames.pop().expect("completed frame exists");
+            let cloned = Self {
+                symbol: node.symbol,
+                symbol_id: node.symbol_id,
+                start_byte: node.start_byte,
+                end_byte: node.end_byte,
+                field_name: node.field_name.clone(),
+                alias_symbol_id: node.alias_symbol_id,
+                children,
+            };
+            if let Some((_, siblings)) = frames.last_mut() {
+                siblings.push(cloned);
+            } else {
+                return cloned;
+            }
+        }
+    }
+}
+
+impl Drop for ParseNode {
+    fn drop(&mut self) {
+        let mut pending = std::mem::take(&mut self.children);
+        while let Some(mut node) = pending.pop() {
+            pending.append(&mut node.children);
+        }
+    }
+}
+
 /// Parser state for incremental parsing
 #[derive(Debug, Clone)]
 pub struct ParserState {
@@ -56,28 +104,62 @@ pub struct ParserState {
     pub position: usize,
 }
 
+/// Parser results borrow reusable storage. The forest adapter has no parser,
+/// so a converted tree must keep its own nodes alive.
+pub(crate) enum TreeStorage<'arena> {
+    Borrowed(&'arena TreeArena),
+    Owned(TreeArena),
+}
+
+impl std::ops::Deref for TreeStorage<'_> {
+    type Target = TreeArena;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(arena) => arena,
+            Self::Owned(arena) => arena,
+        }
+    }
+}
+
+impl std::fmt::Debug for TreeStorage<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        TreeArena::fmt(self, f)
+    }
+}
+
 /// Parse tree with arena-allocated nodes
-///
-/// Tree borrows the parser's arena, tying its lifetime to the parser.
-/// This prevents use-after-free while enabling efficient arena allocation.
 ///
 /// # Lifetime
 ///
-/// The `'arena` lifetime ties the tree to the parser's arena.
-/// Trees cannot outlive the parser that created them.
+/// [`Parser::parse`] borrows the parser's reusable arena. A tree from
+/// [`forest_to_v4_tree`](crate::tree_bridge::forest_to_v4_tree) owns its
+/// storage. In either case, keep the tree alive while using its nodes.
 ///
 /// # Example
 ///
-/// ```ignore
-/// let mut parser = Parser::new(grammar, parse_table, "example".to_string());
-/// let root = parser.parse_tree("1 + 2")?;
+/// A tree returned by [`Parser::parse`] borrows its parser. This example
+/// uses the single-letter grammar from [`Parser::with_arena_capacity`].
+/// Finish using the tree before parsing again.
+///
+/// ```
+/// # use adze::parser_v4::Parser;
+/// # use adze_glr_core::{FirstFollowSets, build_lr1_automaton};
+/// # use adze_ir::builder::GrammarBuilder;
+/// # let mut grammar = GrammarBuilder::new("letter").token("a", "a").rule("start", vec!["a"]).start("start").build();
+/// # grammar.normalize();
+/// # let sets = FirstFollowSets::compute_normalized(&mut grammar).unwrap();
+/// # let table = build_lr1_automaton(&grammar, &sets).unwrap();
+/// # let mut parser = Parser::with_arena_capacity(grammar, table, "letter".to_owned(), 2048);
+/// let tree = parser.parse("a").unwrap();
+/// assert_eq!(tree.error_count, 0);
+/// assert_eq!(tree.root_node().byte_range(), (0, 1));
 /// ```
 #[derive(Debug)]
 pub struct Tree<'arena> {
     /// Root node handle
     pub(crate) root: NodeHandle,
-    /// Reference to parser's arena
-    pub(crate) arena: &'arena TreeArena,
+    pub(crate) arena: TreeStorage<'arena>,
     /// Number of errors encountered during parsing
     pub error_count: usize,
 }
@@ -85,24 +167,38 @@ pub struct Tree<'arena> {
 impl<'arena> Tree<'arena> {
     /// Get the root node
     ///
-    /// Returns a Node<'arena> wrapping the root handle.
+    /// The node borrows this tree. Keep the tree in scope while using the node.
     ///
     /// # Example
     ///
-    /// ```ignore
-    /// let root = tree.root_node();
-    /// println!("Root symbol: {}", root.symbol());
+    /// With the parser from [`Parser::with_arena_capacity`], inspect the root
+    /// without cloning any nodes.
+    ///
     /// ```
-    pub fn root_node(&self) -> crate::node::Node<'arena> {
-        crate::node::Node::new(self.root, self.arena)
+    /// # use adze::parser_v4::Parser;
+    /// # use adze_glr_core::{FirstFollowSets, build_lr1_automaton};
+    /// # use adze_ir::builder::GrammarBuilder;
+    /// # let mut grammar = GrammarBuilder::new("letter").token("a", "a").rule("start", vec!["a"]).start("start").build();
+    /// # grammar.normalize();
+    /// # let sets = FirstFollowSets::compute_normalized(&mut grammar).unwrap();
+    /// # let table = build_lr1_automaton(&grammar, &sets).unwrap();
+    /// # let mut parser = Parser::with_arena_capacity(grammar, table, "letter".to_owned(), 2048);
+    /// let tree = parser.parse("a").unwrap();
+    /// let root = tree.root_node();
+    /// assert_eq!(root.children().count(), root.child_count());
+    /// assert_eq!(root.end_byte(), 1);
+    /// ```
+    pub fn root_node(&self) -> crate::node::Node<'_> {
+        crate::node::Node::new(self.root, &self.arena)
     }
 
-    /// Get node by handle
+    /// Borrow a node by a handle from this tree.
     ///
-    /// For advanced use cases that have a NodeHandle and need
-    /// to create a Node<'arena> wrapper.
-    pub fn get_node(&self, handle: NodeHandle) -> crate::node::Node<'arena> {
-        crate::node::Node::new(handle, self.arena)
+    /// This method wraps the handle without validating it. Reading the node's
+    /// data panics if the handle is out of bounds. A handle from another
+    /// tree may select a different node even if it is in bounds.
+    pub fn get_node(&self, handle: NodeHandle) -> crate::node::Node<'_> {
+        crate::node::Node::new(handle, &self.arena)
     }
 
     /// Get the number of errors in the tree
@@ -153,82 +249,11 @@ impl Parser {
         &self.parse_table
     }
 
-    /// Calculate priority for an action based on precedence and associativity
-    #[inline]
-    fn action_priority(&self, action: &Action) -> i32 {
-        use Action::*;
-
-        // Highest: Accept
-        if matches!(action, Accept) {
-            return 3_000_000;
-        }
-
-        // Pull dynamic precedence if this is a reduce
-        let mut prec = 0i32;
-        if let Reduce(rid) = action {
-            // Get dynamic precedence for this rule
-            if (rid.0 as usize) < self.parse_table.dynamic_prec_by_rule.len() {
-                prec = self.parse_table.dynamic_prec_by_rule[rid.0 as usize] as i32;
-            }
-
-            // Get associativity from the rule: +1 left, -1 right, 0 none
-            let assoc_bias = if (rid.0 as usize) < self.parse_table.rule_assoc_by_rule.len() {
-                self.parse_table.rule_assoc_by_rule[rid.0 as usize] as i32
-            } else {
-                0
-            };
-
-            // Combine precedence and associativity
-            prec = prec.saturating_add(assoc_bias);
-
-            // Bump reduces with positive precedence above plain shift
-            if prec > 0 {
-                return 2_000_000 + prec;
-            }
-            // Neutral reduce (slightly below shift to prefer shift in S/R conflicts)
-            return 1_500_000 + prec;
-        }
-
-        // Plain Shift (default TS policy prefers shift over no-prec reduce)
-        if matches!(action, Shift(_)) {
-            return 2_000_000;
-        }
-
-        0 // Error/other
-    }
-
-    /// Internal helper to find rule without Result wrapper
-    #[allow(dead_code)]
-    fn find_rule_by_production_id_internal(&self, rule_id: RuleId) -> Option<&ParseRule> {
-        self.parse_table.rules.get(rule_id.0 as usize)
-    }
-
     /// Create a new parser with the given grammar and parse table
     pub fn new(grammar: Grammar, parse_table: ParseTable, language: String) -> Self {
         // Check if grammar has external tokens
-        let (external_scanner, external_runtime) = if !grammar.externals.is_empty() {
-            // Get scanner from registry
-            let registry = get_global_registry();
-            let registry = registry.lock().unwrap_or_else(|err| err.into_inner());
-
-            if let Some(scanner) = registry.create_scanner(&language) {
-                let external_tokens: Vec<crate::SymbolId> = grammar
-                    .externals
-                    .iter()
-                    .map(|ext| ext.symbol_id.0)
-                    .collect();
-                let runtime = ExternalScannerRuntime::new(external_tokens);
-                (Some(scanner), Some(runtime))
-            } else {
-                // eprintln!(
-                // "Warning: Grammar has external tokens but no scanner registered for language '{}'",
-                // language
-                // );
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
+        let (external_scanner, external_runtime) =
+            build_external_scanner(&grammar, &language, !grammar.externals.is_empty());
 
         Self {
             arena: TreeArena::new(), // Default capacity (1024 nodes)
@@ -272,30 +297,8 @@ impl Parser {
         // );
 
         // Check for external scanner
-        let (external_scanner, external_runtime) = if language.external_token_count > 0 {
-            // Get scanner from registry
-            let registry = get_global_registry();
-            let registry = registry.lock().unwrap_or_else(|err| err.into_inner());
-
-            if let Some(scanner) = registry.create_scanner(&language_name) {
-                // Create external tokens list from decoded grammar externals.
-                let external_tokens: Vec<crate::SymbolId> = grammar
-                    .externals
-                    .iter()
-                    .map(|ext| ext.symbol_id.0)
-                    .collect();
-                let runtime = ExternalScannerRuntime::new(external_tokens);
-                (Some(scanner), Some(runtime))
-            } else {
-                // eprintln!(
-                // "Warning: Grammar has external tokens but no scanner registered for language '{}'",
-                // language_name
-                // );
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
+        let (external_scanner, external_runtime) =
+            build_external_scanner(&grammar, &language_name, language.external_token_count > 0);
 
         Self {
             arena: TreeArena::new(), // Default capacity (1024 nodes)
@@ -322,8 +325,26 @@ impl Parser {
     ///
     /// # Example
     ///
-    /// ```ignore
-    /// let parser = Parser::with_arena_capacity(grammar, parse_table, "rust".to_string(), 2048);
+    /// Build a parser for the single letter `a` with room for at least 2,048
+    /// nodes. This low-level example also uses `adze-ir` and `adze-glr-core`.
+    ///
+    /// ```
+    /// use adze::parser_v4::Parser;
+    /// use adze_glr_core::{FirstFollowSets, build_lr1_automaton};
+    /// use adze_ir::builder::GrammarBuilder;
+    ///
+    /// let mut grammar = GrammarBuilder::new("letter")
+    ///     .token("a", "a")
+    ///     .rule("start", vec!["a"])
+    ///     .start("start")
+    ///     .build();
+    /// grammar.normalize();
+    /// let sets = FirstFollowSets::compute_normalized(&mut grammar).unwrap();
+    /// let table = build_lr1_automaton(&grammar, &sets).unwrap();
+    ///
+    /// let mut parser = Parser::with_arena_capacity(grammar, table, "letter".to_owned(), 2048);
+    /// assert!(parser.arena_metrics().capacity() >= 2048);
+    /// assert_eq!(parser.parse("a").unwrap().error_count, 0);
     /// ```
     pub fn with_arena_capacity(
         grammar: Grammar,
@@ -332,25 +353,8 @@ impl Parser {
         capacity: usize,
     ) -> Self {
         // Check if grammar has external tokens
-        let (external_scanner, external_runtime) = if !grammar.externals.is_empty() {
-            // Get scanner from registry
-            let registry = get_global_registry();
-            let registry = registry.lock().unwrap_or_else(|err| err.into_inner());
-
-            if let Some(scanner) = registry.create_scanner(&language) {
-                let external_tokens: Vec<crate::SymbolId> = grammar
-                    .externals
-                    .iter()
-                    .map(|ext| ext.symbol_id.0)
-                    .collect();
-                let runtime = ExternalScannerRuntime::new(external_tokens);
-                (Some(scanner), Some(runtime))
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
+        let (external_scanner, external_runtime) =
+            build_external_scanner(&grammar, &language, !grammar.externals.is_empty());
 
         Self {
             arena: TreeArena::with_capacity(capacity),
@@ -367,13 +371,12 @@ impl Parser {
     }
 
     /// Sets the maximum time the parser may run in microseconds.
+    ///
+    /// Zero disables the clock. A nonzero limit on bare WebAssembly
+    /// (`wasm32-unknown-unknown`) returns an error before the parse loop
+    /// because the standard library has no clock there.
     pub fn set_timeout_micros(&mut self, timeout: u64) {
         self.timeout_micros = timeout;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn timeout_micros(&self) -> u64 {
-        self.timeout_micros
     }
 
     /// Get current arena metrics
@@ -390,10 +393,24 @@ impl Parser {
     ///
     /// # Example
     ///
-    /// ```ignore
-    /// let parser = Parser::new(grammar, parse_table, "rust".to_string());
+    /// For the parser in [`Parser::with_arena_capacity`], compare the arena
+    /// before and after building a tree.
+    ///
+    /// ```
+    /// # use adze::parser_v4::Parser;
+    /// # use adze_glr_core::{FirstFollowSets, build_lr1_automaton};
+    /// # use adze_ir::builder::GrammarBuilder;
+    /// # let mut grammar = GrammarBuilder::new("letter").token("a", "a").rule("start", vec!["a"]).start("start").build();
+    /// # grammar.normalize();
+    /// # let sets = FirstFollowSets::compute_normalized(&mut grammar).unwrap();
+    /// # let table = build_lr1_automaton(&grammar, &sets).unwrap();
+    /// # let mut parser = Parser::with_arena_capacity(grammar, table, "letter".to_owned(), 2048);
+    /// assert!(parser.arena_metrics().is_empty());
+    /// let tree = parser.parse("a").unwrap();
+    /// assert_eq!(tree.error_count, 0);
     /// let metrics = parser.arena_metrics();
-    /// println!("Arena has {} nodes using {} bytes", metrics.len(), metrics.memory_usage());
+    /// assert!(metrics.len() > 0);
+    /// assert!(metrics.memory_usage() > 0);
     /// ```
     pub fn arena_metrics(&self) -> ArenaMetrics {
         self.arena.metrics()
@@ -427,28 +444,13 @@ impl Parser {
         // );
         self.language = language_name.clone();
         // Update external scanner if needed
-        if language.external_token_count > 0 {
-            let registry = get_global_registry();
-            let registry = registry.lock().unwrap_or_else(|err| err.into_inner());
-
-            if let Some(scanner) = registry.create_scanner(&language_name) {
-                let external_tokens: Vec<crate::SymbolId> = self
-                    .grammar
-                    .externals
-                    .iter()
-                    .map(|ext| ext.symbol_id.0)
-                    .collect();
-                let runtime = ExternalScannerRuntime::new(external_tokens);
-                self.external_scanner = Some(scanner);
-                self.external_runtime = Some(runtime);
-            } else {
-                self.external_scanner = None;
-                self.external_runtime = None;
-            }
-        } else {
-            self.external_scanner = None;
-            self.external_runtime = None;
-        }
+        let (external_scanner, external_runtime) = build_external_scanner(
+            &self.grammar,
+            &language_name,
+            language.external_token_count > 0,
+        );
+        self.external_scanner = external_scanner;
+        self.external_runtime = external_runtime;
 
         Ok(())
     }
@@ -479,17 +481,21 @@ impl Parser {
         bail!(PARSE_WITH_CUSTOM_LEXER_UNSUPPORTED)
     }
 
-    /// Parse the input string and return the full parse tree
+    /// Return the parse tree without its error count for compatibility.
     ///
-    /// This method returns the complete ParseNode tree, which can be used
-    /// for extraction and AST construction.
+    /// Recovery can skip unrecognized bytes and still return `Ok(root)`.
+    /// To reject recovered input, use [`Self::parse_tree_with_error_count`]
+    /// and require a zero count. For diagnostics, use [`Self::parse_document`].
     pub fn parse_tree(&mut self, input: &str) -> Result<ParseNode> {
         // Extract just the parse tree, ignoring error count
         let (root, _error_count) = self.parse_internal(input, true)?;
         Ok(root)
     }
 
-    /// Parse the input string and return the parse tree plus error count.
+    /// Return the parse tree and the number of errors encountered.
+    ///
+    /// A nonzero count records lexical or syntax errors even when recovery
+    /// produces a root.
     pub fn parse_tree_with_error_count(&mut self, input: &str) -> Result<(ParseNode, usize)> {
         self.parse_internal(input, true)
     }
@@ -507,47 +513,73 @@ impl Parser {
         ))
     }
 
-    /// Parse the input string and return minimal tree metadata
+    /// Parse the input into an arena-allocated tree.
     ///
-    /// Parse input and return arena-allocated tree
-    ///
-    /// # Lifetime
-    ///
-    /// The returned tree borrows the parser's arena. The tree is valid
-    /// until the next `parse()` call or parser drop.
+    /// The tree borrows the parser, so the borrow must end before the next
+    /// call that needs mutable access to the parser. Byte ranges use `u32`
+    /// offsets. The conversion returns an error if an offset does not fit.
     ///
     /// # Example
     ///
-    /// ```ignore
-    /// let mut parser = Parser::new(grammar, parse_table, "example".to_string());
-    /// let tree = parser.parse("1 + 2")?;
-    /// let root_node = parser.parse_tree("1 + 2")?;
+    /// Use the borrowed root while the tree is in scope. If you need to keep
+    /// a result across calls, [`Parser::parse_tree`] returns an owned [`ParseNode`].
+    /// Both calls below use the grammar from [`Parser::with_arena_capacity`].
+    ///
+    /// ```
+    /// # use adze::parser_v4::Parser;
+    /// # use adze_glr_core::{FirstFollowSets, build_lr1_automaton};
+    /// # use adze_ir::builder::GrammarBuilder;
+    /// # let mut grammar = GrammarBuilder::new("letter").token("a", "a").rule("start", vec!["a"]).start("start").build();
+    /// # grammar.normalize();
+    /// # let sets = FirstFollowSets::compute_normalized(&mut grammar).unwrap();
+    /// # let table = build_lr1_automaton(&grammar, &sets).unwrap();
+    /// # let mut parser = Parser::with_arena_capacity(grammar, table, "letter".to_owned(), 2048);
+    /// let range = {
+    ///     let tree = parser.parse("a").unwrap();
+    ///     tree.root_node().byte_range()
+    /// };
+    /// let owned = parser.parse_tree("a").unwrap();
+    /// assert_eq!(range, (0, 1));
+    /// assert_eq!(owned.start_byte..owned.end_byte, 0..1);
     /// ```
     pub fn parse<'a>(&'a mut self, input: &str) -> Result<Tree<'a>> {
         let (root_node, error_count) = self.parse_internal(input, true)?;
         self.arena.reset();
-        let root = self.allocate_tree_nodes(&root_node);
+        let root = self.allocate_tree_nodes(&root_node)?;
         Ok(Tree {
             root,
-            arena: &self.arena,
+            arena: TreeStorage::Borrowed(&self.arena),
             error_count,
         })
     }
 
-    /// Recursively allocate a `ParseNode` tree into the arena, returning the root handle.
-    fn allocate_tree_nodes(&mut self, node: &ParseNode) -> NodeHandle {
-        if node.children.is_empty() {
-            self.arena.alloc(TreeNode::leaf(node.symbol.0 as i32))
-        } else {
-            let child_handles: Vec<NodeHandle> = node
-                .children
-                .iter()
-                .map(|child| self.allocate_tree_nodes(child))
-                .collect();
-            self.arena.alloc(TreeNode::branch_with_symbol(
-                node.symbol.0 as i32,
-                child_handles,
+    /// Copy the selected tree in postorder. As in `ParseNode::clone`, use
+    /// explicit frames so a long left-associative chain fits on a small stack.
+    fn allocate_tree_nodes(&mut self, mut node: &ParseNode) -> Result<NodeHandle> {
+        fn metadata(node: &ParseNode) -> Result<TreeNodeData> {
+            Ok(TreeNodeData::new(
+                node.symbol.0,
+                u32::try_from(node.start_byte).context("arena node start byte exceeds u32::MAX")?,
+                u32::try_from(node.end_byte).context("arena node end byte exceeds u32::MAX")?,
             ))
+        }
+
+        let mut parents = Vec::new();
+        let mut data = metadata(node)?;
+        loop {
+            if let Some(child) = node.children.get(data.child_count()) {
+                parents.push((node, data));
+                node = child;
+                data = metadata(child)?;
+                continue;
+            }
+            let handle = self.arena.alloc(TreeNode::parsed(data));
+            let Some((parent, mut parent_data)) = parents.pop() else {
+                return Ok(handle);
+            };
+            parent_data.add_child(handle);
+            node = parent;
+            data = parent_data;
         }
     }
 
@@ -563,30 +595,102 @@ impl Parser {
         }
     }
 
+    /// Deterministic start symbol for a partial tree: explicit grammar
+    /// start, then the parse table's start, then the grammar's start,
+    /// then the first rule's LHS.
+    /// `SymbolId(0)` is EOF/ERROR and is never a valid root.
+    fn partial_root_symbol(&self) -> Option<SymbolId> {
+        if let Some(start) = self
+            .grammar
+            .explicit_start_symbol()
+            .filter(|symbol| symbol.0 != 0)
+        {
+            return Some(start);
+        }
+        if self.parse_table.start_symbol.0 != 0 {
+            return Some(self.parse_table.start_symbol);
+        }
+        if let Some(start) = self.grammar.start_symbol().filter(|symbol| symbol.0 != 0) {
+            return Some(start);
+        }
+        self.parse_table
+            .rules
+            .first()
+            .map(|rule| rule.lhs)
+            .filter(|symbol| symbol.0 != 0)
+            .or_else(|| {
+                self.grammar
+                    .all_rules()
+                    .next()
+                    .map(|rule| rule.lhs)
+                    .filter(|symbol| symbol.0 != 0)
+            })
+    }
+
     fn partial_error_tree(
+        &self,
         node_stack: &mut Vec<ParseNode>,
         lookahead: SymbolId,
+        eof_symbol: SymbolId,
         current_position: usize,
         input_len: usize,
     ) -> ParseNode {
-        let had_partial_context = node_stack.len() > 1;
-        let Some(mut node) = node_stack.pop() else {
-            return Self::synthetic_missing_node(current_position);
+        let is_truncated = lookahead == eof_symbol && current_position >= input_len;
+        // Stack order is bottom-to-top; preserve every partial node in order.
+        let mut nodes = std::mem::take(node_stack);
+        let Some(start) = self.partial_root_symbol() else {
+            // No identifiable start: retain the previous top-node behaviour.
+            let Some(mut node) = nodes.pop() else {
+                return Self::synthetic_missing_node(current_position);
+            };
+            if is_truncated && !nodes.is_empty() {
+                node.end_byte = node.end_byte.max(current_position);
+                node.children
+                    .push(Self::synthetic_missing_node(current_position));
+            }
+            return node;
         };
 
-        if had_partial_context && lookahead.0 == 0 && current_position >= input_len {
-            node.end_byte = node.end_byte.max(current_position);
-            node.children
-                .push(Self::synthetic_missing_node(current_position));
+        if nodes.len() == 1 && nodes[0].symbol == start {
+            let mut node = nodes.remove(0);
+            if is_truncated {
+                node.end_byte = node.end_byte.max(current_position);
+                node.children
+                    .push(Self::synthetic_missing_node(current_position));
+            }
+            return node;
         }
 
-        node
+        let start_byte = nodes
+            .first()
+            .map(|node| node.start_byte)
+            .unwrap_or(current_position);
+        let mut end_byte = nodes
+            .last()
+            .map(|node| node.end_byte)
+            .unwrap_or(current_position);
+        if is_truncated {
+            end_byte = end_byte.max(current_position);
+            nodes.push(Self::synthetic_missing_node(current_position));
+        }
+        ParseNode {
+            symbol: start,
+            symbol_id: start,
+            start_byte,
+            end_byte,
+            field_name: None,
+            alias_symbol_id: None,
+            children: nodes,
+        }
     }
 
     /// Internal parsing implementation shared by parse() and parse_tree()
     /// Returns (ParseNode, error_count)
     fn parse_internal(&mut self, input: &str, _return_tree: bool) -> Result<(ParseNode, usize)> {
-        // eprintln!("\nStarting parse of: {:?}", input);
+        #[cfg(feature = "runtime-e2e")]
+        crate::__private::engine_observation::record(
+            crate::__private::engine_observation::Event::TableParserInput,
+        );
         if self.has_conflicted_actions() {
             bail!("{GLR_CONFLICT_REQUIRES_TRUE_GLR}");
         }
@@ -634,14 +738,14 @@ impl Parser {
         let mut loop_iterations = 0usize;
         const MAX_LOOP_ITERATIONS: usize = 1_000_000; // Prevent infinite loops
         const TIMEOUT_CHECK_INTERVAL: usize = 32; // Amortize time checks in hot loops
-        let start_time = Instant::now();
+        let timeout = ParseTimeout::start(self.timeout_micros);
+        if matches!(timeout, ParseTimeout::Unavailable) {
+            bail!("A parser timeout requires a clock, which is unavailable on this target");
+        }
 
         loop {
             // Periodically enforce time-based parse limits to avoid per-iteration overhead.
-            if self.timeout_micros > 0
-                && loop_iterations.is_multiple_of(TIMEOUT_CHECK_INTERVAL)
-                && start_time.elapsed().as_micros() as u64 > self.timeout_micros
-            {
+            if loop_iterations.is_multiple_of(TIMEOUT_CHECK_INTERVAL) && timeout.expired() {
                 bail!(
                     "Parser timed out after {} microseconds",
                     self.timeout_micros
@@ -665,7 +769,7 @@ impl Parser {
             let token = if current_position >= input_bytes.len() {
                 // We're at EOF
                 LexerToken {
-                    symbol: SymbolId(0), // EOF symbol
+                    symbol: self.parse_table.eof_symbol,
                     text: vec![],
                     start: current_position,
                     end: current_position,
@@ -701,7 +805,7 @@ impl Parser {
             let mut actions = self.get_parse_actions(current_state, lookahead)?;
 
             // Sort actions by priority (highest first) to prefer better actions
-            actions.sort_by_key(|a| -self.action_priority(a));
+            actions.sort_by_key(|action| -rank_action_priority(&self.parse_table, action));
 
             let _col = self
                 .parse_table
@@ -844,9 +948,10 @@ impl Parser {
                     // A real implementation would do error recovery
                     error_count += 1;
 
-                    let error_node = Self::partial_error_tree(
+                    let error_node = self.partial_error_tree(
                         &mut node_stack,
                         lookahead,
+                        self.parse_table.eof_symbol,
                         current_position,
                         input_bytes.len(),
                     );
@@ -858,9 +963,10 @@ impl Parser {
                     // Handle Recover action - treat as error for now
                     error_count += 1;
 
-                    let recovery_node = Self::partial_error_tree(
+                    let recovery_node = self.partial_error_tree(
                         &mut node_stack,
                         lookahead,
+                        self.parse_table.eof_symbol,
                         current_position,
                         input_bytes.len(),
                     );
@@ -881,9 +987,10 @@ impl Parser {
                     // Unknown action type // Expected: V for Recover
                     error_count += 1;
 
-                    let error_node = Self::partial_error_tree(
+                    let error_node = self.partial_error_tree(
                         &mut node_stack,
                         lookahead,
+                        self.parse_table.eof_symbol,
                         current_position,
                         input_bytes.len(),
                     );
@@ -1043,25 +1150,29 @@ impl Parser {
 
     /// Get the goto state for a non-terminal after a reduce
     fn get_goto_state(&self, from_state: StateId, symbol: SymbolId) -> Result<StateId> {
-        // For now, return a default state
-        // A real implementation would look up the goto table
-        // Since we don't have a proper goto table yet, we'll use a simple heuristic
-
-        // If we have a goto table, use it
-        if !self.parse_table.goto_table.is_empty() {
-            let state_idx = from_state.0 as usize;
-            let symbol_idx = symbol.0 as usize;
-
-            if state_idx < self.parse_table.goto_table.len() {
-                let state_gotos = &self.parse_table.goto_table[state_idx];
-                if symbol_idx < state_gotos.len() {
-                    // The goto table contains StateId values
-                    return Ok(state_gotos[symbol_idx]);
-                }
-            }
+        if let Some(target) = self.parse_table.goto(from_state, symbol) {
+            return Ok(target);
+        }
+        // Older hand-built tables use direct symbol columns without
+        // supplying a nonterminal map or setting the layout flag.
+        if self.parse_table.nonterminal_to_index.is_empty()
+            && let Some(&target) = self
+                .parse_table
+                .goto_table
+                .get(usize::from(from_state.0))
+                .and_then(|row| row.get(usize::from(symbol.0)))
+            && target.0 != u16::MAX
+        {
+            return Ok(target);
         }
 
-        // Fallback: use nonterminal_to_index to find the NT column
+        // A missing entry in a separate GOTO table is authoritative.
+        // An ACTION column at the same offset can be an unrelated terminal.
+        if !self.parse_table.goto_table.is_empty() {
+            bail!("No goto for NT {:?} in state {}", symbol, from_state.0);
+        }
+
+        // Legacy combined tables store GOTO transitions as shifts.
         let row = from_state.0 as usize;
         let col = *self
             .parse_table
@@ -1152,6 +1263,11 @@ impl Parser {
                 } else {
                     None
                 }
+            }
+
+            fn lookahead_n(&self, n: usize) -> Option<u8> {
+                let pos = self.parser.position.checked_add(n)?;
+                self.parser.input.get(pos).copied()
             }
 
             fn advance(&mut self, n: usize) {
@@ -1248,360 +1364,6 @@ impl Parser {
         Ok(valid_externals)
     }
 
-    /// Get action from parse table
-    #[allow(dead_code)]
-    fn get_action(&self, state: StateId, symbol: SymbolId) -> Result<Action> {
-        let state_idx = state.0 as usize;
-        if state_idx < self.parse_table.action_table.len()
-            && let Some(&symbol_idx) = self.parse_table.symbol_to_index.get(&symbol)
-            && symbol_idx < self.parse_table.action_table[state_idx].len()
-        {
-            let action_cell = &self.parse_table.action_table[state_idx][symbol_idx];
-            if action_cell.is_empty() {
-                return Ok(Action::Error);
-            } else if action_cell.len() == 1 {
-                return Ok(action_cell[0].clone());
-            } else {
-                // Multiple actions - create a Fork
-                return Ok(Action::Fork(action_cell.clone()));
-            }
-        }
-
-        // No action found - this is an error
-        Ok(Action::Error)
-    }
-
-    /// Get expected symbols for error reporting
-    #[allow(dead_code)]
-    fn get_expected_symbols(&self, state: StateId) -> Vec<SymbolId> {
-        let state_idx = state.0 as usize;
-        let mut expected = Vec::new();
-
-        if state_idx < self.parse_table.action_table.len() {
-            let state_actions = &self.parse_table.action_table[state_idx];
-
-            // Iterate through all symbols to find ones with non-error actions
-            for (&symbol_id, &idx) in &self.parse_table.symbol_to_index {
-                if idx < state_actions.len() {
-                    let action_cell = &state_actions[idx];
-                    if !action_cell.is_empty() {
-                        // Include only terminals and external tokens
-                        if self.grammar.tokens.contains_key(&symbol_id)
-                            || self
-                                .grammar
-                                .externals
-                                .iter()
-                                .any(|ext| ext.symbol_id == symbol_id)
-                        {
-                            expected.push(symbol_id);
-                        }
-                    }
-                }
-            }
-        }
-
-        expected
-    }
-
-    /// Find a rule by its ID
-    fn find_rule_by_id(&self, rule_id: RuleId) -> Result<&Rule> {
-        // Rules are stored per symbol, need to search all of them
-        for (_, rules) in &self.grammar.rules {
-            for rule in rules {
-                if rule.production_id.0 == rule_id.0 {
-                    return Ok(rule);
-                }
-            }
-        }
-        bail!(
-            "Rule with ID {:?} not found in grammar (searched all symbol rule sets)",
-            rule_id
-        )
-    }
-
-    // GLR-specific methods
-
-    /// Get next token (handles external scanner)
-    #[allow(dead_code)]
-    fn get_next_token(&mut self, lexer: &mut GrammarLexer) -> Result<LexerToken> {
-        // Try external scanner on first active head
-        if !self.glr_state.active_heads.is_empty() {
-            let current_state =
-                StateId(self.glr_state.gss_nodes[self.glr_state.active_heads[0]].state as u16);
-            if let Some(external_token) = self.try_external_scanner(current_state)? {
-                return Ok(external_token);
-            }
-        }
-
-        // Fall back to regular lexer
-        match lexer.next_token(&self.input, self.position) {
-            Some(tok) => Ok(tok),
-            None => bail!(
-                "Lexer failed to produce token at position {} (input length: {} bytes)",
-                self.position,
-                self.input.len()
-            ),
-        }
-    }
-
-    /// Handle shift in GLR mode
-    #[allow(dead_code)]
-    fn handle_glr_shift(
-        &mut self,
-        gss_idx: usize,
-        next_state: StateId,
-        token: LexerToken,
-    ) -> Result<usize> {
-        // Create terminal forest node
-        let terminal_node =
-            self.glr_state
-                .get_or_create_forest_node(token.symbol, token.start, token.end, || {
-                    ForestNode::Terminal {
-                        symbol: token.symbol,
-                        start: token.start,
-                        end: token.end,
-                        text: token.text.clone(),
-                    }
-                });
-
-        // Fork or reuse GSS node
-        let new_gss_idx = self.glr_state.fork(gss_idx, next_state.0 as usize);
-
-        // Add link from new node to parent
-        self.glr_state.gss_nodes[new_gss_idx]
-            .parents
-            .push(crate::glr_forest::GSSLink {
-                parent: gss_idx,
-                tree_node: terminal_node,
-            });
-
-        Ok(new_gss_idx)
-    }
-
-    /// Handle reduce in GLR mode
-    #[allow(dead_code)]
-    fn handle_glr_reduce(&mut self, gss_idx: usize, rule_id: RuleId) -> Result<Vec<usize>> {
-        // Clone the rule data we need to avoid borrow checker issues
-        let (rule_lhs, rule_len) = {
-            let rule = self.find_rule_by_id(rule_id)?;
-            (rule.lhs, rule.rhs.len())
-        };
-        let mut new_heads = Vec::new();
-
-        // Perform reduction starting from this GSS node
-        self.perform_glr_reduce(
-            gss_idx,
-            rule_lhs,
-            rule_id,
-            rule_len,
-            Vec::new(),
-            &mut new_heads,
-        )?;
-
-        Ok(new_heads)
-    }
-
-    /// Maximum recursion depth to prevent stack overflow attacks
-    const MAX_RECURSION_DEPTH: usize = 1000;
-
-    /// Recursively perform GLR reduction with stack overflow protection
-    #[allow(dead_code)]
-    fn perform_glr_reduce(
-        &mut self,
-        current_gss: usize,
-        rule_lhs: SymbolId,
-        rule_id: RuleId,
-        remaining: usize,
-        children: Vec<Rc<ForestNode>>,
-        new_heads: &mut Vec<usize>,
-    ) -> Result<()> {
-        self.perform_glr_reduce_with_depth(
-            current_gss,
-            rule_lhs,
-            rule_id,
-            remaining,
-            children,
-            new_heads,
-            0,
-        )
-    }
-
-    /// Internal recursive function with depth tracking
-    #[allow(
-        dead_code,
-        clippy::too_many_arguments,
-        reason = "legacy Clippy suppression is kept explicit while staged cleanup narrows this surface"
-    )]
-    fn perform_glr_reduce_with_depth(
-        &mut self,
-        current_gss: usize,
-        rule_lhs: SymbolId,
-        rule_id: RuleId,
-        remaining: usize,
-        children: Vec<Rc<ForestNode>>,
-        new_heads: &mut Vec<usize>,
-        depth: usize,
-    ) -> Result<()> {
-        // Check recursion depth to prevent stack overflow
-        if depth >= Self::MAX_RECURSION_DEPTH {
-            bail!(
-                "Maximum recursion depth exceeded in GLR reduction (depth: {})",
-                depth
-            );
-        }
-
-        // Validate current_gss index to prevent out-of-bounds access
-        if current_gss >= self.glr_state.gss_nodes.len() {
-            bail!(
-                "Invalid GSS node index: {} (max: {})",
-                current_gss,
-                self.glr_state.gss_nodes.len()
-            );
-        }
-        if remaining == 0 {
-            // Reduction complete - create non-terminal node
-            let mut children = children; // Make mutable for reverse
-            children.reverse(); // Children were collected in reverse order
-
-            let start = if children.is_empty() {
-                self.position
-            } else {
-                match children
-                    .first()
-                    .expect("children verified non-empty above")
-                    .as_ref()
-                {
-                    ForestNode::Terminal { start, .. } => *start,
-                    ForestNode::NonTerminal { start, .. } => *start,
-                }
-            };
-
-            let end = if children.is_empty() {
-                self.position
-            } else {
-                match children
-                    .last()
-                    .expect("children verified non-empty above")
-                    .as_ref()
-                {
-                    ForestNode::Terminal { end, .. } => *end,
-                    ForestNode::NonTerminal { end, .. } => *end,
-                }
-            };
-
-            let packed_node = PackedNode {
-                rule_id,
-                children: children.clone(),
-            };
-
-            let forest_node = self
-                .glr_state
-                .merge_trees(rule_lhs, start, end, packed_node);
-
-            // Get goto state
-            let current_state = self.glr_state.gss_nodes[current_gss].state;
-            let goto_state = self.get_goto_for_state(current_state, rule_lhs)?;
-
-            // Create or reuse GSS node for goto state
-            let new_gss = self.glr_state.fork(current_gss, goto_state);
-            self.glr_state.gss_nodes[new_gss]
-                .parents
-                .push(crate::glr_forest::GSSLink {
-                    parent: current_gss,
-                    tree_node: forest_node,
-                });
-
-            new_heads.push(new_gss);
-        } else {
-            // Continue reduction - follow all parent links with bounds checking
-            let parents = self.glr_state.gss_nodes[current_gss].parents.clone();
-
-            // Prevent excessive branching that could lead to exponential explosion
-            if parents.len() > 100 {
-                bail!(
-                    "Excessive parent links in GSS node: {} (current: {})",
-                    parents.len(),
-                    current_gss
-                );
-            }
-
-            for link in parents {
-                // Validate parent index
-                if link.parent >= self.glr_state.gss_nodes.len() {
-                    continue; // Skip invalid parent link
-                }
-
-                let mut new_children = children.clone();
-                new_children.push(link.tree_node.clone());
-
-                // Check for reasonable children count to prevent memory exhaustion
-                if new_children.len() > 10000 {
-                    bail!(
-                        "Excessive children count in GLR reduction: {}",
-                        new_children.len()
-                    );
-                }
-
-                self.perform_glr_reduce_with_depth(
-                    link.parent,
-                    rule_lhs,
-                    rule_id,
-                    remaining.saturating_sub(1), // Prevent underflow
-                    new_children,
-                    new_heads,
-                    depth + 1,
-                )?;
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Get goto state for a given state and symbol
-    #[allow(dead_code)]
-    fn get_goto_for_state(&self, state: usize, symbol: SymbolId) -> Result<usize> {
-        if state < self.parse_table.goto_table.len()
-            && let Some(&symbol_idx) = self.parse_table.symbol_to_index.get(&symbol)
-            && symbol_idx < self.parse_table.goto_table[state].len()
-        {
-            let goto_state = self.parse_table.goto_table[state][symbol_idx];
-            if goto_state != StateId(0) {
-                // 0 typically means no transition
-                return Ok(goto_state.0 as usize);
-            }
-        }
-        bail!(
-            "No goto action for symbol {:?} in state {} (goto table has {} states)",
-            symbol,
-            state,
-            self.parse_table.goto_table.len()
-        )
-    }
-
-    /// Build final tree from accepted GSS node
-    #[allow(dead_code)]
-    fn build_final_tree(&self, gss_idx: usize) -> Result<ForestNode> {
-        // Find the path from this node to the start
-        let mut current = gss_idx;
-        let mut nodes = Vec::new();
-
-        while !self.glr_state.gss_nodes[current].parents.is_empty() {
-            let link = &self.glr_state.gss_nodes[current].parents[0];
-            nodes.push(link.tree_node.clone());
-            current = link.parent;
-        }
-
-        // The last node should be the root of the parse tree
-        if let Some(root) = nodes.last() {
-            Ok(root.as_ref().clone())
-        } else {
-            bail!(
-                "No parse tree found after processing {} GSS nodes",
-                nodes.len()
-            )
-        }
-    }
-
     /// Get raw input bytes
     pub fn raw_input(&self) -> &[u8] {
         &self.input
@@ -1641,7 +1403,10 @@ impl Parser {
         }
     }
 
-    /// Get the GLR parser statistics
+    /// Get the GLR parser statistics.
+    ///
+    /// This parser refuses tables with conflicts and follows one action at a
+    /// time, so it never forks or merges and every count stays zero.
     pub fn get_glr_stats(&self) -> &crate::glr_forest::GLRStats {
         self.glr_state.get_stats()
     }
@@ -1655,6 +1420,11 @@ impl crate::external_scanner::Lexer for Parser {
         } else {
             None
         }
+    }
+
+    fn lookahead_n(&self, n: usize) -> Option<u8> {
+        let pos = self.position.checked_add(n)?;
+        self.input.get(pos).copied()
     }
 
     fn advance(&mut self, n: usize) {
@@ -1694,6 +1464,61 @@ mod tests {
     use crate::scanners::IndentationScanner;
     use std::cell::RefCell;
     use std::ffi::c_void;
+
+    #[test]
+    fn arena_copy_preserves_deep_zero_width_nodes() {
+        const DEPTH: usize = if cfg!(miri) { 200 } else { 32_768 };
+        let mut parser = Parser::new(Grammar::default(), ParseTable::default(), "deep".into());
+        let mut node = Parser::synthetic_missing_node(7);
+        for _ in 0..DEPTH {
+            let mut parent = Parser::synthetic_missing_node(7);
+            parent.children.push(node);
+            node = parent;
+        }
+        let root = parser.allocate_tree_nodes(&node).unwrap();
+        let mut view = crate::node::Node::new(root, &parser.arena);
+        for _ in 0..DEPTH {
+            assert_eq!(view.byte_range(), (7, 7));
+            view = view.child(0).unwrap();
+        }
+        assert_eq!(view.byte_range(), (7, 7));
+        assert_eq!(view.child_count(), 0);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn arena_copy_rejects_unrepresentable_byte_ranges() {
+        let mut parser = Parser::new(Grammar::default(), ParseTable::default(), "large".into());
+        let mut node = Parser::synthetic_missing_node(u32::MAX as usize);
+        let handle = parser.allocate_tree_nodes(&node).unwrap();
+        let view = crate::node::Node::new(handle, &parser.arena);
+        assert_eq!(view.byte_range(), (u32::MAX, u32::MAX));
+        node.end_byte += 1;
+        let error = parser.allocate_tree_nodes(&node).unwrap_err();
+        assert!(error.to_string().contains("end byte exceeds u32::MAX"));
+        node.start_byte += 1;
+        let error = parser.allocate_tree_nodes(&node).unwrap_err();
+        assert!(error.to_string().contains("start byte exceeds u32::MAX"));
+    }
+
+    #[test]
+    fn missing_goto_cannot_borrow_a_terminal_shift() {
+        let lhs = SymbolId(10);
+        let mut table = ParseTable {
+            goto_indexing: adze_glr_core::GotoIndexing::DirectSymbolId,
+            goto_table: vec![vec![StateId(u16::MAX); 11]],
+            nonterminal_to_index: [(lhs, 1)].into(),
+            action_table: vec![vec![vec![], vec![Action::Shift(StateId(2))]]],
+            ..ParseTable::default()
+        };
+        let parser = Parser::new(Grammar::default(), table.clone(), "separate".into());
+        assert!(parser.get_goto_state(StateId(0), lhs).is_err());
+        // Legacy combined tables explicitly encode GOTOs as shifts.
+        table.goto_table.clear();
+        table.goto_indexing = adze_glr_core::GotoIndexing::NonterminalMap;
+        let legacy = Parser::new(Grammar::default(), table, "combined".into());
+        assert_eq!(legacy.get_goto_state(StateId(0), lhs).unwrap(), StateId(2));
+    }
 
     thread_local! {
         static MINIMAL_CUSTOM_LEXER_LANGUAGE: RefCell<Option<Box<TSLanguage>>> =
@@ -2064,31 +1889,136 @@ mod tests {
             scanned.is_none(),
             "scanner emitted token that is false in valid_symbols and must be rejected",
         );
+        assert_eq!(
+            parser.position, 0,
+            "rejected external scanner token must not advance parser input position",
+        );
     }
 
     #[test]
     fn test_external_scanner_parse_document_bad_input_returns_diagnostic_document() {
-        let mut parser = external_newline_parser(
-            "test_external_scanner_parse_document_bad_input_returns_diagnostic_document",
-        );
-        let source = "x";
+        struct Case {
+            label: &'static str,
+            source: &'static str,
+        }
 
-        let document = parser
-            .parse_document(source)
-            .expect("external-scanner parser should return a diagnostic document for bad input");
-        let diagnostic = document
-            .diagnostics()
-            .first()
-            .expect("bad external-scanner input should produce a diagnostic");
+        let cases = [
+            Case {
+                label: "invalid root token",
+                source: "x",
+            },
+            Case {
+                label: "multibyte invalid root token",
+                source: "\u{03bb}",
+            },
+            Case {
+                label: "invalid token after accepted external newline",
+                source: "\n@",
+            },
+            Case {
+                label: "extra external newline after accepted root",
+                source: "\n\n",
+            },
+            Case {
+                label: "crlf starts with unsupported scanner byte",
+                source: "\r\n",
+            },
+        ];
 
-        assert!(document.metadata().error_count > 0);
-        assert!(document.tree().has_errors());
-        assert!(diagnostic.start_byte <= diagnostic.end_byte);
-        assert!(diagnostic.end_byte <= source.len());
-        assert_eq!(
-            diagnostic.point_range,
-            crate::document::PointRange::from_byte_range(source, diagnostic.byte_span())
-        );
+        for (idx, case) in cases.iter().enumerate() {
+            let language_name = format!("test_external_scanner_parse_document_bad_input_{idx}");
+            let parse_error_count = {
+                let mut parser = external_newline_parser(&language_name);
+                parser
+                    .parse(case.source)
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "{} parse() should return an error tree, not fail: {err:?}",
+                            case.label
+                        )
+                    })
+                    .error_count()
+            };
+
+            let mut parser = external_newline_parser(&language_name);
+            let document = parser.parse_document(case.source).unwrap_or_else(|err| {
+                panic!(
+                    "{} parse_document() should return a diagnostic document: {err:?}",
+                    case.label
+                )
+            });
+            let diagnostic = document.diagnostics().first().unwrap_or_else(|| {
+                panic!(
+                    "{} bad external-scanner input should produce a diagnostic",
+                    case.label
+                )
+            });
+
+            assert!(
+                parse_error_count > 0,
+                "{} parse() should record parser recovery",
+                case.label
+            );
+            assert_eq!(
+                document.metadata().error_count,
+                parse_error_count,
+                "{} parse_document() metadata should agree with parse() error count",
+                case.label
+            );
+            assert!(
+                document.tree().has_errors(),
+                "{} should retain error facts on the selected document tree",
+                case.label
+            );
+            assert!(
+                diagnostic.start_byte <= diagnostic.end_byte,
+                "{} diagnostic byte span should be ordered",
+                case.label
+            );
+            assert!(
+                diagnostic.end_byte <= case.source.len(),
+                "{} diagnostic byte span should stay within the source",
+                case.label
+            );
+            assert_eq!(
+                diagnostic.point_range,
+                crate::document::PointRange::from_byte_range(case.source, diagnostic.byte_span()),
+                "{} diagnostic point range should agree with its byte span",
+                case.label
+            );
+            assert!(
+                diagnostic
+                    .expected
+                    .iter()
+                    .all(|token| !token.contains("SymbolId") && !token.contains("symbol ")),
+                "{} expected-token names should be public: {:?}",
+                case.label,
+                diagnostic.expected
+            );
+            assert!(
+                !diagnostic.message.contains("SymbolId") && !diagnostic.message.contains("symbol "),
+                "{} diagnostic message should not expose raw symbol internals: {}",
+                case.label,
+                diagnostic.message
+            );
+            assert!(
+                !diagnostic.message.trim().is_empty(),
+                "{} bad external-scanner input should include a diagnostic message",
+                case.label,
+            );
+
+            let rendered = diagnostic.display_with_source(case.source).to_string();
+            assert!(
+                rendered.contains(&diagnostic.message),
+                "{} source-rendered diagnostic should include the diagnostic message",
+                case.label,
+            );
+            assert!(
+                rendered.contains('^'),
+                "{} source-rendered diagnostic should include a caret marker",
+                case.label,
+            );
+        }
     }
 
     #[test]

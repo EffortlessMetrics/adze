@@ -1,0 +1,644 @@
+# Additional release API classifications for #871 and #1072.
+# The runtime facade takes precedence. Longer module paths refine package defaults.
+# These are migration dispositions, independent of support tier and publication.
+schema_version = 1
+
+[[surface]]
+path = "adze::optimizations"
+class = "accidental"
+desired = "not-public"
+owner = "#871"
+note = "Hidden implementation helpers remain accessible to existing consumers. Check the complete signature closure before any removal."
+
+[[surface]]
+path = "adze_bdd_governance_core"
+class = "intended"
+desired = "intended"
+owner = "#871"
+note = "Shared feature selection and governance contracts. This is a support package, separate from the end-user runtime."
+
+[[surface]]
+path = "adze_common_type_ops_core"
+class = "intended"
+desired = "intended"
+owner = "#871"
+note = "Parser-independent type transformations shared by the macro and tool."
+
+[[surface]]
+path = "adze_common"
+class = "intended"
+desired = "intended"
+owner = "#871"
+note = "Grammar and syntax transformations shared by the macro and build tool."
+
+[[surface]]
+path = "adze_common::leaf"
+class = "accidental"
+desired = "not-public"
+owner = "#1130"
+note = "Attribute checks for the macro and build tool, hidden from the documentation."
+
+[[surface]]
+path = "adze_common::check_fields"
+class = "accidental"
+desired = "not-public"
+owner = "#1130"
+note = "Attribute checks for the macro and build tool, hidden from the documentation."
+
+[[surface]]
+path = "adze_common::check_leaf"
+class = "accidental"
+desired = "not-public"
+owner = "#1130"
+note = "Attribute checks for the macro and build tool, hidden from the documentation."
+
+[[surface]]
+path = "adze_common::check_variant"
+class = "accidental"
+desired = "not-public"
+owner = "#1130"
+note = "Attribute checks for the macro and build tool, hidden from the documentation."
+
+[[surface]]
+path = "adze_common::leaf_params"
+class = "accidental"
+desired = "not-public"
+owner = "#1130"
+note = "Attribute checks for the macro and build tool, hidden from the documentation."
+
+[[surface]]
+path = "adze_ir"
+class = "intended"
+desired = "intended"
+owner = "#1059"
+note = "IR structures, builders, validation and normalization. Intended use includes unstable data types."
+
+[[surface]]
+path = "adze_glr_core"
+class = "intended"
+desired = "intended"
+owner = "#858"
+note = "Low-level table construction, driver and forest APIs for engine consumers."
+
+[[surface]]
+path = "adze_glr_core::conflict_visualizer"
+class = "experimental"
+desired = "experimental"
+owner = "#877"
+note = "Conflict visualization is a diagnostic aid."
+
+[[surface]]
+path = "adze_glr_core::gss_arena"
+class = "experimental"
+desired = "experimental"
+owner = "#858"
+note = "Alternative stack storage remains an implementation experiment."
+
+[[surface]]
+path = "adze_glr_core::lib_v2"
+class = "accidental"
+desired = "not-public"
+owner = "#897"
+note = "Legacy parser implementation still visible while call sites converge."
+
+[[surface]]
+path = "adze_linecol_core"
+class = "intended"
+desired = "intended"
+owner = "#875"
+note = "Shared byte position to line and column conversion."
+
+[[surface]]
+path = "adze_macro"
+class = "intended"
+desired = "intended"
+owner = "#1072"
+note = "Grammar attributes, including the pure-Rust expansion profile."
+
+[[surface]]
+path = "adze_parsetable_metadata"
+class = "intended"
+desired = "intended"
+owner = "#1060"
+note = "Parser metadata interchange and validation shared by producers and consumers."
+
+[[surface]]
+path = "adze_tablegen"
+class = "intended"
+desired = "intended"
+owner = "#876"
+note = "Table builders, compression and language generation APIs. Intended exposure carries the documented per-item stability."
+
+[[surface]]
+path = "adze_tablegen::external_scanner_v2"
+class = "experimental"
+desired = "experimental"
+owner = "#931"
+note = "Second-generation external scanner bridge remains experimental."
+
+[[surface]]
+path = "adze_tablegen::helpers"
+class = "accidental"
+desired = "not-public"
+owner = "#876"
+note = "Internal build helpers, subject to a caller audit before visibility changes."
+
+[[surface]]
+path = "adze_tablegen::field_projection"
+class = "accidental"
+desired = "not-public"
+owner = "#1165"
+note = "Projection program generation stays public until the tool and downstream consumers have a supported path."
+
+[[surface]]
+path = "adze_tablegen::field_schema"
+class = "accidental"
+desired = "not-public"
+owner = "#1165"
+note = "Field metadata emission belongs to the compiler pipeline."
+
+[[surface]]
+path = "adze_tablegen::parser"
+class = "accidental"
+desired = "not-public"
+owner = "#897"
+note = "Unfinished parser without callers, deprecated in 0.10.0. It cannot parse real grammars."
+
+[[surface]]
+path = "adze_tablegen::lexer_gen"
+class = "accidental"
+desired = "not-public"
+owner = "#1130"
+note = "Generated lexer implementation details should stay behind the table builder."
+
+[[surface]]
+path = "adze_tool"
+class = "intended"
+desired = "intended"
+owner = "#876"
+note = "Build-script entry points, documented builder options, errors and grammar transformation types."
+
+[[surface]]
+path = "adze_tool::cli"
+class = "accidental"
+desired = "not-public"
+owner = "#872"
+note = "CLI command implementation, distinct from the build-script contract."
+
+[[surface]]
+path = "adze_tool::scanner_build"
+class = "accidental"
+desired = "not-public"
+owner = "#931"
+note = "Build pipeline details for scanner integration."
+
+[[surface]]
+path = "adze_tool::grammar_js"
+class = "experimental"
+desired = "experimental"
+owner = "#876"
+note = "Static JavaScript grammar import accepts a limited documented subset."
+
+[[surface]]
+path = "adze_tool::GrammarJsConverter"
+class = "experimental"
+desired = "experimental"
+owner = "#876"
+note = "Re-export of the static JavaScript importer."
+
+[[surface]]
+path = "adze_tool::parse_grammar_js"
+class = "experimental"
+desired = "experimental"
+owner = "#876"
+note = "Re-export of the static JavaScript parser."
+
+[[surface]]
+path = "adze_tool::visualization"
+class = "experimental"
+desired = "experimental"
+owner = "#876"
+note = "Optional grammar visualization and diagnostics."
+
+[[surface]]
+path = "adze_tool::GrammarVisualizer"
+class = "experimental"
+desired = "experimental"
+owner = "#876"
+note = "Re-export of the grammar visualizer."
+
+[[surface]]
+path = "adze::Extract::__adze_extract"
+class = "macro-only"
+desired = "macro-only"
+owner = "#871"
+note = "Generated implementations share an iterative extraction hook. Custom Extract remains open."
+
+[[surface]]
+path = "adze::document::typed_conversion::selected_vector"
+class = "macro-only"
+desired = "macro-only"
+owner = "#1165"
+note = "Macro expansion reaches this helper through __private. The containing document module has its own disposition."
+
+[[surface]]
+path = "adze_ir::AFTER_SEPARATOR"
+class = "accidental"
+desired = "not-public"
+owner = "#876"
+note = "Shared by the generated lexer and the runtime to mark whitespace in front of a token."
+
+[[surface]]
+path = "adze_ir::lexical::AFTER_SEPARATOR"
+class = "accidental"
+desired = "not-public"
+owner = "#876"
+note = "Shared by the generated lexer and the runtime to mark whitespace in front of a token."
+
+[[surface]]
+path = "adze_ir::SEPARATOR_PRIORITY"
+class = "accidental"
+desired = "not-public"
+owner = "#876"
+note = "Marks a pattern that only separates tokens, after which the external scanner does not run again."
+
+[[surface]]
+path = "adze_ir::lexical::SEPARATOR_PRIORITY"
+class = "accidental"
+desired = "not-public"
+owner = "#876"
+note = "Marks a pattern that only separates tokens, after which the external scanner does not run again."
+
+[[surface]]
+path = "adze_ir::repeat_field_origin"
+class = "compat"
+desired = "not-public"
+owner = "#1165"
+note = "Compiler packages exchange repeat provenance. Its types remain reachable in public Grammar until the producer interface is migrated."
+
+[[surface]]
+path = "adze_ir::Grammar::try_normalize_with_repeat_field_origins"
+class = "compat"
+desired = "not-public"
+owner = "#1165"
+note = "The producer still needs normalization with per-repeat metadata."
+
+[[surface]]
+path = "adze_glr_core::forest_view::Forest::reduction_rule"
+class = "compat"
+desired = "not-public"
+owner = "#1060"
+note = "The runtime needs the exact reduction identity while the compiler and engine share the forest interface."
+
+[[surface]]
+path = "adze_glr_core::forest_view::Forest::symbol_column"
+class = "compat"
+desired = "not-public"
+owner = "#1060"
+note = "Runtime projection still translates symbol IDs to dense table columns."
+
+[[surface]]
+path = "adze_glr_core::advanced_conflict"
+class = "accidental"
+desired = "not-public"
+owner = "#858"
+note = "Advanced conflict analysis remain behind a hidden module pending an audit of downstream uses."
+
+[[surface]]
+path = "adze_glr_core::conflict_resolution"
+class = "accidental"
+desired = "not-public"
+owner = "#858"
+note = "Runtime conflict resolution remain behind a hidden module pending an audit of downstream uses."
+
+[[surface]]
+path = "adze_glr_core::disambiguation"
+class = "accidental"
+desired = "not-public"
+owner = "#858"
+note = "Tree disambiguation remain behind a hidden module pending an audit of downstream uses."
+
+[[surface]]
+path = "adze_glr_core::gss"
+class = "accidental"
+desired = "not-public"
+owner = "#858"
+note = "Graph-structured stack internals remain behind a hidden module pending an audit of downstream uses."
+
+[[surface]]
+path = "adze_glr_core::parse_forest"
+class = "accidental"
+desired = "not-public"
+owner = "#858"
+note = "Internal parse forest representations remain behind a hidden module pending an audit of downstream uses."
+
+[[surface]]
+path = "adze_glr_core::perf_optimizations"
+class = "accidental"
+desired = "not-public"
+owner = "#858"
+note = "Table and stack caching remain behind a hidden module pending an audit of downstream uses."
+
+[[surface]]
+path = "adze_glr_core::precedence_compare"
+class = "accidental"
+desired = "not-public"
+owner = "#858"
+note = "Precedence comparisons remain behind a hidden module pending an audit of downstream uses."
+
+[[surface]]
+path = "adze_glr_core::symbol_comparison"
+class = "accidental"
+desired = "not-public"
+owner = "#858"
+note = "Symbol comparisons remain behind a hidden module pending an audit of downstream uses."
+
+[[surface]]
+path = "adze_glr_core::version_info"
+class = "accidental"
+desired = "not-public"
+owner = "#858"
+note = "Version comparison utilities remain behind a hidden module pending an audit of downstream uses."
+
+# Hidden from generated documentation for 0.10.0 under #871. Every path still
+# compiles. Removal belongs to the owning issue.
+
+[[surface]]
+path = "adze::__private"
+class = "macro-only"
+desired = "macro-only"
+owner = "#871"
+note = "Generated code names these paths across the crate boundary. They carry no user contract."
+
+[[surface]]
+path = "adze::concurrency_caps"
+class = "accidental"
+desired = "not-public"
+owner = "#871"
+note = "Implementation plumbing that became reachable through the crate split."
+
+[[surface]]
+path = "adze::field_tree"
+class = "accidental"
+desired = "not-public"
+owner = "#901"
+note = "Tree storage internals that belong behind the node and document handles."
+
+[[surface]]
+path = "adze::lex"
+class = "macro-only"
+desired = "macro-only"
+owner = "#897"
+note = "Generated language tables name these engine types. Hide them without breaking macro expansion."
+
+[[surface]]
+path = "adze::pool"
+class = "accidental"
+desired = "not-public"
+owner = "#901"
+note = "Tree storage internals that belong behind the node and document handles."
+
+[[surface]]
+path = "adze::generated_identity"
+class = "macro-only"
+desired = "macro-only"
+owner = "#871"
+note = "Generated code names these paths across the crate boundary. They carry no user contract."
+
+[[surface]]
+path = "adze::generated_schema"
+class = "macro-only"
+desired = "macro-only"
+owner = "#871"
+note = "Generated code names these paths across the crate boundary. They carry no user contract."
+
+[[surface]]
+path = "adze::error_recovery"
+class = "accidental"
+desired = "not-public"
+owner = "#897"
+note = "Works only with the legacy `GLRParser`. Generated parsers report errors through `errors` and the document diagnostics."
+
+[[surface]]
+path = "adze::error_reporting"
+class = "accidental"
+desired = "not-public"
+owner = "#897"
+note = "Works only with the legacy `GLRParser`. Generated parsers report errors through `errors` and the document diagnostics."
+
+[[surface]]
+path = "adze::glr_forest"
+class = "experimental"
+desired = "not-public"
+owner = "#897"
+note = "Parser-engine prototype. Engine retirement and convergence belong to #897 and #858."
+
+[[surface]]
+path = "adze::glr_lexer"
+class = "accidental"
+desired = "not-public"
+owner = "#897"
+note = "Parser-engine implementation module with no user contract."
+
+[[surface]]
+path = "adze::glr_parser"
+class = "accidental"
+desired = "not-public"
+owner = "#897"
+note = "Parser-engine implementation module with no user contract."
+
+[[surface]]
+path = "adze::glr_query"
+class = "experimental"
+desired = "not-public"
+owner = "#897"
+note = "Parser-engine prototype. Engine retirement and convergence belong to #897 and #858."
+
+[[surface]]
+path = "adze::glr_streaming_external_scanner"
+class = "accidental"
+desired = "not-public"
+owner = "#897"
+note = "Parser-engine implementation module with no user contract."
+
+[[surface]]
+path = "adze::glr_streaming_internal_lexer"
+class = "accidental"
+desired = "not-public"
+owner = "#897"
+note = "Parser-engine implementation module with no user contract."
+
+[[surface]]
+path = "adze::glr_streaming_lex_contract"
+class = "accidental"
+desired = "not-public"
+owner = "#897"
+note = "Parser-engine implementation module with no user contract."
+
+[[surface]]
+path = "adze::glr_streaming_runtime"
+class = "accidental"
+desired = "not-public"
+owner = "#897"
+note = "Parser-engine implementation module with no user contract."
+
+[[surface]]
+path = "adze::glr_tree_bridge"
+class = "accidental"
+desired = "not-public"
+owner = "#897"
+note = "Parser-engine implementation module with no user contract."
+
+[[surface]]
+path = "adze::glr_validation"
+class = "accidental"
+desired = "not-public"
+owner = "#897"
+note = "Parser-engine implementation module with no user contract."
+
+[[surface]]
+path = "adze::lexer"
+class = "accidental"
+desired = "not-public"
+owner = "#897"
+note = "Parser-engine implementation module with no user contract."
+
+[[surface]]
+path = "adze::tree_bridge"
+class = "experimental"
+desired = "not-public"
+owner = "#897"
+note = "Parser-engine prototype. Engine retirement and convergence belong to #897 and #858."
+
+[[surface]]
+path = "adze::arena_allocator"
+class = "accidental"
+desired = "not-public"
+owner = "#901"
+note = "Tree storage internals that belong behind the node and document handles."
+
+[[surface]]
+path = "adze::tree_node_data"
+class = "accidental"
+desired = "not-public"
+owner = "#901"
+note = "Tree storage internals that belong behind the node and document handles."
+
+[[surface]]
+path = "adze::subtree"
+class = "accidental"
+desired = "not-public"
+owner = "#901"
+note = "Tree storage internals that belong behind the node and document handles."
+
+[[surface]]
+path = "adze::stack_pool"
+class = "accidental"
+desired = "not-public"
+owner = "#901"
+note = "Tree storage internals that belong behind the node and document handles."
+
+[[surface]]
+path = "adze::parser_selection"
+class = "accidental"
+desired = "not-public"
+owner = "#871"
+note = "Governance reporting and the glob re-export of `adze-bdd-governance-core`."
+
+[[surface]]
+path = "adze::simd_lexer"
+class = "experimental"
+desired = "not-public"
+owner = "#871"
+note = "Lexer experiment with no generated-code caller."
+
+[[surface]]
+path = "adze::ParserBackend"
+class = "accidental"
+desired = "not-public"
+owner = "#871"
+note = "Reports the enabled Cargo features. Generated parsers select an engine from the decoded table, so callers have no use for it."
+
+[[surface]]
+path = "adze::ParserFeatureProfile"
+class = "accidental"
+desired = "not-public"
+owner = "#871"
+note = "Reports the enabled Cargo features. Generated parsers select an engine from the decoded table, so callers have no use for it."
+
+[[surface]]
+path = "adze::current_backend_for"
+class = "accidental"
+desired = "not-public"
+owner = "#871"
+note = "Reports the enabled Cargo features. Generated parsers select an engine from the decoded table, so callers have no use for it."
+
+[[surface]]
+path = "adze::parser_feature_profile_for_runtime"
+class = "accidental"
+desired = "not-public"
+owner = "#871"
+note = "Reports the enabled Cargo features. Generated parsers select an engine from the decoded table, so callers have no use for it."
+
+[[surface]]
+path = "adze::bdd_progress_report_for_current_profile"
+class = "accidental"
+desired = "not-public"
+owner = "#871"
+note = "Reports the enabled Cargo features. Generated parsers select an engine from the decoded table, so callers have no use for it."
+
+[[surface]]
+path = "adze::bdd_status_line_for_current_profile"
+class = "accidental"
+desired = "not-public"
+owner = "#871"
+note = "Reports the enabled Cargo features. Generated parsers select an engine from the decoded table, so callers have no use for it."
+
+[[surface]]
+path = "adze::runtime_governance_snapshot"
+class = "accidental"
+desired = "not-public"
+owner = "#871"
+note = "Reports the enabled Cargo features. Generated parsers select an engine from the decoded table, so callers have no use for it."
+
+[[surface]]
+path = "adze_glr_core::automaton::steps"
+class = "accidental"
+desired = "not-public"
+owner = "#876"
+note = "Per-step precedences that the grammar.js importer passes to table construction."
+
+[[surface]]
+path = "adze_glr_core::automaton::merge"
+class = "accidental"
+desired = "not-public"
+owner = "#876"
+note = "Lexical interference that the grammar.js importer passes to table construction."
+
+[[surface]]
+path = "adze_glr_core::automaton::build_lr1_automaton_with_steps"
+class = "accidental"
+desired = "not-public"
+owner = "#876"
+note = "Table construction entry for the grammar.js importer. Applications use build_lr1_automaton."
+
+[[surface]]
+path = "adze_tablegen::abi_builder::AbiLanguageBuilder::with_packed_states"
+class = "accidental"
+desired = "not-public"
+owner = "#876"
+note = "The build tool sets the state layout. It isn't an option for applications."
+
+[[surface]]
+path = "adze_glr_core::automaton::build_imported_automaton"
+class = "accidental"
+desired = "not-public"
+owner = "#876"
+note = "Table construction entry for the grammar.js importer that also names the states Tree-sitter would not tell apart."
+
+[[surface]]
+path = "adze_tablegen::abi_builder::AbiLanguageBuilder::with_primary_states"
+class = "accidental"
+desired = "not-public"
+owner = "#876"
+note = "The build tool sets it for imported grammars. It isn't an option for applications."

@@ -1,12 +1,11 @@
 [package]
 name = "adze-ir"
-version = "0.8.0-dev"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.95.0"
 description = "Grammar Intermediate Representation for pure-Rust Tree-sitter"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/effortlessmetrics/adze"
-homepage = "https://github.com/effortlessmetrics/adze"
 documentation = "https://docs.rs/adze-ir"
 readme = "README.md"
 publish = true
@@ -16,11 +15,11 @@ include = ["Cargo.toml", "LICENSE*", "README*", "src/**"]
 all-features = true
 
 [dependencies]
-indexmap = { version = "2.0", features = ["serde"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-thiserror = "2"
-anyhow = "1.0"
+indexmap = { workspace = true, features = ["serde"] }
+regex-syntax = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
 
 [features]
 default = []
@@ -28,9 +27,11 @@ optimize = []
 strict_docs = []
 
 [dev-dependencies]
-insta = "1.0"
-proptest = "1.4"
-serde_json = "1.0"
+insta = { workspace = true }
+proptest = { workspace = true }
+serde_json = { workspace = true }
 postcard = { workspace = true }
-adze-glr-core = { version = "0.8.0-dev", path = "../glr-core" }
-indexmap = { version = "2.0", features = ["serde"] }
+# Only checkout integration tests use GLR. Omit this dev dependency from
+# the archive so checking the package cannot pull in a second copy of IR.
+adze-glr-core = { path = "../glr-core" }
+indexmap = { workspace = true, features = ["serde"] }

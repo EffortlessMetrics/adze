@@ -3,9 +3,8 @@
 //! This module reverse-engineers Tree-sitter's compressed parse table format
 //! and decodes it into adze's native structures.
 
-use adze_glr_core::ParseRule;
-use adze_ir::{Grammar, Rule, SymbolId, TokenPattern};
-use indexmap::IndexMap;
+use adze_glr_core::{ParseRule, SymbolMetadata};
+use adze_ir::{Grammar, SymbolId, TokenPattern};
 use regex::Regex;
 use std::collections::HashMap;
 use std::fs;
@@ -17,6 +16,7 @@ mod externals;
 mod fields;
 mod parse_table;
 mod productions;
+pub(crate) use productions::alias_row;
 mod symbols;
 
 #[cfg(test)]
@@ -28,6 +28,9 @@ use adze_glr_core::{Action, RuleId, StateId};
 #[cfg(test)]
 use parse_table::decode_action;
 pub use parse_table::decode_parse_table;
+pub(crate) use parse_table::decode_parse_table_with_start;
+#[cfg(feature = "glr")]
+pub(crate) use symbols::remap_grammar_to_table_columns;
 
 /// Load token patterns from a Tree-sitter `grammar.json` file.
 ///
@@ -116,39 +119,42 @@ pub fn decode_grammar(lang: &'static TSLanguage) -> Grammar {
     decode_grammar_with_patterns(lang, &HashMap::new())
 }
 
+#[cfg(feature = "glr")]
+pub(crate) fn decode_rule_fields(
+    lang: &'static TSLanguage,
+    rule_index: usize,
+) -> Vec<(adze_ir::FieldId, usize)> {
+    lang.production_for_rule(rule_index)
+        .map(|production| fields::decode_rule_fields(lang, production as usize))
+        .unwrap_or_default()
+}
+
 /// Decode a Grammar from a TSLanguage struct with token patterns from grammar.json
 pub fn decode_grammar_with_patterns(
     lang: &'static TSLanguage,
     token_patterns: &HashMap<String, TokenPattern>,
 ) -> Grammar {
-    let symbol_names = symbols::decode_symbol_names(lang);
-    let tokens = symbols::decode_tokens(lang, &symbol_names, token_patterns);
-    let field_names_map = fields::decode_field_names(lang);
-    let rule_names = IndexMap::new();
-    let mut rules: IndexMap<SymbolId, Vec<Rule>> = IndexMap::new();
+    let (index_to_symbol, _) = parse_table::decode_symbol_maps(lang, lang.symbol_count as usize);
+    decode_grammar_and_symbols(lang, token_patterns, &index_to_symbol).0
+}
 
-    productions::decode_metadata_rules(lang, &mut rules);
-    let _fields_by_rule = fields::decode_fields_by_rule(lang);
-    let production_ids = productions::decode_fallback_rules(lang, &mut rules);
-    let externals = externals::decode_external_tokens(lang, &symbol_names);
-
-    Grammar {
-        name: "decoded_grammar".to_string(),
-        rules,
-        tokens,
-        precedences: vec![],
-        conflicts: vec![],
-        externals,
-        extras: vec![],
-        fields: field_names_map,
-        supertypes: vec![],
-        inline_rules: vec![],
-        alias_sequences: IndexMap::new(),
-        production_ids,
-        max_alias_sequence_length: 0,
-        rule_names,
-        symbol_registry: None,
-    }
+fn decode_grammar_and_symbols(
+    lang: &'static TSLanguage,
+    token_patterns: &HashMap<String, TokenPattern>,
+    index_to_symbol: &[SymbolId],
+) -> (Grammar, Vec<SymbolMetadata>) {
+    let mut grammar = Grammar::new("decoded_grammar".to_string());
+    grammar.fields = fields::decode_field_names(lang);
+    productions::decode_metadata_rules(lang, &mut grammar.rules);
+    grammar.production_ids = productions::decode_fallback_rules(lang, &mut grammar.rules);
+    // Rule data is stored in ABI columns. Translate it once, before adding
+    // tokens, externals and metadata that already carry public symbol IDs.
+    symbols::remap_grammar_symbols(&mut grammar, index_to_symbol);
+    let names = symbols::decode_symbol_names(lang);
+    grammar.externals = externals::decode_external_tokens(lang, &names, index_to_symbol);
+    let metadata =
+        symbols::decode_symbols(lang, names, index_to_symbol, token_patterns, &mut grammar);
+    (grammar, metadata)
 }
 
 pub(super) fn decode_rules(lang: &TSLanguage) -> Vec<ParseRule> {
@@ -292,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn small_table_reduce_actions_map_rule_id_to_production_id() {
+    fn test_small_table_reduce_actions_preserve_rule_id_with_permuted_production_map() {
         static PRODUCTION_ID_MAP: [u16; 2] = [1, 0];
         static PRODUCTION_LHS_INDEX: [u16; 2] = [2, 2];
         static SMALL_PARSE_TABLE: [u16; 2] = [1, 0x8001];
@@ -357,8 +363,16 @@ mod tests {
 
         let table = decode_parse_table(language);
 
+        assert_eq!(
+            table.grammar.production_ids.get(&RuleId(0)),
+            Some(&adze_ir::ProductionId(1))
+        );
+        assert_eq!(
+            table.grammar.production_ids.get(&RuleId(1)),
+            Some(&adze_ir::ProductionId(0))
+        );
         match table.action_table[0][1][0] {
-            Action::Reduce(RuleId(rule_id)) => assert_eq!(rule_id, 1),
+            Action::Reduce(RuleId(rule_id)) => assert_eq!(rule_id, 0),
             ref action => panic!("expected mapped reduce action, got {action:?}"),
         }
     }

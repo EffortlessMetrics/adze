@@ -668,13 +668,13 @@ fn compressed_map_matches_uncompressed() {
 fn edge_nonzero_start_id() {
     let table = empty_table(1, 1, 1, 0);
     let (mut g, start, t) = base_grammar("nonzero", &table);
-    // Start at production ID 5 – leaves gaps 0..4 filled with sentinel
+    // RuleId(0) refers to sparse metadata slot 5.
     g.add_rule(rule(start, vec![Symbol::Terminal(t)], 5));
 
     let code = gen_code(&g, &table);
     let map = extract_production_id_map(&code);
-    // Map should have 6 entries (0..=5), with the first 5 being sentinel or identity
-    assert!(map.len() >= 6, "map must cover up to production ID 5");
+    assert_eq!(map, vec![5], "only syntax rule 0 belongs in the map");
+    assert_eq!(extract_production_id_count(&code), Some(6));
     // The entry at position 0 (the only rule) maps to production 5
     assert_eq!(map[0], 5);
 }
@@ -695,13 +695,9 @@ fn edge_sparse_production_ids_emit_dense_production_lhs_index() {
     let lhs_index = extract_production_lhs_index(&code);
 
     assert_eq!(count, 8);
-    assert_eq!(map.len(), count as usize);
+    assert_eq!(map.len(), 2, "map has one entry per syntax rule");
     assert_eq!(map[0], 0);
     assert_eq!(map[1], 7);
-    assert!(
-        map[2..].iter().all(|id| *id == u16::MAX),
-        "unused rule-id slots should be explicit sentinels"
-    );
     assert_eq!(lhs_index.len(), count as usize);
     assert_eq!(lhs_index[0], table.symbol_to_index[&start] as u16);
     assert_eq!(lhs_index[7], table.symbol_to_index[&other] as u16);
@@ -730,7 +726,7 @@ fn edge_sparse_production_ids_preserve_rule_id_order_in_map() {
     let lhs_index = extract_production_lhs_index(&code);
 
     assert_eq!(count, 8);
-    assert_eq!(map.len(), count as usize);
+    assert_eq!(map.len(), 2, "map has one entry per syntax rule");
     assert_eq!(
         map[0], 7,
         "rule ID 0 should map to the first inserted rule's production ID"
@@ -738,10 +734,6 @@ fn edge_sparse_production_ids_preserve_rule_id_order_in_map() {
     assert_eq!(
         map[1], 0,
         "rule ID 1 should map to the second inserted rule's production ID"
-    );
-    assert!(
-        map[2..].iter().all(|id| *id == u16::MAX),
-        "unused rule-id slots should be explicit sentinels"
     );
     assert_eq!(lhs_index.len(), count as usize);
     assert_eq!(lhs_index[7], table.symbol_to_index[&start] as u16);
@@ -856,4 +848,49 @@ fn state_count_does_not_affect_production_ids() {
     let map1 = extract_production_id_map(&gen_code(&g1, &table_small));
     let map2 = extract_production_id_map(&gen_code(&g2, &table_large));
     assert_eq!(map1, map2);
+}
+
+/// A one-rule grammar can need 65,536 metadata slots. The IR admits the
+/// last ID, but the static language also stores the slot count in a u16.
+#[test]
+fn test_native_production_count_rejects_unrepresentable_sparse_id() {
+    let table = empty_table(1, 1, 1, 0);
+    let (mut grammar, start, token) = base_grammar("sparse_overflow", &table);
+    grammar.add_rule(rule(start, vec![Symbol::Terminal(token)], 65_535));
+    grammar.alias_sequences.insert(
+        ProductionId(65_535),
+        adze_ir::AliasSequence {
+            aliases: vec![Some("t".into())],
+        },
+    );
+    grammar.validate().expect("valid IR with unit alias stride");
+
+    match AbiLanguageBuilder::new(&grammar, &table).try_generate() {
+        Err(adze_tablegen::TableGenError::InvalidTable(message)) => assert_eq!(
+            message,
+            "grammar 'sparse_overflow' production 65535 requires 65536 metadata slots, which exceeds the generated ABI production count domain (maximum 65535)"
+        ),
+        Err(other) => panic!("expected InvalidTable, got {other}"),
+        Ok(code) => {
+            let code = code.to_string();
+            let count = code
+                .split_once("production_count : ")
+                .and_then(|(_, rest)| rest.split(',').next());
+            panic!(
+                "unexpected success with production_id_count {:?} and production_count {count:?}",
+                extract_production_id_count(&code)
+            );
+        }
+    }
+}
+
+#[test]
+fn test_native_production_count_accepts_last_fitting_sparse_id() {
+    let table = empty_table(1, 1, 1, 0);
+    let (mut grammar, start, token) = base_grammar("sparse_limit", &table);
+    grammar.add_rule(rule(start, vec![Symbol::Terminal(token)], 65_534));
+    let code = gen_code(&grammar, &table);
+    assert_eq!(extract_production_id_count(&code), Some(65_535));
+    assert_eq!(extract_production_id_map(&code), [65_534]);
+    assert_eq!(extract_production_lhs_index(&code).len(), 65_535);
 }

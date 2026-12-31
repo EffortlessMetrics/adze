@@ -3,7 +3,12 @@ use super::{Query, QueryMatch, QueryMatches};
 use crate::parser_v4::ParseNode;
 use std::ops::Range;
 
-/// A stateful object for executing queries on a syntax tree
+/// A stateful object for executing queries on a [`ParseNode`] syntax tree.
+///
+/// Bounds matching by byte range and root-only flags. This is a different
+/// type from the same-named [`glr_query::QueryCursor`](crate::glr_query::QueryCursor),
+/// which bounds [`Subtree`](crate::glr_query::Subtree) matching by maximum
+/// depth. The shared name is a known collision tracked by #871 §d.
 pub struct QueryCursor {
     /// Byte range to restrict matches
     byte_range: Option<Range<usize>>,
@@ -20,7 +25,10 @@ impl QueryCursor {
         }
     }
 
-    /// Set the byte range for matching
+    /// Set a half-open byte range for matching.
+    ///
+    /// A candidate and at least one of its captures (if any) must share
+    /// bytes with this range. Empty and reversed ranges match nothing.
     pub fn set_byte_range(&mut self, range: Range<usize>) {
         self.byte_range = Some(range);
     }
@@ -35,7 +43,14 @@ impl QueryCursor {
         self.match_root = match_root;
     }
 
-    /// Execute a query and return all matches
+    /// Execute a query and return all matches through the canonical matcher.
+    ///
+    /// This compatibility entry has no source text or named/extra metadata.
+    /// Symbol/field matching, capture occurrences, range filtering and root-only
+    /// mode remain available. Literal tokens and text predicates fail closed,
+    /// including capture-to-capture comparisons: equal spans are not proof of
+    /// equal text. Use the source-aware/document matcher for those operations.
+    /// Owned recursive capture payloads are retained for API compatibility.
     pub fn matches<'a>(&'a mut self, query: &'a Query, root: &'a ParseNode) -> QueryMatches<'a> {
         QueryMatches::new_with_options(query, root, self.byte_range.as_ref(), self.match_root)
     }
@@ -43,14 +58,6 @@ impl QueryCursor {
     /// Execute a query and collect all matches into a vector
     pub fn collect_matches(&mut self, query: &Query, root: &ParseNode) -> Vec<QueryMatch> {
         self.matches(query, root).collect()
-    }
-
-    /// Check if a node is within the configured byte range
-    #[allow(dead_code)]
-    fn is_in_range(&self, node: &ParseNode) -> bool {
-        self.byte_range
-            .as_ref()
-            .is_none_or(|range| node.start_byte >= range.start && node.end_byte <= range.end)
     }
 }
 
@@ -134,6 +141,9 @@ mod tests {
             capture_names,
             property_settings: Vec::new(),
             property_predicates: Vec::new(),
+            subtype_targets: HashMap::new(),
+            schema_identity: None,
+            kind_names: std::collections::BTreeMap::new(),
         }
     }
 

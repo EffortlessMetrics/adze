@@ -1,6 +1,6 @@
 // Tool crate is mostly safe, with minimal unsafe for optimizations
 #![deny(unsafe_op_in_unsafe_fn)]
-#![cfg_attr(feature = "strict_docs", allow(missing_docs))]
+#![cfg_attr(feature = "strict_docs", deny(missing_docs))]
 #![cfg_attr(not(feature = "strict_docs"), allow(missing_docs))]
 
 //! Build tool for adze parser generation
@@ -33,8 +33,11 @@ pub use pure_rust_builder::{
 };
 
 /// Command-line interface for the adze build tool.
+#[cfg(feature = "cli")]
+#[doc(hidden)]
 pub mod cli;
 /// Build system integration for external scanners.
+#[doc(hidden)]
 pub mod scanner_build;
 
 /// Error types for the build tool.
@@ -44,24 +47,134 @@ pub use error::{Result as ToolResult, ToolError};
 
 // Use tree-sitter-generate's version for compatibility
 // Version 0.25.1 is what we depend on in Cargo.toml
+#[cfg(any(feature = "build_parsers", test))]
 pub(crate) const GENERATED_SEMANTIC_VERSION: Option<(u8, u8, u8)> = Some((0, 25, 1));
 
 /// Generates JSON strings defining Tree Sitter grammars for every Adze
 /// grammar found in the given module and recursive submodules.
+///
+/// An unreadable or malformed root returns [`ToolError::Io`] or
+/// [`ToolError::SynError`]. Nested module discovery remains best effort.
 pub fn generate_grammars(root_file: &Path) -> ToolResult<Vec<Value>> {
-    let root_file = syn_inline_mod::parse_and_inline_modules(root_file).items;
+    let file = load_grammar_file(root_file, |_, _| {})?;
+    Ok(grammar_values(&file.output().items, Some(root_file))
+        .map_err(|e| e.source)?
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect())
+}
+
+// The inliner's convenience function unwraps the root load. Keep the
+// original I/O error or syntax span, including when Cargo traces inputs.
+fn load_grammar_file(
+    root_file: &Path,
+    on_load: impl FnMut(&Path, String),
+) -> ToolResult<syn_inline_mod::InliningResult> {
+    syn_inline_mod::InlinerBuilder::default()
+        .inline_with_callback(root_file, on_load)
+        .map_err(|error| match error {
+            syn_inline_mod::Error::Io(error) => ToolError::Io(error),
+            syn_inline_mod::Error::Parse(syn_error) => ToolError::SynError { syn_error },
+        })
+}
+
+struct ExpansionError {
+    source: ToolError,
+    location: Option<Box<syn::Error>>,
+}
+
+// A file-backed build keeps its existing best-effort import policy and
+// source lookup. A caller supplying an expanded file owns both operations.
+// Keep each value paired with the exact module that produced it until
+// admission finishes. Inlined modules can have identical names and tokens.
+fn grammar_values<'a>(
+    items: &'a [Item],
+    root_file: Option<&Path>,
+) -> Result<Vec<(&'a syn::ItemMod, Value)>, ExpansionError> {
     let mut out = vec![];
-    for i in root_file.iter() {
-        generate_all_grammars(i, &mut out)?;
+    for item in items {
+        generate_all_grammars(item, &mut out, root_file)?;
     }
     Ok(out)
 }
 
-fn generate_all_grammars(item: &Item, out: &mut Vec<Value>) -> ToolResult<()> {
+/// Files actually read by the existing inliner, plus source directories whose
+/// contents can change module resolution. This is not arbitrary Rust closure.
+#[cfg(feature = "pure_rust_parsers")]
+#[derive(Debug, Default)]
+pub(crate) struct GrammarInputs {
+    pub(crate) files: std::collections::BTreeSet<std::path::PathBuf>,
+    pub(crate) directories: std::collections::BTreeSet<std::path::PathBuf>,
+    // A failed load/normalization cannot establish a complete discovered graph.
+    pub(crate) incomplete: bool,
+}
+
+#[cfg(feature = "pure_rust_parsers")]
+pub(crate) struct TracedFile {
+    pub(crate) file: ToolResult<syn::File>,
+    pub(crate) inputs: GrammarInputs,
+}
+
+/// Cargo-only tracing reuses the inliner's actual reads. Public generation
+/// keeps its existing API/error path and never emits build-script directives.
+#[cfg(feature = "pure_rust_parsers")]
+pub(crate) fn load_grammar_file_with_inputs(root_file: &Path) -> TracedFile {
+    let mut inputs = GrammarInputs::default();
+    // Keep the attempted root even when loading/parsing fails before a callback.
+    inputs.files.insert(root_file.to_path_buf());
+    let inlined = load_grammar_file(root_file, |path, _contents| {
+        inputs.files.insert(path.to_path_buf());
+    });
+    inputs.incomplete = inlined.is_err();
+    let normalized = (|| -> ToolResult<()> {
+        // Preserve the existing best-effort nested-inlining policy, including
+        // attempted external paths and parents that can change resolution.
+        if let Ok(inlined) = &inlined {
+            for error in inlined.errors() {
+                inputs.files.insert(error.src_path().to_path_buf());
+                add_existing_source_parent(
+                    &mut inputs.directories,
+                    &std::path::absolute(error.path())?,
+                );
+            }
+        }
+        inputs.files = inputs
+            .files
+            .iter()
+            .map(std::path::absolute)
+            .collect::<std::io::Result<_>>()?;
+        for file in &inputs.files {
+            add_existing_source_parent(&mut inputs.directories, file);
+        }
+        Ok(())
+    })();
+    inputs.incomplete |= normalized.is_err();
+    // Cargo receives discovered inputs even if loading or expansion fails.
+    let file = normalized
+        .and(inlined)
+        .map(|inlined| inlined.into_output_and_errors().0);
+    TracedFile { file, inputs }
+}
+
+#[cfg(feature = "pure_rust_parsers")]
+fn add_existing_source_parent(
+    directories: &mut std::collections::BTreeSet<std::path::PathBuf>,
+    file: &Path,
+) {
+    if let Some(parent) = file.ancestors().skip(1).find(|parent| parent.is_dir()) {
+        directories.insert(parent.to_path_buf());
+    }
+}
+
+fn generate_all_grammars<'a>(
+    item: &'a Item,
+    out: &mut Vec<(&'a syn::ItemMod, Value)>,
+    root_file: Option<&Path>,
+) -> Result<(), ExpansionError> {
     if let Item::Mod(m) = item {
         if let Some((_, items)) = &m.content {
             for item in items {
-                generate_all_grammars(item, out)?;
+                generate_all_grammars(item, out, root_file)?;
             }
         }
 
@@ -69,16 +182,16 @@ fn generate_all_grammars(item: &Item, out: &mut Vec<Value>) -> ToolResult<()> {
             .iter()
             .any(|a| a.path() == &parse_quote!(adze::grammar))
         {
-            out.push(generate_grammar(m)?);
+            out.push((m, generate_grammar_from(m, root_file)?));
         }
     }
     Ok(())
 }
 
-#[cfg(feature = "build_parsers")]
+#[cfg(feature = "pure_rust_parsers")]
 mod build_parsers;
-#[cfg(feature = "build_parsers")]
-pub use build_parsers::build_parsers;
+#[cfg(feature = "pure_rust_parsers")]
+pub use build_parsers::{build_parsers, try_build_parsers};
 
 use std::path::Path;
 #[cfg(test)]
@@ -375,6 +488,64 @@ mod tests {
             GENERATED_SEMANTIC_VERSION,
         )
         .unwrap();
+    }
+
+    fn scored_statement(attributes: &str) -> super::ToolResult<serde_json::Value> {
+        let source = format!(
+            r#"mod grammar {{
+                #[adze::language]
+                pub enum Statement {{
+                    {attributes}
+                    Declare(Name, #[adze::leaf(text = "*")] (), Name),
+                }}
+                pub struct Name(#[adze::leaf(pattern = r"[a-z]+")] String);
+            }}"#
+        );
+        let mut module: syn::ItemMod = syn::parse_str(&source).expect("test module");
+        module.attrs.push(parse_quote!(#[adze::grammar("test")]));
+        generate_grammar(&module)
+    }
+
+    #[test]
+    fn prec_dynamic_emits_a_signed_score() {
+        for (literal, score) in [("1", 1), ("0", 0), ("-128", -128), ("127", 127)] {
+            let grammar = scored_statement(&format!("#[adze::prec_dynamic({literal})]"))
+                .expect("scored grammar");
+            let rule = &grammar["rules"]["Statement_Declare"];
+            assert_eq!(rule["type"], "PREC_DYNAMIC", "{literal}");
+            assert_eq!(rule["value"], score, "{literal}");
+        }
+    }
+
+    #[test]
+    fn prec_dynamic_refuses_values_it_cannot_store() {
+        for literal in ["128", "-129", "\"1\"", "LEVEL", "!1"] {
+            let error = scored_statement(&format!("#[adze::prec_dynamic({literal})]"))
+                .expect_err(literal)
+                .to_string();
+            assert!(
+                error.contains("score from -128 to 127"),
+                "{literal}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn prec_dynamic_refuses_a_second_precedence_attribute() {
+        for (first, second) in [
+            ("prec_left", "prec_dynamic"),
+            ("prec_dynamic", "prec"),
+            ("prec_dynamic", "prec_dynamic"),
+        ] {
+            let error = scored_statement(&format!("#[adze::{first}(1)] #[adze::{second}(1)]"))
+                .expect_err(first)
+                .to_string();
+            assert!(
+                error.contains("prec_right, and prec_dynamic can be specified")
+                    && error.contains(&format!("found: {first}, {second}")),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -833,10 +1004,8 @@ mod tests {
                     FromB(FromB),
                 }
 
-                #[adze::language]
                 pub struct FromA(#[adze::leaf(text = "x")] ());
 
-                #[adze::language]
                 pub struct FromB(#[adze::leaf(text = "x")] ());
             }
         } {
@@ -983,5 +1152,72 @@ mod grammar {
             result.is_ok(),
             "build_parsers should not panic with ADZE_EMIT_ARTIFACTS=true"
         );
+    }
+}
+
+#[cfg(all(test, feature = "build_parsers"))]
+mod traced_failure_tests {
+    use super::*;
+
+    #[test]
+    fn test_expansion_failure_preserves_loaded_external_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let external = dir.path().join("external");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        let root = source.join("root.rs");
+        let child = external.join("child.rs");
+        std::fs::write(&root, "#[path = \"../external/child.rs\"] mod child;").unwrap();
+        std::fs::write(
+            &child,
+            r#"#[adze::grammar("failure")]
+            mod grammar { #[adze::language] pub struct Word {} }"#,
+        )
+        .unwrap();
+        let mut watched = false;
+        let error = pure_rust_builder::build_parser_for_crate_with_inputs(
+            &root,
+            BuildOptions::default(),
+            pure_rust_builder::ScannerBuild::Scanner,
+            |inputs| {
+                assert!(!inputs.incomplete);
+                assert!(inputs.files.contains(&root));
+                assert!(
+                    inputs
+                        .files
+                        .iter()
+                        .any(|path| path.canonicalize().ok() == child.canonicalize().ok())
+                );
+                assert!(
+                    inputs
+                        .directories
+                        .iter()
+                        .any(|path| path.canonicalize().ok() == external.canonicalize().ok())
+                );
+                watched = true;
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(watched);
+        assert!(
+            matches!(error.downcast_ref::<ToolError>(),
+                Some(ToolError::StructHasNoFields { name }) if name == "Word"
+            ),
+            "actual expansion error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn test_failed_root_load_retains_attempt_and_requires_revalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("absent.rs");
+        let traced = load_grammar_file_with_inputs(&root);
+        assert!(matches!(traced.file, Err(ToolError::Io(_))));
+        assert!(traced.inputs.files.contains(&root));
+        assert!(traced.inputs.directories.contains(dir.path()));
+        assert!(traced.inputs.incomplete);
     }
 }

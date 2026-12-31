@@ -416,7 +416,25 @@ fn single_field_grammar() {
 // ===========================================================================
 
 #[test]
-fn children_key_absent_when_not_applicable() {
+fn children_key_present_for_rule_with_named_child() {
+    // Canonical children emission (Gate B): children list named,
+    // unfielded child kinds only, so a regex (named) token child
+    // must be described.
+    let g = GrammarBuilder::new("named_child")
+        .token("IDENT", r"[a-z]+")
+        .rule("leaf", vec!["IDENT"])
+        .build();
+    let arr = gen_parsed(&g);
+    let leaf = find_node(&arr, "leaf").unwrap();
+    let children = leaf.get("children").expect("children must be present");
+    assert_eq!(children["types"][0]["type"], "IDENT");
+    assert_eq!(children["types"][0]["named"], true);
+}
+
+#[test]
+fn children_key_absent_for_anonymous_only_child() {
+    // `leaf -> X` where X is the string token "x": anonymous tokens
+    // appear as top-level {"named":false} entries, never in children.
     let g = GrammarBuilder::new("nochild")
         .token("X", r"x")
         .rule("leaf", vec!["X"])
@@ -424,8 +442,8 @@ fn children_key_absent_when_not_applicable() {
     let arr = gen_parsed(&g);
     let leaf = find_node(&arr, "leaf").unwrap();
     assert!(
-        leaf.get("children").is_none() || leaf["children"].is_null(),
-        "children should be absent"
+        leaf.get("children").is_none(),
+        "anonymous-only child must not emit 'children': {leaf}"
     );
 }
 
@@ -1922,7 +1940,7 @@ fn multiple_internal_rules_excluded() {
 // ===========================================================================
 
 #[test]
-fn count_matches_rules_plus_anon_tokens() {
+fn count_matches_rules_plus_visible_tokens() {
     let mut g = Grammar::new("count".to_string());
     // 2 anonymous tokens
     g.tokens.insert(
@@ -1941,7 +1959,7 @@ fn count_matches_rules_plus_anon_tokens() {
             fragile: false,
         },
     );
-    // 1 regex token (not emitted as anonymous)
+    // 1 regex token (a named node)
     g.tokens.insert(
         SymbolId(2),
         Token {
@@ -1973,8 +1991,8 @@ fn count_matches_rules_plus_anon_tokens() {
     });
 
     let arr = gen_parsed(&g);
-    // 2 named + 2 anonymous = 4
-    assert_eq!(arr.len(), 4);
+    // 2 rules + 1 pattern token + 2 anonymous = 5
+    assert_eq!(arr.len(), 5);
 }
 
 // ===========================================================================

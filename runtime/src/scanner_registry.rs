@@ -25,8 +25,8 @@ pub trait DynExternalScanner: Send + Sync {
 }
 
 /// Wrapper for Rust external scanners
-struct RustScannerWrapper<S: ExternalScanner> {
-    scanner: S,
+pub(crate) struct RustScannerWrapper<S: ExternalScanner> {
+    pub(crate) scanner: S,
 }
 
 struct NoopScanner;
@@ -72,43 +72,28 @@ struct CScannerWrapper {
 impl DynExternalScanner for CScannerWrapper {
     fn scan(
         &mut self,
-        _lexer: &mut dyn crate::external_scanner::Lexer,
+        lexer: &mut dyn crate::external_scanner::Lexer,
         valid_symbols: &[bool],
     ) -> Option<ScanResult> {
-        // For C scanners, we need to adapt the Rust lexer to C API
-        // Extract input and position from lexer - this needs better API
-        let input = &[]; // TODO: Get from lexer
-        let position = 0; // TODO: Get from lexer
-        use crate::external_scanner_ffi::RustLexerAdapter;
-
-        // Create a lexer adapter
-        let mut adapter = RustLexerAdapter::new(input, position);
-        let mut ts_lexer = adapter.as_ts_lexer();
-
-        // Call the C scanner
-        let scan_result = unsafe { self.scanner.scan(&mut ts_lexer, valid_symbols) };
-        if scan_result {
-            let symbol_index = ts_lexer.result_symbol as usize;
-            if symbol_index < self.external_tokens.len() {
-                Some(ScanResult {
-                    symbol: self.external_tokens[symbol_index].0,
-                    length: adapter.token_length(),
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+        let valid = valid_symbols.get(..self.external_tokens.len())?;
+        let (index, length) = self.scanner.scan_input(lexer, valid)?;
+        Some(ScanResult {
+            symbol: self.external_tokens.get(index)?.0,
+            length,
+        })
     }
 
     fn serialize(&self, buffer: &mut Vec<u8>) {
+        // SAFETY: The registered callback uses the fixed-size output buffer
+        // described by CExternalScanner::serialize and cannot retain it.
         unsafe {
             self.scanner.serialize(buffer);
         }
     }
 
     fn deserialize(&mut self, buffer: &[u8]) {
+        // SAFETY: The registered callback reads only the supplied slice
+        // for this call, and never retains it.
         unsafe { self.scanner.deserialize(buffer) }
     }
 }
@@ -122,7 +107,7 @@ static SCANNER_REGISTRY: Lazy<Arc<Mutex<ScannerRegistry>>> =
 
 /// Registry for external scanners
 pub struct ScannerRegistry {
-    scanners: HashMap<String, ScannerFactory>,
+    scanners: HashMap<String, Arc<ScannerFactory>>,
 }
 
 impl Default for ScannerRegistry {
@@ -150,7 +135,8 @@ impl ScannerRegistry {
                 scanner: S::default(),
             })
         });
-        self.scanners.insert(language.to_string(), factory);
+        self.scanners
+            .insert(language.to_string(), Arc::new(factory));
         // eprintln!(
         //     "Scanner registered. Total scanners: {}",
         //     self.scanners.len()
@@ -164,7 +150,6 @@ impl ScannerRegistry {
         data: TSExternalScannerData,
         external_tokens: Vec<SymbolId>,
     ) {
-        let _language_owned = language.to_string();
         let factory: ScannerFactory = Box::new(move || {
             let scanner = unsafe { CExternalScanner::new(&data) };
             if let Some(scanner) = scanner {
@@ -176,12 +161,13 @@ impl ScannerRegistry {
                 Box::new(NoopScanner)
             }
         });
-        self.scanners.insert(language.to_string(), factory);
+        self.scanners
+            .insert(language.to_string(), Arc::new(factory));
     }
 
     /// Get a scanner factory for a language
     pub fn get_factory(&self, language: &str) -> Option<&ScannerFactory> {
-        self.scanners.get(language)
+        self.scanners.get(language).map(Arc::as_ref)
     }
 
     /// Create a scanner instance for a language
@@ -198,6 +184,20 @@ impl ScannerRegistry {
 /// Get the global scanner registry  
 pub fn get_global_registry() -> Arc<Mutex<ScannerRegistry>> {
     SCANNER_REGISTRY.clone()
+}
+
+/// Create a scanner that the global registry knows. The registry is unlocked
+/// first, because the scanner's own code may use it.
+#[cfg(feature = "pure-rust")]
+pub(crate) fn create_global(language: &str) -> Option<Box<dyn DynExternalScanner>> {
+    let registry = get_global_registry();
+    let factory = registry
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .scanners
+        .get(language)
+        .cloned();
+    factory.map(|factory| (*factory)())
 }
 
 /// Register a Rust scanner with the global registry
@@ -261,6 +261,8 @@ impl ExternalScannerBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "pure-rust")]
+    use crate::external_scanner::Lexer;
     use crate::external_scanner::StringScanner;
 
     #[test]
@@ -277,6 +279,38 @@ mod tests {
         // Test non-existent language
         let scanner = registry.create_scanner("unknown_lang");
         assert!(scanner.is_none());
+    }
+
+    /// A scanner whose constructor uses the registry.
+    #[cfg(feature = "pure-rust")]
+    struct LooksUpAnother;
+    #[cfg(feature = "pure-rust")]
+    impl Default for LooksUpAnother {
+        fn default() -> Self {
+            register_rust_scanner::<StringScanner>("looked_up_while_creating");
+            Self
+        }
+    }
+    #[cfg(feature = "pure-rust")]
+    impl ExternalScanner for LooksUpAnother {
+        fn scan(&mut self, _: &mut dyn Lexer, _: &[bool]) -> Option<ScanResult> {
+            None
+        }
+        fn serialize(&self, _: &mut Vec<u8>) {}
+        fn deserialize(&mut self, _: &[u8]) {}
+    }
+
+    #[cfg(feature = "pure-rust")]
+    #[test]
+    fn a_scanner_can_use_the_registry_while_it_is_created() {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            register_rust_scanner::<LooksUpAnother>("looks_up_another");
+            let _ = send.send(create_global("looks_up_another").is_some());
+        });
+        let created = receive.recv_timeout(std::time::Duration::from_secs(60));
+        assert_eq!(created, Ok(true));
+        assert!(create_global("looked_up_while_creating").is_some());
     }
 
     #[test]

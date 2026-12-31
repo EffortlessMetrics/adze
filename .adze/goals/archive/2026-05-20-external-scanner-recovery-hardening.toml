@@ -1,0 +1,79 @@
+id = "adze-external-scanner-recovery-hardening"
+title = "Adze External Scanner Recovery Hardening"
+status = "complete"
+owner = "droid-factory"
+created = "2026-05-20"
+archived = "2026-05-20"
+
+objective = """
+Close the named non-release product-trust gap around parser-generated
+external-scanner recovery by adding focused generated-parser and parser-v4
+diagnostic proof while keeping external scanners Experimental until support
+tiers explicitly promote a proven slice.
+"""
+
+end_state = [
+  "adze-swarm remains the operating repo for non-release development and proof work.",
+  "public adze remains release/public-intake/publish surface unless explicitly promoted or release-authorized.",
+  "release/publish/signing/Cargo-token work remains blocked on issue #325 until explicitly authorized.",
+  "generated external-token malformed-input coverage is expanded with parse()/parse_document() diagnostic agreement.",
+  "parser-v4 external-scanner diagnostic canaries prove source-bounded document diagnostics and invalid emitted-token rejection.",
+  "support-tier and product-audit wording is refreshed only after proof commands exist.",
+  "external scanners remain Experimental unless a later support-tier review promotes a proven slice.",
+]
+
+[[work_item]]
+id = "external-scanner-recovery-source-of-truth"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0007-external-scanner-recovery-hardening.md"
+spec = "ADZE-SPEC-0011"
+adr = "ADZE-ADR-0001"
+plan = "plans/external-scanner-recovery/implementation-plan.md"
+prs = [358]
+issues = [325]
+commands = [
+  "python -c \"import tomllib; tomllib.load(open('.adze/goals/active.toml', 'rb')); tomllib.load(open('.adze/goals/external-scanner-recovery-hardening.toml', 'rb')); tomllib.load(open('policy/doc-artifacts.toml', 'rb'))\"",
+  "cargo run -q -p xtask -- check-active-goal --mode blocking",
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "git diff --check",
+]
+
+[[work_item]]
+id = "generated-external-recovery-matrix-expansion"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0007-external-scanner-recovery-hardening.md"
+spec = "ADZE-SPEC-0005"
+adr = "ADZE-ADR-0001"
+plan = "plans/external-scanner-recovery/implementation-plan.md"
+prs = [359]
+commands = [
+  "cargo test --manifest-path example/Cargo.toml external_word_example::tests::generated_external_grammar_bad_input_matrix_returns_diagnostic_document --features pure-rust -- --exact --nocapture",
+  "git diff --check",
+]
+
+[[work_item]]
+id = "parser-v4-external-diagnostic-detail"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0007-external-scanner-recovery-hardening.md"
+spec = "ADZE-SPEC-0005"
+adr = "ADZE-ADR-0001"
+plan = "plans/external-scanner-recovery/implementation-plan.md"
+prs = [360]
+commands = [
+  "cargo test -p adze --features \"pure-rust,external_scanners\" parser_v4::tests::test_external_scanner_parse_document_bad_input_returns_diagnostic_document -- --exact --nocapture",
+  "cargo test -p adze --features \"pure-rust,external_scanners\" parser_v4::tests::test_external_scanner_rejects_token_not_in_valid_symbols -- --exact --nocapture",
+  "git diff --check",
+]
+
+[[work_item]]
+id = "support-tier-boundary-refresh"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0007-external-scanner-recovery-hardening.md"
+spec = "ADZE-SPEC-0011"
+adr = "ADZE-ADR-0001"
+plan = "plans/external-scanner-recovery/implementation-plan.md"
+commands = [
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "cargo run -q -p xtask -- check-active-goal --mode blocking",
+  "git diff --check",
+]

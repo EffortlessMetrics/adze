@@ -19,7 +19,6 @@ use serde_json::json;
 // Helpers
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
 fn opts() -> BuildOptions {
     BuildOptions {
         out_dir: "/tmp/adze-json-convert-v5".to_string(),
@@ -28,21 +27,10 @@ fn opts() -> BuildOptions {
     }
 }
 
-#[allow(dead_code)]
 fn make_grammar(name: &str, rules: serde_json::Value) -> serde_json::Value {
     json!({ "name": name, "rules": rules })
 }
 
-#[allow(dead_code)]
-fn make_full_grammar(
-    name: &str,
-    rules: serde_json::Value,
-    extras: serde_json::Value,
-) -> serde_json::Value {
-    json!({ "name": name, "rules": rules, "extras": extras })
-}
-
-#[allow(dead_code)]
 fn minimal_grammar_json(name: &str) -> serde_json::Value {
     json!({
         "name": name,
@@ -52,7 +40,6 @@ fn minimal_grammar_json(name: &str) -> serde_json::Value {
     })
 }
 
-#[allow(dead_code)]
 fn grammar_js_to_json(grammar: &GrammarJs) -> serde_json::Value {
     serde_json::to_value(grammar).expect("GrammarJs should serialize to JSON")
 }
@@ -500,17 +487,14 @@ fn json_error_build_from_empty_json_object() {
 
 #[test]
 fn json_error_unknown_rule_type_skipped() {
-    // Unknown rule types are silently skipped during parsing, so the rule
-    // won't appear in the resulting grammar.
-    let g = from_tree_sitter_json(&json!({
+    // #1076: unknown rule types are rejected, not silently skipped.
+    let result = from_tree_sitter_json(&json!({
         "name": "bad_type",
         "rules": {
             "root": { "type": "NONEXISTENT_TYPE", "value": "x" }
         }
-    }))
-    .unwrap();
-    // The rule with an unknown type is not inserted
-    assert!(!g.rules.contains_key("root"));
+    }));
+    assert!(result.is_err());
 }
 
 // ===========================================================================

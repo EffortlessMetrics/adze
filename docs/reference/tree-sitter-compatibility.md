@@ -26,17 +26,40 @@ Use the compatibility adapter when existing tooling expects Tree-sitter-shaped
 `grammar::parse()` for typed Rust values or `grammar::parse_document()` for
 document facts.
 
-There are two supported entry shapes.
+Enable `ts-compat` for the generated-language examples below. It includes
+`pure-rust`. Use the descriptor and start identity from the same generated
+module. The constructor checks the versions, language pairing, field
+metadata and start symbols before it returns a language.
 
-Use `ts_compat::Parser` when the integration is already written in
-Tree-sitter terms:
+```rust
+let language = std::sync::Arc::new(adze::ts_compat::Language::from_generated(
+    grammar::GRAMMAR_NAME,
+    &grammar::LANGUAGE_DESCRIPTOR_V2,
+    &grammar::START_IDENTITY,
+)?);
+```
+
+Use `ts_compat::Parser` to parse source directly into a Tree-sitter-shaped
+selected tree:
 
 ```rust
 let mut parser = adze::ts_compat::Parser::new();
 parser.set_language(language.clone())?;
-let tree = parser.parse(source, None)?;
-let root = tree.root_node();
+if let Some(tree) = parser.parse(source, None) {
+    let root = tree.root_node();
+    // Traverse the selected tree from root.
+}
 ```
+
+Passing an old tree to `Parser::parse` starts a fresh parse. A returned tree
+can contain errors. Inspect `tree.has_errors()` before treating it as clean.
+
+`Language::from_ts_language` remains available for older modules that
+expose only a raw table. That table supports native lexing but lacks the
+generated start identity and field projection. For example, a repeated
+`entries` field may expose an internal list helper in a direct parse.
+The raw table can also produce placeholder names in `node_types_json()`.
+Regenerate the grammar and use `from_generated` for projected fields.
 
 Use `Tree::from_document` when the application already has the native document
 and wants a compatibility view over the same parse truth:
@@ -50,6 +73,28 @@ let root = tree.root_node();
 The second shape is the preferred product model for Adze-native tooling:
 parse once into `AdzeDocument`, then project the selected Tree-sitter-shaped
 view from that document.
+
+The view leaves out hidden rules: repetition helpers, supertypes and rules
+whose name starts with an underscore. Their children take their place, and
+their field unless they have one or are extras, as in Tree-sitter. The document keeps all of them, so
+`document.tree()` can show helper nodes such as `_object_repeat1`. Skip a node
+there when `is_visible()` is false. One difference remains: hidden tokens and
+skipped whitespace stay in the view as anonymous children. Named children are
+the same in both, so prefer `named_child` to a child's position.
+
+Keep the native document when the workflow needs diagnostics, ambiguity
+summaries, JSON projection, typed CST, or typed AST extraction. The
+Tree-sitter-shaped `Tree` is a view over one selected document tree; it is not a
+replacement owner for every Adze parse fact.
+
+Use this decision rule:
+
+| If the caller needs... | Prefer... |
+| --- | --- |
+| Typed Rust values only | `grammar::parse(source)` |
+| Diagnostics, ambiguity summaries, JSON, or multiple projections | `grammar::parse_document(source)` |
+| Tree-sitter-shaped traversal from an existing document | `Tree::from_document(language, &document)` |
+| Parse source directly for Tree-sitter-shaped traversal | `ts_compat::Parser` |
 
 ## Concept Map
 
@@ -66,10 +111,10 @@ view from that document.
 | `node-types.json` | language metadata projection, still advisory for alias-visible parity |
 | Queries | documented subset in [`query-compatibility.md`](query-compatibility.md) |
 
-Use the native APIs instead when the code needs typed Rust AST values, raw GLR
-ambiguity alternatives, user-facing diagnostics, stable JSON/CLI schemas, or
-full Tree-sitter query parity. Those are separate Adze surfaces with separate
-support-tier rows.
+Use the native APIs for typed Rust AST values, GLR ambiguity summaries,
+user-facing diagnostics, and JSON projections. Check the support tiers for
+each surface; switching APIs does not provide full query parity or make the
+JSON and CLI schemas stable.
 
 ## Selected-tree Compatibility Subset
 
@@ -77,10 +122,10 @@ The compatibility adapter exposes one selected tree. Native GLR ambiguity
 summaries stay on `AdzeDocument`; `ts_compat` does not expose raw forest data or
 multiple parse alternatives.
 
-### Supported now
+### Covered Method Families
 
-These method families are covered by current canaries and are the main
-selected-tree subset users should build against:
+Current canaries cover these method families in the Stabilizing selected-tree
+subset:
 
 | Area | Supported surface |
 | --- | --- |
@@ -96,14 +141,273 @@ selected-tree subset users should build against:
 | S-expression | named-node S-expression output using alias-visible identity |
 | Language metadata | field-name/id lookup and node-kind metadata lookup |
 
-### Stabilizing
+### Every method
 
-These surfaces are useful and covered by targeted tests, but still need broader
+`ts_compat` has the methods below, with the names of the Tree-sitter Rust
+binding. [A test](../../runtime/tests/ts_compat_method_table.rs) fails when this
+table and the source differ.
+
+| Type | Methods |
+| --- | --- |
+| `Language` | `from_generated`, `from_ts_language`, `new`, `node_kind_count`, `node_kind_for_id`, `id_for_node_kind`, `node_kind_is_named`, `node_kind_is_visible`, `node_kind_is_supertype`, `field_count`, `field_name_for_id`, `field_id_for_name`, `node_types_json` |
+| `Parser` | `new`, `set_language`, `language`, `parse` |
+| `Tree` | `from_document`, `language`, `root_node`, `root_kind`, `edit`, `error_count`, `has_errors` |
+| `Node` | `language`, `kind`, `kind_id`, `grammar_id`, `grammar_name`, `start_byte`, `end_byte`, `start_position`, `end_position`, `range`, `byte_range`, `child_count`, `named_child_count`, `descendant_count`, `child`, `named_child`, `first_child_for_byte`, `first_named_child_for_byte`, `parent`, `next_sibling`, `prev_sibling`, `next_named_sibling`, `prev_named_sibling`, `descendant_for_byte_range`, `named_descendant_for_byte_range`, `descendant_for_point_range`, `named_descendant_for_point_range`, `child_by_field_name`, `child_by_field_id`, `field_name`, `field_name_for_child`, `field_id_for_child`, `is_named`, `is_extra`, `is_error`, `is_missing`, `has_error`, `to_sexp`, `walk`, `utf8_text`, `text` |
+| `TreeCursor` | `node`, `depth`, `descendant_index`, `goto_descendant`, `goto_first_child`, `goto_last_child`, `goto_first_child_for_byte`, `goto_first_child_for_point`, `goto_next_sibling`, `goto_previous_sibling`, `goto_parent`, `field_name`, `field_id`, `reset`, `reset_to` |
+
+`from_generated`, `from_ts_language`, `Language::new`, `node_types_json`,
+`from_document`, `root_kind`, `error_count`, `has_errors`, `text`,
+`Node::field_name` and `Node::field_id_for_child` are Adze additions.
+
+These methods exist but behave differently:
+
+- `Tree::edit` only records the edit. The nodes keep their old positions, and
+  `parse` ignores the old tree and reads the whole source.
+- `is_error` is also true for a missing node. In Tree-sitter it is false.
+- `to_sexp` writes `(ERROR)` for an error leaf and `(MISSING)` for a missing
+  one, without the token's name. Tree-sitter writes `(MISSING "}")`. Both
+  parsers give the same text each time for the same input.
+
+These methods of the Tree-sitter Rust binding 0.25 do not exist here, so code
+that calls them does not compile:
+
+| Area | Missing methods |
+| --- | --- |
+| Parse states and lookahead | `parse_state`, `next_parse_state`, `next_state`, `parse_state_count`, `lookahead_iterator` |
+| Changes after an edit | `changed_ranges`, `has_changes`, `Node::edit` |
+| Partial and other input | `included_ranges`, `set_included_ranges`, `parse_with_options`, `parse_custom_encoding`, the UTF-16 functions, `root_node_with_offset` |
+| Time limits and cancellation | `set_timeout_micros`, `timeout_micros`, `set_cancellation_flag`, `cancellation_flag`, `Parser::reset` |
+| Logging and graphs | `set_logger`, `logger`, `print_dot_graph`, `print_dot_graphs`, `stop_printing_dot_graphs` |
+| Other node access | `Node::id`, `children`, `named_children`, `children_by_field_name`, `children_by_field_id`, `field_name_for_named_child`, `child_with_descendant`, `Tree::walk` |
+| Language details | `abi_version`, `metadata`, `name`, `supertypes`, `subtypes_for_supertype` |
+
+### Generated compatibility matrix
+
+[`ts_compat_upstream_differential`](../../runtime/tests/ts_compat_upstream_differential.rs)
+compares three ways to inspect the same source. It creates a view over a
+native document, parses directly with a generated language and parses again
+with an old tree. It compares the selected nodes and edges recursively,
+including parent and sibling navigation, field IDs, cursor order, flags
+and UTF-8 byte columns. The JSON cases also run the installed
+`tree-sitter-json` grammar independently on the original input.
+
+| Input or capability | Checked behavior | Difference or limit |
+| --- | --- | --- |
+| Empty object, equal entries and multiline Unicode keys | Entry order, key/value ranges, fields, punctuation, named descendants, navigation and typed values | Adze retains whitespace extras and anonymous key/value leaves. Upstream uses named string and number nodes. Each grammar has its own expected S-expression. |
+| Missing brace and invalid value | Diagnostic spans, missing/error flags and the corresponding upstream position | Adze's failed tree exposes its first diagnostic as a child. Upstream keeps more of the object. |
+| A block comment after a number | Upstream reports a named comment extra. Adze reports recovery and refuses typed extraction. | The example Adze grammar does not admit JSON comments. |
+| Arithmetic and a reduce/reduce ambiguity | Native typed precedence and the selected GLR alternative agree with the adapter. | These are Adze comparisons. The compatibility view exposes one winner. |
+| Generated node types | `Object.entries` is optional and repeated. `Entry` targets and unfielded children use the generated schema. | Metadata is advisory. Aliases can affect selected nodes without creating new node-type rows. |
+
+### Comparing independent generated parsers
+
+From the workspace root, use a C11 compiler and fetch the locked dependencies
+for the host before the first run. The downstream Cargo commands run offline.
+
+```sh
+cargo fetch --locked --target host-tuple
+cargo test --locked -p adze-tool --test native_start_identity -- --nocapture
+```
+
+The downstream crate first runs its ordinary and GLR tests.
+The `selected-trees` configuration also builds two upstream C parsers from
+independent grammar definitions. Each receives the same input bytes as Adze.
+For each Adze result, the test checks the document, its projected tree and a
+fresh direct compatibility parse. No parser consumes the other parser's tree.
+
+| Inputs | Agreement | Observed differences |
+| --- | --- | --- |
+| `x`, `y`, `x+y`, `y+x` | Both Adze declaration orders and upstream agree on the named S-expression, field labels, ranges and visible aliases `sum` and `source_file`. | Adze keeps the grammar names `letter_x` and `letter_y`. The upstream generator uses the visible names for these single-use aliases. Both distinguish the original IDs from the visible IDs. The anonymous operator is called `plus` in Adze and `+` upstream. |
+| `x+y+x`, `y+x+y` | Both parsers accept each ambiguous sum. Adze reports one ambiguity. | Adze groups the right pair in either declaration order. Upstream groups the left pair. |
+| Imported `!x` and `!xxx` | Both yield `(entry)`. | Adze exposes the immediate run of `x` as one anonymous child. Upstream hides it. |
+| `!xxxλ`, `! x`, `!` | Both signal errors. The first two faults span bytes `4..6` and `1..2`. | Upstream nests an unexpected character in the first two error nodes. At end of input Adze marks a missing child at `1..1` and upstream marks the whole input as an error. |
+
+The two query engines select the same letters with the same patterns.
+For `x+y+x`, `(sum char_x: (sum) @part)` captures the displayed child and
+selects bytes `0..1` and `4..5`. The test also checks `char_y`, reversed
+inputs and a missing letter.
+
+Both query engines can capture the named `left` and `right` operands of
+the outer sum directly. The ranges reflect the chosen grouping. For
+`x+y+x` the left operand spans `0..1` in Adze and `0..3` upstream.
+
+The sum grammar uses the Adze IR directly. Only the immediate-token grammar
+uses the JavaScript importer. These cases do not establish general support for
+importing aliases.
+
+### Ambiguous Input
+
+Another downstream crate builds ten small grammars for both parsers. It also
+lists every derivation of each input straight from the rules, and builds these
+grammars and five more from a `grammar.js`.
+
+```bash
+cargo test --locked -p adze-tool --test ambiguous_equivalence
+```
+
+On every input:
+
+- both parsers accept, and each returns one of the listed derivations;
+- Adze reports as many alternatives as there are derivations, and none when
+  there is only one;
+- the projected and the direct compatibility trees equal the document's tree;
+- operators with declared levels give the same tree in both parsers;
+- when rules have a score (`prec_dynamic`), both parsers choose a tree with the
+  highest total, and Adze names the score as the reason if only one tree has it;
+- where the trees are equal, both query engines return the same matches,
+  apart from the [listed anchor cases](query-compatibility.md#field-constraints-and-anchors)
+  and [one kind of shorter match](query-compatibility.md#how-many-matches-a-pattern-gives).
+
+A tie in a grammar written in Rust is broken differently, on purpose. Adze
+compares the trees and takes the one with the smallest structure in source
+order, so the choice depends only on the grammar and the text. Tree-sitter compares scores and then symbols. When
+those are equal it keeps the subtree that reached the shared stack first.
+
+| Input without levels | Adze | Tree-sitter |
+| --- | --- | --- |
+| `n+n+n` | `n+(n+n)` | `(n+n)+n` |
+| `n+n*n` | `n+(n*n)` | `(n+n)*n` |
+| `n*n+n` | `n*(n+n)` | `(n*n)+n` |
+| `-n-n-n` | `-(n-(n-n))` | `-((n-n)-n)` |
+| `-n-n`, `n--n` | same tree | same tree |
+| `if if x else x` and longer forms | `else` joins the nearest `if` | same tree |
+| two rules for one token | the rule with the lower symbol | same rule |
+
+The [test](../../tool/tests/fixtures/ambiguous_equivalence/src/lib.rs) records
+each difference. Other grammars can differ elsewhere. With another
+rule order, for example, Tree-sitter can give the `else` to an outer `if`.
+Declare a level when the grouping matters.
+
+#### Ties in an imported grammar
+
+A parser built from a `grammar.js` or `grammar.json` breaks ties as
+Tree-sitter does, because its authors tested against that choice. In C, for
+example, `(a)(b)` is a call and not a cast. The selection reason is
+`TreeSitterOrder`. To find that choice, Adze repeats the order in which
+Tree-sitter's parser handles its stacks, with the same limits. After error
+recovery, or if that takes too many steps, Adze's own order decides.
+
+The highest total score still wins first. Tree-sitter can lose that reading,
+because it follows at most 6 stacks and stores 8 ways down from one stack
+entry. Adze keeps it, so the trees differ there. In Go this happens in a
+parameter list with ten or more entries.
+
+In a comparison of random imported grammars without scores, the trees matched
+on 950 of 954 ambiguous inputs. With scores, 427 of 431 matched. In the other
+four, Tree-sitter's reading has a lower score.
+
+A comment counts as a child there, so it can change the choice: `n+n+n` groups
+left without levels, and `n+n/*c*/+n` groups right. Two rules over the same
+children can differ in a field or an alias only. Tree-sitter takes the one that
+sorts first by those names, and one without a name before one with it. Random
+grammars with comments, fields and aliases matched on 4,726 of 4,741 ambiguous
+inputs.
+
+A document keeps at most 1,024 alternatives, so a longer input can have more
+derivations than it lists.
+
+### Importing grammar.js
+
+[Import a Tree-sitter grammar](../how-to/import-a-tree-sitter-grammar.md) shows
+the steps. `adze_tool::pure_rust_builder::build_parser_from_grammar_js` and
+`adze-gen generate --grammar grammar.js` evaluate the file and build a parser
+from the result. Published grammars were compared with their own C parsers on
+complete source files. A file counts as equal when every node kind, field, byte
+range and anonymous token agrees.
+
+| Grammar | Generates | Equal trees | What differs |
+| --- | --- | --- | --- |
+| JSON | yes | 293 of 294 valid files | The root covers the whole file, also a line break in front of the first token. |
+| Go | yes | 116 of 119 valid files | A list of ten or more parameters keeps the reading with the higher score, which [Tree-sitter drops](#ties-in-an-imported-grammar). |
+| JavaScript | yes | 399 of 399 valid files | Nothing in this sample. |
+| Python | yes | 120 of 120 files | Nothing in this sample. |
+| PHP | yes | 109 of 109 files | Nothing in this sample. |
+| YAML | yes | 108 of 108 files | Nothing in this sample. |
+| Lua | yes | 119 of 120 files | A comment line that starts with `----=`. |
+| Java | yes | 120 of 120 files | Nothing in this sample. |
+| Rust | yes | 117 of 117 files | Nothing in this sample. |
+| C | yes | 286 of 287 valid files | Equal readings: `*((T *)(f(x)) + 5)` became a cast. |
+| TOML | yes | 119 of 119 valid files | Nothing in this sample. |
+| CSS | yes | 104 of 107 files | The start of the root, as for JSON. |
+| HTML | yes | 102 of 109 valid files | The start of the root, as for JSON. |
+| TypeScript | yes | 117 of 117 valid files | Nothing in this sample. |
+| Ruby | yes | 39 of 39 files | Nothing in this sample. |
+| C# | yes | 316 of 316 valid files | Nothing in this sample. |
+| Bash | yes | 514 of 516 valid files | One is refused. In the other, Tree-sitter ends a pipeline early. |
+| C++ | yes | 466 of 469 valid files | A template inside template arguments, `f<T, A<T, B>>(x)`, keeps the reading with the higher score. |
+
+The JavaScript, C, C++, C# and Bash rows were counted with `glr` on source
+packages of a Linux distribution.
+
+A byte order mark at the start of the text is not part of it. The root node
+starts after the mark, as in Tree-sitter, and byte positions still count it. A
+grammar written in Rust has to accept the mark itself.
+
+The generated Java, C, C++, C#, PHP, Ruby, Rust and TypeScript parsers are large. `rustc` needs over a minute for
+each.
+
+`cargo test --locked -p adze-tool --test upstream_grammar_import` repeats the
+comparison for JSON and for grammars that combine the features below. Add
+`-- --ignored` to compare Go, which downloads the published grammar.
+
+- The evaluator covers the subset of JavaScript that grammars use: constants,
+  functions, `if`, `for…of`, spread, destructuring, template strings, `RegExp`
+  and common array, string and `Object` methods. Anything else, including a
+  change to an object after its construction, is an error that names the line.
+- `require` loads other `.js` files, and `grammar(base, { ... })` extends the
+  grammar that one of them exports. A relative name starts at the requiring
+  file. Any other name is looked up in `node_modules` of each parent directory
+  and then beside the grammar's package. `import` is not supported.
+- A build script should watch every file that the grammar reads. The function
+  `adze_tool::grammar_js::evaluate_grammar_js_file` returns the list.
+- Precedence follows Tree-sitter, including named levels, `precedences` lists
+  and levels below the production. A conflict that remains is kept for the
+  GLR driver even if `conflicts` does not list it. Tree-sitter reports it.
+- Enable the `glr` feature for a grammar with remaining conflicts.
+- A C scanner beside the grammar file or in its `src` is called. A Cargo build
+  script that uses the `build_parsers` feature also compiles and links it. After
+  `adze-gen generate`, compile and link the scanner yourself. JavaScript and Python
+  need theirs. External scanners remain
+  [Experimental](https://github.com/EffortlessMetrics/adze-swarm/issues/931).
+- `token.immediate` allows no whitespace and no line continuation in front.
+  In a grammar with a `word` token, Tree-sitter ignores it for keywords and for a
+  pattern that matches exactly what `word` matches. Adze does not. Where
+  whitespace stands before such a token, it reports an error, or reads a keyword
+  as a `word` if the grammar allows one there. `reserved` word sets are ignored.
+- Of two tokens that match the same text, the one with the higher precedence
+  wins, then a string, then an immediate token, then the token that the grammar
+  uses first. Whitespace yields to tokens, except those below precedence zero.
+  At `prec(-1)` the longer of a token and whitespace wins, as in Tree-sitter.
+  Below that, adze skips the whitespace first even if the token is longer.
+  A token that wins against the `word` token also wins against keywords.
+- A token below precedence zero may begin with whitespace, such as the text of a
+  string. If a token of higher precedence follows that whitespace, it wins and
+  its node includes the whitespace, as in Tree-sitter.
+- A rule in `extras` may consist of several tokens. Its node has the children and
+  fields that Tree-sitter gives it. The GLR driver reads such a comment as one
+  token and builds its node afterwards. In Tree-sitter such a comment can begin
+  between two tokens of another one even if the next token may be empty. In
+  adze the outer comment ends there.
+- A named token that can match nothing has a node also when it is empty.
+- The external scanner is not called again after text that a pattern in `extras`
+  matched, such as whitespace. It is called again after a named comment.
+- `build_parser_from_grammar_json` builds the same parser from the
+  `grammar.json` that `tree-sitter generate` writes.
+- A newline written as the string `'\n'` ends at the first line break. The
+  pattern `/\n/` also takes the empty lines after it when `extras` contains
+  `/\s/` and the token is not immediate, as in Tree-sitter.
+- Rules that nothing refers to are left out, as in Tree-sitter.
+- Large grammars build much faster when Cargo optimizes the build script:
+  set `opt-level = 2` under `[profile.dev.build-override]`.
+
+### Where Broader Coverage Is Needed
+
+These surfaces have targeted tests, but still need broader
 fixture and imported-grammar proof before promotion:
 
 - alias-visible identity across all generated parser paths;
 - selected-tree error and missing-node projection for recovered generated input;
-- node-types metadata generated from the same language schema;
+- node-types metadata for additional generated and imported grammars;
 - GLR selected-tree determinism for a broader conflict matrix;
 - parity against imported grammar fixtures beyond the current smoke/canary set.
 
@@ -139,6 +443,7 @@ Representative selected-tree proof is tracked in
 [`SUPPORT_TIERS.md`](../status/SUPPORT_TIERS.md). The main local canaries are:
 
 ```bash
+bash scripts/check-selected-trees.sh
 cargo test -p adze --features "pure-rust,glr,ts-compat" --test ts_compat_selected_tree -- --nocapture
 cargo test -p adze --features "pure-rust,ts-compat" --test ts_compat_tree_children -- --nocapture
 cargo test -p adze --features "pure-rust,ts-compat" --test ts_compat_tree_cursor -- --nocapture
@@ -250,6 +555,13 @@ node-types alias behavior without updating that contract and its canaries.
 `node-types.json` projection generated from the language grammar metadata. The
 current projection covers generated node kinds and field metadata, but it is not
 full Tree-sitter parity.
+
+`Language::from_generated` takes field cardinality, child and subtype facts
+from the same descriptor as the document parser. Target names come from
+the generated language's symbol table. For example, an anonymous terminal
+called `minus` that matches `-` appears as `minus` in this view. The build-time
+file can instead use the literal `-` because the generator has the original
+token patterns. The raw ABI alone cannot recover that spelling.
 
 Alias-visible node-types remain intentionally future work. Current alias
 metadata can be preserved at the table/native identity layers while

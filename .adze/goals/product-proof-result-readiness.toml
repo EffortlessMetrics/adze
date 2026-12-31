@@ -1,0 +1,66 @@
+id = "product-proof-result-readiness"
+title = "Product Proof Result Readiness"
+status = "complete"
+owner = "droid-factory"
+created = "2026-05-21"
+archived = "2026-05-21"
+
+objective = """
+Prepare the Stable product proof lane for a future deliberate branch-protection
+promotion by making Product Proof emit an always-present result context while
+keeping expensive Stable canaries path/manual/schedule gated.
+"""
+
+end_state = [
+  "adze-swarm remains the operating repo for non-release development and proof work.",
+  "public adze remains release/public-intake/publish surface unless explicitly promoted or release-authorized.",
+  "release/publish/signing/Cargo-token work remains blocked on issue #325 until explicitly authorized.",
+  "Product Proof emits a cheap always-present result check that can be required later without missing-check hazards.",
+  "Stable product canaries still run only for relevant Stable-claim surfaces, manual dispatch, or schedule.",
+  "branch protection remains unchanged until a later explicit policy PR promotes Product Proof.",
+  "support-tier wording changes only after proof commands exist.",
+]
+
+[[work_item]]
+id = "product-proof-result-source-of-truth"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0010-product-proof-result-readiness.md"
+spec = "ADZE-SPEC-0011"
+plan = "plans/product-proof-result-readiness/implementation-plan.md"
+prs = [382]
+commands = [
+  "cargo run -q -p xtask -- check-active-goal --mode blocking",
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "git diff --check",
+]
+
+[[work_item]]
+id = "product-proof-result-workflow"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0010-product-proof-result-readiness.md"
+spec = "ADZE-SPEC-0011"
+plan = "plans/product-proof-result-readiness/implementation-plan.md"
+blocked_by = ["product-proof-result-source-of-truth"]
+prs = [383]
+commands = [
+  "cargo test -p adze-cli product_proof_workflow_routes_stable_claim_surfaces -- --exact --nocapture",
+  "just ci-product-stable",
+  "cargo run -q -p xtask -- check-active-goal --mode blocking",
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "git diff --check",
+]
+
+[[work_item]]
+id = "product-proof-result-policy-receipt"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0010-product-proof-result-readiness.md"
+spec = "ADZE-SPEC-0011"
+plan = "plans/product-proof-result-readiness/implementation-plan.md"
+blocked_by = ["product-proof-result-workflow"]
+prs = [384]
+commands = [
+  "cargo test -p adze-cli product_proof_workflow_routes_stable_claim_surfaces -- --exact --nocapture",
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "cargo run -q -p xtask -- check-active-goal --mode blocking",
+  "git diff --check",
+]

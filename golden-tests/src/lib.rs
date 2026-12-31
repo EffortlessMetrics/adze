@@ -54,6 +54,7 @@ mod tests {
         match language {
             "python" => parse_python(source),
             "javascript" => parse_javascript(source),
+            "go" => parse_go(source),
             _ => anyhow::bail!("Unsupported language: {}", language),
         }
     }
@@ -61,29 +62,9 @@ mod tests {
     /// Parse Python source code and return S-expression
     #[cfg(feature = "python-grammar")]
     fn parse_python(source: &str) -> Result<String> {
-        use adze::pure_parser::Parser;
-
-        adze_python::register_scanner();
-        let mut parser = Parser::new();
-        parser
-            .set_language(adze_python::get_language())
-            .map_err(|e| anyhow::anyhow!(e))?;
-        let result = parser.parse_string(source);
-        if let Some(root) = result.root {
-            Ok(tree_to_sexp(&root, source))
-        } else {
-            let err = result
-                .errors
-                .get(0)
-                .map(|e| {
-                    format!(
-                        "pos {} expected {:?} found {}",
-                        e.position, e.expected, e.found
-                    )
-                })
-                .unwrap_or_else(|| "unknown error".to_string());
-            anyhow::bail!("parse failed: {}", err)
-        }
+        let root =
+            adze_python::parse(source).map_err(|error| anyhow::anyhow!("parse failed: {error}"))?;
+        Ok(tree_to_sexp(&root, source))
     }
 
     #[cfg(not(feature = "python-grammar"))]
@@ -106,7 +87,7 @@ mod tests {
         } else {
             let err = result
                 .errors
-                .get(0)
+                .first()
                 .map(|e| {
                     format!(
                         "pos {} expected {:?} found {}",
@@ -123,12 +104,42 @@ mod tests {
         anyhow::bail!("JavaScript grammar feature not enabled")
     }
 
-    #[cfg(any(feature = "python-grammar", feature = "javascript-grammar"))]
+    #[cfg(feature = "go-grammar")]
+    fn parse_go(source: &str) -> Result<String> {
+        let root =
+            adze_go::parse(source).map_err(|error| anyhow::anyhow!("parse failed: {error}"))?;
+        Ok(project(&root, source, true))
+    }
+
+    #[cfg(not(feature = "go-grammar"))]
+    fn parse_go(_source: &str) -> Result<String> {
+        anyhow::bail!("Go grammar feature not enabled")
+    }
+
+    // Syntax projection excludes only anonymous lexical whitespace extras.
+    // Native nodes, diagnostic facts and all other syntax remain untouched.
+    #[cfg(any(
+        feature = "python-grammar",
+        feature = "javascript-grammar",
+        feature = "go-grammar"
+    ))]
     fn tree_to_sexp(node: &adze::pure_parser::ParsedNode, source: &str) -> String {
+        project(node, source, false)
+    }
+
+    /// Print a tree. An unnamed helper rule prints as its text, which hides the
+    /// nodes in it. With `open_helpers` those nodes are printed in its place.
+    #[cfg(any(
+        feature = "python-grammar",
+        feature = "javascript-grammar",
+        feature = "go-grammar"
+    ))]
+    fn project(node: &adze::pure_parser::ParsedNode, source: &str, open_helpers: bool) -> String {
         fn node_to_sexp(
             node: &adze::pure_parser::ParsedNode,
             source: &str,
             indent: usize,
+            open_helpers: bool,
         ) -> String {
             let mut result = String::new();
             let spaces = " ".repeat(indent);
@@ -143,12 +154,31 @@ mod tests {
                     result.push('\n');
                     for i in 0..node.child_count() {
                         if let Some(child) = node.child(i) {
-                            result.push_str(&node_to_sexp(&child, source, indent + 2));
+                            let text = child.utf8_text(source.as_bytes()).ok();
+                            let lexical_whitespace = child.is_extra()
+                                && !child.is_named()
+                                && child.child_count() == 0
+                                && !child.is_error()
+                                && !child.is_missing()
+                                && text.is_some_and(|text| {
+                                    !text.is_empty() && text.chars().all(char::is_whitespace)
+                                });
+                            if lexical_whitespace {
+                                continue;
+                            }
+                            result.push_str(&node_to_sexp(child, source, indent + 2, open_helpers));
                             result.push('\n');
                         }
                     }
                     result.push_str(&format!("{})", spaces));
                 }
+            } else if open_helpers && node.child_count() > 0 {
+                let children: Vec<String> = node
+                    .children()
+                    .iter()
+                    .map(|child| node_to_sexp(child, source, indent, open_helpers))
+                    .collect();
+                result.push_str(&children.join("\n"));
             } else {
                 let text = node.utf8_text(source.as_bytes()).unwrap_or("");
                 result.push_str(&format!("{}\"{}\"", spaces, escape_string(text)));
@@ -157,10 +187,14 @@ mod tests {
             result
         }
 
-        node_to_sexp(node, source, 0)
+        node_to_sexp(node, source, 0, open_helpers)
     }
 
-    #[cfg(any(feature = "python-grammar", feature = "javascript-grammar"))]
+    #[cfg(any(
+        feature = "python-grammar",
+        feature = "javascript-grammar",
+        feature = "go-grammar"
+    ))]
     fn escape_string(s: &str) -> String {
         s.chars()
             .flat_map(|c| match c {
@@ -180,6 +214,35 @@ mod tests {
         let mut hasher = Sha256::new();
         hasher.update(content.as_bytes());
         format!("{:x}", hasher.finalize())
+    }
+
+    // Old scripts may export UPDATE_GOLDEN=0. Presence alone must never
+    // authorize a write, including in the JSON check.
+    fn update_requested(value: Option<&str>) -> bool {
+        value == Some("1")
+    }
+
+    #[test]
+    fn reference_update_requires_explicit_one() {
+        assert!(update_requested(Some("1")));
+        for value in [None, Some(""), Some("0"), Some("true"), Some("1 ")] {
+            assert!(!update_requested(value), "unexpected update for {value:?}");
+        }
+    }
+
+    // An old diagnostic file can be linked to a reference. Write a fresh
+    // sibling and replace the directory entry instead of truncating its target.
+    fn replace_output(path: &std::path::Path, content: &str) -> Result<()> {
+        use std::io::Write;
+
+        let parent = path.parent().context("Output needs a parent directory")?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)
+            .with_context(|| format!("Cannot create a temporary file in {}", parent.display()))?;
+        file.write_all(content.as_bytes())
+            .with_context(|| format!("Cannot write output for {}", path.display()))?;
+        file.persist(path)
+            .with_context(|| format!("Cannot replace {}", path.display()))?;
+        Ok(())
     }
 
     /// Run a golden test.
@@ -210,18 +273,15 @@ mod tests {
                 if strict_parse {
                     anyhow::bail!("Parse failed for {}: {}", test.fixture_name, e);
                 }
-                eprintln!("Skipping {}: {}", test.fixture_name, e);
+                eprintln!("GOLDEN SKIP [parse-failed] {}: {}", test.fixture_name, e);
                 return Ok(());
             }
         };
 
-        // Check if we're in "update" mode
-        if std::env::var("UPDATE_GOLDEN").is_ok() {
-            // Update mode: generate new reference files
+        if update_requested(std::env::var("UPDATE_GOLDEN").ok().as_deref()) {
             println!("Updating golden reference for {}", test.fixture_name);
 
-            // Note: In real implementation, we'd run tree-sitter here
-            // For now, we just save what adze produces
+            // ADZE-SPEC-0018 requires the native projection, without upstream positions.
             let sexp_path = test.expected_sexp_path();
             let hash_path = test.expected_hash_path();
 
@@ -230,69 +290,110 @@ mod tests {
                 fs::create_dir_all(dir)?;
             }
 
-            fs::write(&sexp_path, &sexp)?;
+            replace_output(&sexp_path, &sexp)?;
 
             let hash = compute_hash(&sexp);
-            fs::write(&hash_path, &hash)?;
+            replace_output(&hash_path, &hash)?;
 
             return Ok(());
         }
 
-        // Normal mode: compare against reference
-        if test.expected_hash_path().exists() {
-            // Hash-based comparison (more efficient)
-            let expected_hash = fs::read_to_string(test.expected_hash_path())
-                .with_context(|| "Failed to read expected hash")?
-                .trim()
-                .to_string();
-
-            let actual_hash = compute_hash(&sexp);
-
-            if actual_hash != expected_hash {
-                // On hash mismatch, show more detailed error
-                if test.expected_sexp_path().exists() {
-                    let _expected_sexp = fs::read_to_string(test.expected_sexp_path())
-                        .with_context(|| "Failed to read expected S-expression")?;
-
-                    // Save actual output for debugging
-                    let debug_path = test.expected_sexp_path().with_extension("actual.sexp");
-                    fs::write(&debug_path, &sexp)?;
-
-                    anyhow::bail!(
-                        "Parse tree mismatch for {}:\n\
-                         Expected hash: {}\n\
-                         Actual hash:   {}\n\
-                         \n\
-                         Expected S-expression saved to: {}\n\
-                         Actual S-expression saved to: {}\n\
-                         \n\
-                         To update golden files, run with UPDATE_GOLDEN=1",
-                        test.fixture_name,
-                        expected_hash,
-                        actual_hash,
-                        test.expected_sexp_path().display(),
-                        debug_path.display()
-                    );
-                }
-
-                anyhow::bail!(
-                    "Parse tree hash mismatch for {}:\n\
-                     Expected: {}\n\
-                     Actual:   {}",
-                    test.fixture_name,
-                    expected_hash,
-                    actual_hash
-                );
-            }
-        } else {
-            // No reference file exists
-            anyhow::bail!(
-                "No golden reference found for {}. \
-                 Run ./generate_references.sh to create reference files.",
+        let hash_path = test.expected_hash_path();
+        let expected_hash = fs::read_to_string(&hash_path).with_context(|| {
+            format!(
+                "GOLDEN FAIL [missing-expected] Cannot read {} for {}. \
+                 See golden-tests/README.md to review and update one Adze fixture.",
+                hash_path.display(),
                 test.fixture_name
+            )
+        })?;
+        compare_saved_projection(
+            test.fixture_name,
+            &test.expected_sexp_path(),
+            expected_hash.trim(),
+            &sexp,
+        )
+    }
+
+    fn compare_saved_projection(
+        fixture: &str,
+        expected_path: &std::path::Path,
+        expected_hash: &str,
+        sexp: &str,
+    ) -> Result<()> {
+        let expected = fs::read_to_string(expected_path).with_context(|| {
+            format!(
+                "GOLDEN FAIL [missing-expected] Cannot read {} for {fixture}. \
+                 See golden-tests/README.md to review and update one Adze fixture.",
+                expected_path.display()
+            )
+        })?;
+        let actual_hash = compute_hash(sexp);
+        if actual_hash != expected_hash {
+            let debug_path = expected_path.with_extension("actual.sexp");
+            replace_output(&debug_path, sexp)?;
+            anyhow::bail!(
+                "Parse tree mismatch for {fixture}:\n\
+                 Expected hash: {expected_hash}\n\
+                 Actual hash:   {actual_hash}\n\
+                 Expected S-expression: {}\n\
+                 Actual S-expression saved to: {}\n\
+                 Review the difference before updating. See golden-tests/README.md.",
+                expected_path.display(),
+                debug_path.display()
             );
         }
+        // A matching digest would otherwise hide a stale or truncated tree.
+        anyhow::ensure!(
+            expected == sexp,
+            "Saved S-expression {} disagrees with the matching digest for {fixture}. \
+             Check the saved pair before updating. See golden-tests/README.md.",
+            expected_path.display()
+        );
+        Ok(())
+    }
 
+    #[test]
+    fn comparison_requires_the_saved_tree_and_its_digest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("example.sexp");
+        let actual = "(Program)";
+        let hash = compute_hash(actual);
+        let compare = |digest: &str| compare_saved_projection("example.js", &path, digest, actual);
+
+        let missing = compare(&hash).unwrap_err();
+        assert!(missing.to_string().contains("[missing-expected]"));
+        fs::write(&path, "(Program)\n")?;
+        let stale = compare(&hash).unwrap_err();
+        assert!(stale.to_string().contains("matching digest"));
+        assert_eq!(fs::read_to_string(&path)?, "(Program)\n");
+
+        fs::write(&path, actual)?;
+        compare(&hash)?;
+        let debug = path.with_extension("actual.sexp");
+        assert!(!debug.exists());
+        let mismatch = compare("old").unwrap_err();
+        assert!(mismatch.to_string().contains("Parse tree mismatch"));
+        assert_eq!(fs::read_to_string(debug)?, actual);
+        assert_eq!(fs::read_to_string(path)?, actual);
+        Ok(())
+    }
+
+    #[test]
+    fn mismatch_artifact_does_not_truncate_a_linked_reference() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("example.sexp");
+        let debug = path.with_extension("actual.sexp");
+        let expected = "(Program)";
+        let actual = "(Program \";\")";
+        fs::write(&path, expected)?;
+        fs::hard_link(&path, &debug)?;
+
+        let error = compare_saved_projection("example.js", &path, &compute_hash(expected), actual)
+            .unwrap_err();
+        assert!(error.to_string().contains("Parse tree mismatch"));
+        assert_eq!(fs::read_to_string(&path)?, expected);
+        assert_eq!(fs::read_to_string(&debug)?, actual);
         Ok(())
     }
 
@@ -301,7 +402,7 @@ mod tests {
     #[test]
     #[cfg(feature = "python-grammar")]
     fn python_simple_golden() -> Result<()> {
-        run_golden_test(GoldenTest {
+        run_golden_test_strict(GoldenTest {
             language: "python",
             fixture_name: "simple_program.py",
         })
@@ -310,7 +411,7 @@ mod tests {
     #[test]
     #[cfg(feature = "python-grammar")]
     fn python_empty_golden() -> Result<()> {
-        run_golden_test(GoldenTest {
+        run_golden_test_strict(GoldenTest {
             language: "python",
             fixture_name: "empty.py",
         })
@@ -319,16 +420,65 @@ mod tests {
     #[test]
     #[cfg(feature = "python-grammar")]
     fn python_unicode_golden() -> Result<()> {
-        run_golden_test(GoldenTest {
+        run_golden_test_strict(GoldenTest {
             language: "python",
             fixture_name: "unicode_identifiers.py",
         })
     }
 
+    /// Validate token boundaries separately from the range-free projection.
+    #[test]
+    #[cfg(feature = "python-grammar")]
+    fn python_unicode_native_ranges() {
+        let source = include_str!("../python/fixtures/unicode_identifiers.py");
+        let root = adze_python::parse(source).expect("five complete Python assignments");
+        assert_eq!(root.kind(), "Module");
+        assert_eq!(root.start_byte()..root.end_byte(), 0..92);
+        assert_eq!(root.utf8_text(source.as_bytes()), Ok(source));
+
+        let mut pending = vec![&root];
+        let mut assignments = Vec::new();
+        let mut tokens = Vec::new();
+        while let Some(node) = pending.pop() {
+            assert!(!node.is_error() && !node.is_missing());
+            let bytes = node.start_byte()..node.end_byte();
+            match node.kind() {
+                "Assignment" => assignments.push(bytes),
+                "Identifier" | "StringLiteral" | "NumberLiteral" | "Constant_True" | "+" => {
+                    tokens.push((
+                        node.kind(),
+                        bytes,
+                        node.utf8_text(source.as_bytes()).unwrap(),
+                    ));
+                }
+                _ => {}
+            }
+            pending.extend(node.children().iter().rev());
+        }
+        assert_eq!(assignments, [0..15, 16..29, 30..44, 45..63, 64..91]);
+        assert_eq!(
+            tokens,
+            [
+                ("Identifier", 0..5, "café"),
+                ("StringLiteral", 8..15, "\"hello\""),
+                ("Identifier", 16..22, "naïve"),
+                ("Constant_True", 25..29, "True"),
+                ("Identifier", 30..39, "日本語"),
+                ("NumberLiteral", 42..44, "42"),
+                ("Identifier", 45..54, "emoji_var"),
+                ("StringLiteral", 57..63, "\"🎉\""),
+                ("Identifier", 64..72, "résumé"),
+                ("Identifier", 75..80, "café"),
+                ("+", 81..82, "+"),
+                ("StringLiteral", 83..91, "\" world\""),
+            ]
+        );
+    }
+
     #[test]
     #[cfg(feature = "python-grammar")]
     fn python_deeply_nested_golden() -> Result<()> {
-        run_golden_test(GoldenTest {
+        run_golden_test_strict(GoldenTest {
             language: "python",
             fixture_name: "deeply_nested.py",
         })
@@ -336,85 +486,305 @@ mod tests {
 
     #[test]
     #[cfg(feature = "python-grammar")]
-    fn python_long_expression_golden() -> Result<()> {
-        run_golden_test(GoldenTest {
-            language: "python",
-            fixture_name: "long_expression.py",
-        })
+    fn python_nested_list_native_ranges() {
+        // The saved projection quotes the anonymous list contents. Visit
+        // the unflattened nodes as well to verify the inner operator.
+        let source = include_str!("../python/fixtures/deeply_nested.py");
+        let root = adze_python::parse(source).expect("nested list expression");
+        assert_eq!(root.kind(), "Module");
+        assert_eq!(root.start_byte()..root.end_byte(), 0..401);
+        let mut pending = vec![&root];
+        let mut selected = Vec::new();
+        while let Some(node) = pending.pop() {
+            assert!(!node.is_error() && !node.is_missing());
+            if matches!(
+                node.kind(),
+                "Assignment" | "ListDisplay" | "BinaryExpression" | "+" | "ReturnStatement"
+            ) {
+                selected.push((node.kind(), node.start_byte()..node.end_byte()));
+            }
+            pending.extend(node.children().iter().rev());
+        }
+        assert_eq!(
+            selected,
+            [
+                ("Assignment", 332..351),
+                ("ListDisplay", 336..351),
+                ("ListDisplay", 337..350),
+                ("ListDisplay", 338..349),
+                ("ListDisplay", 339..348),
+                ("ListDisplay", 340..347),
+                ("BinaryExpression", 341..346),
+                ("+", 343..344),
+                ("ReturnStatement", 392..400),
+            ]
+        );
     }
 
     #[test]
     #[cfg(feature = "python-grammar")]
-    fn python_syntax_error_golden() -> Result<()> {
-        run_golden_test(GoldenTest {
-            language: "python",
-            fixture_name: "syntax_error.py",
-        })
+    fn python_syntax_error_golden() {
+        use adze::errors::{ParseError, ParseErrorReason};
+
+        // `y = 2` reads as a parameter, so the missing parenthesis shows at
+        // the end of the file.
+        let source = include_str!("../python/fixtures/syntax_error.py");
+        let failure = adze_python::parse(source).expect_err("unfinished function header");
+        let error = failure.downcast_ref::<ParseError>().unwrap();
+        assert_eq!(error.byte_span(), source.len()..source.len());
+        assert!(matches!(error.reason, ParseErrorReason::UnexpectedEof));
+        for expected in [")", ","] {
+            assert!(error.expected.iter().any(|name| name == expected));
+        }
     }
 
     // ===== JavaScript golden tests =====
 
     #[test]
     #[cfg(feature = "javascript-grammar")]
-    fn javascript_simple_golden() -> Result<()> {
-        run_golden_test(GoldenTest {
-            language: "javascript",
-            fixture_name: "simple_program.js",
-        })
-    }
-
-    #[test]
-    #[cfg(feature = "javascript-grammar")]
     fn javascript_canary_expression_golden() -> Result<()> {
+        let mut parser = adze::pure_parser::Parser::new();
+        parser
+            .set_language(adze_javascript::grammar::language())
+            .unwrap();
+        let parsed = parser.parse_string(";\n");
+        assert!(parsed.errors.is_empty());
+        let root = parsed.root.unwrap();
+        let mut pending = vec![&root];
+        let (mut punctuation, mut whitespace) = (Vec::new(), Vec::new());
+        while let Some(node) = pending.pop() {
+            if node.kind() == ";" {
+                punctuation.push(node.start_byte()..node.end_byte());
+            }
+            if node.is_extra() && node.utf8_text(b";\n") == Ok("\n") {
+                assert!(!node.is_named(), "declared whitespace leaf is anonymous");
+                assert!(!node.is_error() && !node.is_missing());
+                whitespace.push(node.start_byte()..node.end_byte());
+            }
+            pending.extend(node.children());
+        }
+        assert_eq!(punctuation, vec![0..1]);
+        assert_eq!(whitespace, vec![1..2]);
         run_golden_test_strict(GoldenTest {
             language: "javascript",
             fixture_name: "canary_expression.js",
         })
     }
 
+    /// Shape/range witness beyond the S-expression hash: `tree_to_sexp`
+    /// emits neither byte/point ranges nor field names, so a range drift
+    /// would pass the hash unchanged. Literal expectations below are
+    /// written from the fixture `";\n"`, not derived from parser output.
+    /// Field parity is a non-claim: `ParsedNode` exposes no
+    /// `field_name_for_child`, so no field label is compared here.
     #[test]
     #[cfg(feature = "javascript-grammar")]
-    fn javascript_empty_golden() -> Result<()> {
-        run_golden_test(GoldenTest {
-            language: "javascript",
-            fixture_name: "empty.js",
+    fn javascript_canary_shape_and_ranges_witness() {
+        let mut parser = adze::pure_parser::Parser::new();
+        parser
+            .set_language(adze_javascript::grammar::language())
+            .unwrap();
+        let source = include_str!("../javascript/fixtures/canary_expression.js");
+        assert_eq!(source, ";\n");
+        let parsed = parser.parse_string(source);
+        assert!(parsed.errors.is_empty());
+        let root = parsed.root.unwrap();
+
+        // Preorder plus child counts pins parentage. The extra belongs to the
+        // root, beside the statements and outside the range of each of them.
+        type NodeFact<'a> = (
+            &'a str,
+            usize,
+            bool,
+            bool,
+            std::ops::Range<usize>,
+            (u32, u32),
+            (u32, u32),
+        );
+        fn walk<'a>(node: &'a adze::pure_parser::ParsedNode, out: &mut Vec<NodeFact<'a>>) {
+            assert!(!node.is_error() && !node.is_missing());
+            out.push((
+                node.kind(),
+                node.child_count(),
+                node.is_named(),
+                node.is_extra(),
+                node.start_byte()..node.end_byte(),
+                (node.start_point().row, node.start_point().column),
+                (node.end_point().row, node.end_point().column),
+            ));
+            for child in node.children() {
+                walk(child, out);
+            }
+        }
+        let mut flat = Vec::new();
+        walk(&root, &mut flat);
+        assert_eq!(
+            flat,
+            [
+                ("Program", 2, true, false, 0..2, (0, 0), (1, 0)),
+                (
+                    "Program_body_vec_contents",
+                    1,
+                    true,
+                    false,
+                    0..1,
+                    (0, 0),
+                    (0, 1)
+                ),
+                ("Statement", 1, true, false, 0..1, (0, 0), (0, 1)),
+                ("Statement_Empty", 1, true, false, 0..1, (0, 0), (0, 1)),
+                ("EmptyStatement", 1, true, false, 0..1, (0, 0), (0, 1)),
+                (";", 0, false, false, 0..1, (0, 0), (0, 1)),
+                ("_/\\s/", 0, false, true, 1..2, (0, 1), (1, 0)),
+            ]
+        );
+        assert_eq!(root.children()[0].utf8_text(source.as_bytes()), Ok(";"));
+        assert_eq!(root.children()[1].utf8_text(source.as_bytes()), Ok("\n"));
+    }
+
+    // ===== Go golden tests =====
+
+    #[test]
+    #[cfg(feature = "go-grammar")]
+    fn go_canary_declaration_golden() -> Result<()> {
+        // Independent native facts for the exact fixture bytes: the bundled
+        // Go grammar (grammars/go STATUS previously listed this shape as a
+        // blocker) must parse `package main` + one var declaration cleanly.
+        let source = "package main\nvar answer int\n";
+        let root = adze_go::parse(source).expect("go canary must parse without errors");
+        assert_eq!(root.kind(), "SourceFile");
+        assert_eq!(root.start_byte(), 0);
+        assert_eq!(root.end_byte(), source.len());
+        let kinds: Vec<&str> = {
+            let mut pending = vec![&root];
+            let mut out = Vec::new();
+            while let Some(node) = pending.pop() {
+                out.push(node.kind());
+                pending.extend(node.children());
+            }
+            out
+        };
+        assert!(
+            kinds.contains(&"PackageClause"),
+            "expected PackageClause in {kinds:?}"
+        );
+        assert!(
+            kinds.contains(&"VarDeclaration"),
+            "expected VarDeclaration in {kinds:?}"
+        );
+        run_golden_test_strict(GoldenTest {
+            language: "go",
+            fixture_name: "canary_declaration.go",
         })
     }
 
-    #[test]
-    #[cfg(feature = "javascript-grammar")]
-    fn javascript_unicode_golden() -> Result<()> {
-        run_golden_test(GoldenTest {
-            language: "javascript",
-            fixture_name: "unicode_strings.js",
-        })
+    #[cfg(any(
+        feature = "python-grammar",
+        feature = "javascript-grammar",
+        feature = "go-grammar"
+    ))]
+    fn projected_child(source: &str, child: adze::pure_parser::ParsedNode) -> String {
+        let root =
+            adze::pure_parser::ParsedNodeBuilder::new(5, vec![child], 0, source.len()).build();
+        tree_to_sexp(&root, source)
     }
 
     #[test]
-    #[cfg(feature = "javascript-grammar")]
-    fn javascript_deeply_nested_golden() -> Result<()> {
-        run_golden_test(GoldenTest {
-            language: "javascript",
-            fixture_name: "deeply_nested.js",
-        })
+    #[cfg(any(
+        feature = "python-grammar",
+        feature = "javascript-grammar",
+        feature = "go-grammar"
+    ))]
+    fn test_syntax_projection_omits_only_declared_anonymous_whitespace_extra_leaf() {
+        use adze::pure_parser::ParsedNodeBuilder as Node;
+        let whitespace = Node::new(6, vec![], 1, 2)
+            .is_extra(true)
+            .is_named(false)
+            .build();
+        let punctuation = Node::new(4, vec![], 0, 1).is_named(false).build();
+        let root = Node::new(5, vec![punctuation, whitespace], 0, 2).build();
+        assert_eq!(tree_to_sexp(&root, ";\n"), "(Expression\n  \";\"\n)");
+        assert_eq!(root.children().len(), 2);
+        assert!(root.children()[1].is_extra());
+        assert_eq!(
+            root.children()[1].start_byte()..root.children()[1].end_byte(),
+            1..2
+        );
     }
 
     #[test]
-    #[cfg(feature = "javascript-grammar")]
-    fn javascript_long_expression_golden() -> Result<()> {
-        run_golden_test(GoldenTest {
-            language: "javascript",
-            fixture_name: "long_expression.js",
-        })
+    #[cfg(any(
+        feature = "python-grammar",
+        feature = "javascript-grammar",
+        feature = "go-grammar"
+    ))]
+    fn test_syntax_projection_retains_semantic_whitespace_named_extras_and_comments() {
+        use adze::pure_parser::ParsedNodeBuilder as Node;
+        assert_eq!(
+            projected_child("\n", Node::new(6, vec![], 0, 1).is_named(false).build()),
+            "(Expression\n  \"\\n\"\n)"
+        );
+        // Named extras remain visible even when their entire lexeme is whitespace.
+        assert_eq!(
+            projected_child("\n", Node::new(7, vec![], 0, 1).is_extra(true).build()),
+            "(Expression\n  (Whitespace \"\\n\")\n)"
+        );
+        // The synthetic named-extra kind is irrelevant to policy: comment text
+        // and its named identity are both preserved literally.
+        assert_eq!(
+            projected_child("# note", Node::new(7, vec![], 0, 6).is_extra(true).build()),
+            "(Expression\n  (Whitespace \"# note\")\n)"
+        );
+        assert_eq!(
+            projected_child(
+                "x",
+                Node::new(6, vec![], 0, 1)
+                    .is_extra(true)
+                    .is_named(false)
+                    .build()
+            ),
+            "(Expression\n  \"x\"\n)"
+        );
     }
 
     #[test]
-    #[cfg(feature = "javascript-grammar")]
-    fn javascript_syntax_error_golden() -> Result<()> {
-        run_golden_test(GoldenTest {
-            language: "javascript",
-            fixture_name: "syntax_error.js",
-        })
+    #[cfg(any(
+        feature = "python-grammar",
+        feature = "javascript-grammar",
+        feature = "go-grammar"
+    ))]
+    fn test_syntax_projection_retains_errors_missing_empty_and_structural_extras() {
+        use adze::pure_parser::ParsedNodeBuilder as Node;
+        for child in [
+            Node::new(6, vec![], 0, 1)
+                .is_extra(true)
+                .is_error(true)
+                .is_named(false)
+                .build(),
+            Node::new(6, vec![], 0, 1)
+                .is_extra(true)
+                .is_missing(true)
+                .is_named(false)
+                .build(),
+        ] {
+            assert_eq!(projected_child("\n", child), "(Expression\n  \"\\n\"\n)");
+        }
+        assert_eq!(
+            projected_child(
+                "",
+                Node::new(6, vec![], 0, 0)
+                    .is_extra(true)
+                    .is_named(false)
+                    .build()
+            ),
+            "(Expression\n  \"\"\n)"
+        );
+        let semantic = Node::new(6, vec![], 0, 1).is_named(false).build();
+        let structural = Node::new(6, vec![semantic], 0, 1).is_extra(true).build();
+        assert_eq!(
+            projected_child("\n", structural),
+            "(Expression\n  (Whitespace__whitespace\n    \"\\n\"\n  )\n)"
+        );
     }
 
     // ===== Infrastructure tests =====
@@ -554,16 +924,84 @@ mod tests {
 
     #[test]
     fn javascript_fixture_count() {
+        // #818 removed the stale tree-sitter-format JS fixtures on purpose;
+        // only the canary fixture remains until refreshed goldens exist.
         let fixtures_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("javascript/fixtures");
-        let count = fs::read_dir(&fixtures_dir)
+        let names: Vec<String> = fs::read_dir(&fixtures_dir)
             .expect("Cannot read fixtures dir")
             .filter_map(|e| e.ok())
             .filter(|e| e.path().extension().is_some_and(|ext| ext == "js"))
-            .count();
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
         assert!(
-            count >= 6,
-            "Expected at least 6 JavaScript fixtures, found {}",
-            count
+            names.iter().any(|name| name == "canary_expression.js"),
+            "Expected the canary_expression.js fixture, found {:?}",
+            names
+        );
+    }
+
+    /// Honest-denominator summary: classify every golden fixture on disk by
+    /// the disposition that fires at runtime, without changing pass/fail
+    /// semantics. A fixture only genuinely compares when it both parses AND
+    /// owns an expected file; parse failures return before any comparison.
+    #[test]
+    #[cfg(any(
+        feature = "python-grammar",
+        feature = "javascript-grammar",
+        feature = "go-grammar"
+    ))]
+    fn golden_disposition_summary() {
+        let languages: Vec<&'static str> = [
+            ("python", cfg!(feature = "python-grammar")),
+            ("javascript", cfg!(feature = "javascript-grammar")),
+            ("go", cfg!(feature = "go-grammar")),
+        ]
+        .into_iter()
+        .filter_map(|(name, enabled)| enabled.then_some(name))
+        .collect();
+
+        let mut compared = 0u32;
+        let mut parse_failed = 0u32;
+        let mut missing_expected = 0u32;
+        for language in languages {
+            let (ext, dir) = match language {
+                "python" => ("py", "python/fixtures"),
+                "go" => ("go", "go/fixtures"),
+                _ => ("js", "javascript/fixtures"),
+            };
+            let fixtures_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(dir);
+            let expected_dir = fixtures_dir
+                .parent()
+                .expect("fixtures dir has a parent")
+                .join("expected");
+            let mut names: Vec<String> = fs::read_dir(&fixtures_dir)
+                .expect("Cannot read fixtures dir")
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(&format!(".{ext}")))
+                .collect();
+            names.sort();
+            for name in names {
+                let stem = name.trim_end_matches(&format!(".{ext}"));
+                let source =
+                    fs::read_to_string(fixtures_dir.join(&name)).expect("fixture readable");
+                let parsed = parse_with_adze(language, &source).is_ok();
+                let has_expected = expected_dir.join(format!("{stem}.sha256")).exists();
+                let disposition = if !parsed {
+                    parse_failed += 1;
+                    "parse-failed"
+                } else if !has_expected {
+                    missing_expected += 1;
+                    "missing-expected"
+                } else {
+                    compared += 1;
+                    "compared"
+                };
+                eprintln!("GOLDEN DISPOSITION [{disposition}] {language}/{name}");
+            }
+        }
+        eprintln!(
+            "GOLDEN SUMMARY compared={compared} parse_failed={parse_failed} missing_expected={missing_expected}"
         );
     }
 
@@ -578,6 +1016,27 @@ mod tests {
     #[cfg(feature = "javascript-grammar")]
     fn javascript_empty_input_no_panic() {
         let _ = parse_with_adze("javascript", "");
+    }
+
+    #[test]
+    #[cfg(feature = "go-grammar")]
+    fn go_empty_input_no_panic() {
+        let _ = parse_with_adze("go", "");
+    }
+
+    #[test]
+    fn all_go_fixtures_readable() {
+        let fixtures_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("go/fixtures");
+        let names: Vec<String> = fs::read_dir(&fixtures_dir)
+            .expect("Cannot read Go fixtures dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "go"))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().any(|name| name == "canary_declaration.go"),
+            "Expected the canary_declaration.go fixture, found {names:?}"
+        );
     }
 
     /// Verify that parse_with_adze does not panic on large input
@@ -651,11 +1110,11 @@ mod tests {
 
         let actual_value = serde_json::from_str::<serde_json::Value>(&result.node_types_json)?;
         let actual_pretty = serde_json::to_string_pretty(&actual_value)?;
-        if std::env::var("UPDATE_GOLDEN").is_ok() {
+        if update_requested(std::env::var("UPDATE_GOLDEN").ok().as_deref()) {
             if let Some(parent) = expected_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&expected_path, &actual_pretty)?;
+            replace_output(&expected_path, &actual_pretty)?;
             return Ok(());
         }
 
@@ -669,7 +1128,7 @@ mod tests {
 
         if actual_value != expected_value {
             let actual_path = expected_path.with_extension("actual.json");
-            fs::write(&actual_path, actual_pretty)?;
+            replace_output(&actual_path, &actual_pretty)?;
             anyhow::bail!(
                 "node_types JSON mismatch for fixture {}. \
                  Expected: {}. Actual written to: {}",
@@ -682,7 +1141,11 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(feature = "python-grammar", feature = "javascript-grammar"))]
+    #[cfg(any(
+        feature = "python-grammar",
+        feature = "javascript-grammar",
+        feature = "go-grammar"
+    ))]
     mod escape_tests {
         use super::escape_string;
 

@@ -4,8 +4,147 @@ use crate::GLRError;
 use adze_ir::*;
 use fixedbitset::FixedBitSet;
 use indexmap::IndexMap;
+use std::collections::VecDeque;
 
 const FIRST_FOLLOW_OPERATION: &str = "FIRST/FOLLOW computation";
+
+/// Classify the source before expansion can move references to helper rules.
+/// A token entry can describe a rule or a scanner token. A *reference* must
+/// be executable with distinct input columns, goto columns and FOLLOW EOF.
+/// Both LR builders consume exactly these sets, including RHS-only terminals.
+pub(crate) struct InputSymbols {
+    pub(crate) nonterminal_symbols: std::collections::BTreeSet<SymbolId>,
+    pub(crate) external_symbols: std::collections::BTreeSet<SymbolId>,
+    pub(crate) rhs_terminals: std::collections::BTreeSet<SymbolId>,
+}
+
+pub(crate) enum SymbolUse {
+    FirstFollow,
+    Table,
+}
+
+pub(crate) fn validate_input_symbols(
+    grammar: &Grammar,
+    purpose: SymbolUse,
+) -> Result<InputSymbols, GLRError> {
+    use std::collections::BTreeSet;
+
+    let owners: BTreeSet<_> = grammar.all_rules().map(|rule| rule.lhs).collect();
+    let mut externals = BTreeSet::new();
+    let mut terminals = BTreeSet::new();
+    for external in &grammar.externals {
+        let id = external.symbol_id;
+        if owners.contains(&id) || !externals.insert(id) {
+            return Err(GLRError::InvalidSymbolState {
+                operation: format!(
+                    "analysis of grammar '{}', external token '{}' uses symbol {}. Assign each scanner slot a unique symbol ID distinct from all rule owners",
+                    grammar.name, external.name, id.0,
+                ),
+            });
+        }
+    }
+
+    let mut pending = Vec::new();
+    for rule in grammar.all_rules() {
+        pending.extend(rule.rhs.iter().rev());
+        while let Some(symbol) = pending.pop() {
+            let (id, kind) = match symbol {
+                Symbol::Terminal(id) => (*id, "a terminal"),
+                Symbol::External(id) => (*id, "an external token"),
+                Symbol::NonTerminal(id) if !owners.contains(id) => {
+                    let defined_as = if grammar.tokens.contains_key(id) {
+                        "token"
+                    } else if externals.contains(id) {
+                        "external token"
+                    } else if matches!(purpose, SymbolUse::FirstFollow) {
+                        // Partial grammars can ask for FIRST on a forward
+                        // reference. It contributes no tokens. Executable
+                        // tables still require an actual goto owner.
+                        continue;
+                    } else {
+                        return Err(GLRError::InvalidSymbolState {
+                            operation: format!(
+                                "analysis of grammar '{}', rule {} uses symbol {} as a nonterminal with no rule. Define the symbol before building a table",
+                                grammar.name, rule.lhs.0, id.0,
+                            ),
+                        });
+                    };
+                    return Err(GrammarError::SymbolCategoryMismatch {
+                        symbol: *id,
+                        referencing_rule: rule.lhs,
+                        referenced_as: "nonterminal",
+                        defined_as,
+                    }
+                    .into());
+                }
+                Symbol::Optional(inner) | Symbol::Repeat(inner) | Symbol::RepeatOne(inner) => {
+                    pending.push(inner.as_ref());
+                    continue;
+                }
+                Symbol::Sequence(items) | Symbol::Choice(items) => {
+                    pending.extend(items.iter().rev());
+                    continue;
+                }
+                Symbol::NonTerminal(_) | Symbol::Epsilon => continue,
+            };
+            let reason = if id == SymbolId(0)
+                && !owners.contains(&id)
+                && !grammar.tokens.contains_key(&id)
+                && !externals.contains(&id)
+            {
+                "undeclared symbol 0 denotes EOF"
+            } else if owners.contains(&id) {
+                // Preserve the typed IR error for a reference whose only
+                // declaration is a rule.
+                if matches!(symbol, Symbol::Terminal(_)) && !grammar.tokens.contains_key(&id) {
+                    return Err(GrammarError::SymbolCategoryMismatch {
+                        symbol: id,
+                        referencing_rule: rule.lhs,
+                        referenced_as: "terminal",
+                        defined_as: "rule",
+                    }
+                    .into());
+                }
+                "the same symbol owns a rule and cannot supply a terminal column"
+            } else if matches!(symbol, Symbol::External(_)) && !externals.contains(&id) {
+                "no scanner slot declares that ID"
+            } else {
+                if matches!(symbol, Symbol::Terminal(_)) {
+                    terminals.insert(id);
+                }
+                continue;
+            };
+            return Err(GLRError::InvalidSymbolState {
+                operation: format!(
+                    "analysis of grammar '{}', rule {} uses symbol {} as {kind}, but {reason}. Declare the input with a distinct symbol ID",
+                    grammar.name, rule.lhs.0, id.0,
+                ),
+            });
+        }
+    }
+
+    for id in &grammar.extras {
+        // A lexical wrapper may be a nonterminal. No extra can name a
+        // synthetic EOF or augmented start allocated after this check.
+        if !(grammar.tokens.contains_key(id)
+            || terminals.contains(id)
+            || externals.contains(id)
+            || owners.contains(id))
+        {
+            return Err(GLRError::InvalidSymbolState {
+                operation: format!(
+                    "analysis of grammar '{}', extra symbol {} must identify an existing token or rule",
+                    grammar.name, id.0,
+                ),
+            });
+        }
+    }
+    Ok(InputSymbols {
+        nonterminal_symbols: owners,
+        external_symbols: externals,
+        rhs_terminals: terminals,
+    })
+}
 
 /// FIRST/FOLLOW sets computation for GLR parsing
 #[derive(Debug, Clone)]
@@ -20,14 +159,59 @@ pub struct FirstFollowSets {
 #[derive(Debug)]
 struct FirstFollowBuilder<'grammar> {
     grammar: &'grammar Grammar,
+    external_symbols: std::collections::BTreeSet<SymbolId>,
     first: IndexMap<SymbolId, FixedBitSet>,
     follow: IndexMap<SymbolId, FixedBitSet>,
     nullable: FixedBitSet,
     symbol_count: usize,
 }
 
+/// Rules waiting to add to their sets. A rule returns only when a set that it
+/// reads has grown, so a long chain of rules settles without a sweep over the
+/// whole grammar per link. Sets only grow, so the order does not matter.
+struct RuleQueue<'grammar> {
+    waiting: VecDeque<usize>,
+    rules: Vec<(&'grammar Rule, bool)>,
+    readers: IndexMap<SymbolId, Vec<usize>>,
+}
+
+impl<'grammar> RuleQueue<'grammar> {
+    /// `reads` reports each symbol whose sets a rule depends on.
+    fn new(grammar: &'grammar Grammar, reads: impl Fn(&Rule, &mut dyn FnMut(SymbolId))) -> Self {
+        let rules: Vec<_> = grammar.all_rules().map(|rule| (rule, true)).collect();
+        let mut readers: IndexMap<SymbolId, Vec<usize>> = IndexMap::new();
+        for (index, (rule, _)) in rules.iter().enumerate() {
+            reads(rule, &mut |id| readers.entry(id).or_default().push(index));
+        }
+        Self {
+            waiting: (0..rules.len()).collect(),
+            rules,
+            readers,
+        }
+    }
+
+    fn next(&mut self) -> Option<&'grammar Rule> {
+        let (rule, queued) = self.rules.get_mut(self.waiting.pop_front()?)?;
+        *queued = false;
+        Some(*rule)
+    }
+
+    fn changed(&mut self, symbol: SymbolId) {
+        for &index in self.readers.get(&symbol).into_iter().flatten() {
+            if let Some((_, queued)) = self.rules.get_mut(index)
+                && !std::mem::replace(queued, true)
+            {
+                self.waiting.push_back(index);
+            }
+        }
+    }
+}
+
 impl<'grammar> FirstFollowBuilder<'grammar> {
-    fn new(grammar: &'grammar Grammar) -> Self {
+    fn new(
+        grammar: &'grammar Grammar,
+        external_symbols: std::collections::BTreeSet<SymbolId>,
+    ) -> Self {
         let symbol_count = symbol_count(grammar);
         let mut first = IndexMap::new();
         let mut follow = IndexMap::new();
@@ -45,6 +229,7 @@ impl<'grammar> FirstFollowBuilder<'grammar> {
 
         Self {
             grammar,
+            external_symbols,
             first,
             follow,
             nullable: FixedBitSet::with_capacity(symbol_count),
@@ -64,13 +249,23 @@ impl<'grammar> FirstFollowBuilder<'grammar> {
         })
     }
 
-    fn compute_first_sets(&mut self) -> Result<(), GLRError> {
-        let mut changed = true;
-        while changed {
-            changed = false;
+    fn first_queue(&self) -> RuleQueue<'grammar> {
+        RuleQueue::new(self.grammar, |rule, id| {
+            rule.rhs
+                .iter()
+                .filter_map(|symbol| match symbol {
+                    Symbol::NonTerminal(read) => Some(*read),
+                    _ => None,
+                })
+                .for_each(id);
+        })
+    }
 
-            for rule in self.grammar.all_rules() {
-                changed |= self.absorb_rule_first_set(rule)?;
+    fn compute_first_sets(&mut self) -> Result<(), GLRError> {
+        let mut work = self.first_queue();
+        while let Some(rule) = work.next() {
+            if self.absorb_rule_first_set(rule)? {
+                work.changed(rule.lhs);
             }
         }
 
@@ -123,24 +318,29 @@ impl<'grammar> FirstFollowBuilder<'grammar> {
     fn compute_follow_sets(&mut self) -> Result<(), GLRError> {
         self.seed_start_follow_set();
 
-        let mut changed = true;
-        while changed {
-            changed = false;
-
-            for rule in self.grammar.all_rules() {
-                changed |= self.propagate_left_recursive_follow(rule);
-                changed |= self.propagate_rule_follow_sets(rule)?;
+        let mut work = RuleQueue::new(self.grammar, |rule, id| id(rule.lhs));
+        while let Some(rule) = work.next() {
+            if self.propagate_left_recursive_follow(rule) {
+                work.changed(rule.lhs);
             }
+            self.propagate_rule_follow_sets(rule, |id| work.changed(id))?;
         }
 
         Ok(())
     }
 
     fn seed_start_follow_set(&mut self) {
-        if let Some(start_symbol) = self.grammar.start_symbol()
+        if let Some(start_symbol) = crate::grammar_start::analysis_start_symbol(self.grammar)
             && let Some(follow_set) = self.follow.get_mut(&start_symbol)
         {
-            follow_set.insert(0); // EOF symbol
+            // Public grammar IDs and compact table columns are distinct
+            // domains. Preserve the historical FOLLOW bit unless zero is
+            // declared. symbol_count reserves one spare bit above every
+            // possible input, including when u16::MAX is in use.
+            let zero = SymbolId(0);
+            let declared =
+                self.grammar.tokens.contains_key(&zero) || self.external_symbols.contains(&zero);
+            follow_set.insert(if declared { self.symbol_count - 1 } else { 0 });
         }
     }
 
@@ -157,27 +357,36 @@ impl<'grammar> FirstFollowBuilder<'grammar> {
         false
     }
 
-    fn propagate_rule_follow_sets(&mut self, rule: &Rule) -> Result<bool, GLRError> {
-        let mut changed = false;
-
+    fn propagate_rule_follow_sets(
+        &mut self,
+        rule: &Rule,
+        mut on_change: impl FnMut(SymbolId),
+    ) -> Result<(), GLRError> {
         for (i, symbol) in rule.rhs.iter().enumerate() {
-            let (Symbol::NonTerminal(id) | Symbol::External(id)) = symbol else {
-                continue;
+            let id = match symbol {
+                Symbol::NonTerminal(id) | Symbol::External(id) => id,
+                // The scanner has a single input column even when a rule
+                // references it as a terminal. Keep both sets of suffixes.
+                Symbol::Terminal(id) if self.external_symbols.contains(id) => id,
+                _ => continue,
             };
 
             let remaining = &rule.rhs[i + 1..];
             let first_of_remaining =
                 first_of_sequence_static(remaining, &self.first, &self.nullable)?;
-            changed |= union_fixed_set(&mut self.follow, *id, &first_of_remaining);
+            let mut changed = union_fixed_set(&mut self.follow, *id, &first_of_remaining);
 
             if sequence_is_nullable(remaining, &self.nullable)
                 && let Some(lhs_follow) = self.follow.get(&rule.lhs).cloned()
             {
                 changed |= union_fixed_set(&mut self.follow, *id, &lhs_follow);
             }
+            if changed {
+                on_change(*id);
+            }
         }
 
-        Ok(changed)
+        Ok(())
     }
 }
 
@@ -185,6 +394,12 @@ impl FirstFollowSets {
     /// Compute FIRST/FOLLOW sets for the given grammar with automatic normalization.
     ///
     /// This method automatically normalizes complex symbols (Repeat, Choice, etc.) before computation.
+    ///
+    /// # Errors
+    ///
+    /// Rejects input symbols that collide with EOF or a rule owner before
+    /// rewriting the grammar. Propagates IR normalization errors, including
+    /// helper exhaustion, through [`GLRError::GrammarError`].
     ///
     /// # Examples
     ///
@@ -212,14 +427,18 @@ impl FirstFollowSets {
     /// ```
     #[must_use = "computation result must be checked"]
     pub fn compute_normalized(grammar: &mut Grammar) -> Result<Self, GLRError> {
+        let inputs = validate_input_symbols(grammar, SymbolUse::FirstFollow)?;
         // Normalize the grammar to convert complex symbols to simple rules
-        grammar.normalize();
+        grammar.try_normalize()?;
 
         // Now compute FIRST/FOLLOW sets on the normalized grammar
-        Self::compute(grammar)
+        FirstFollowBuilder::new(grammar, inputs.external_symbols).compute()
     }
 
     /// Compute FIRST/FOLLOW sets for the given grammar.
+    ///
+    /// Checks the same input symbol constraints as [`Self::compute_normalized`]
+    /// and leaves the caller's grammar unchanged.
     ///
     /// # Examples
     ///
@@ -243,10 +462,17 @@ impl FirstFollowSets {
     /// ```
     #[must_use = "computation result must be checked"]
     pub fn compute(grammar: &Grammar) -> Result<Self, GLRError> {
+        let inputs = validate_input_symbols(grammar, SymbolUse::FirstFollow)?;
         let mut normalized_grammar = grammar.clone();
-        let _ = normalized_grammar.normalize();
-
-        FirstFollowBuilder::new(&normalized_grammar).compute()
+        // A refusal leaves the full source tree in the private snapshot.
+        let result = normalized_grammar
+            .try_normalize()
+            .map_err(GLRError::from)
+            .and_then(|_| {
+                FirstFollowBuilder::new(&normalized_grammar, inputs.external_symbols).compute()
+            });
+        normalized_grammar.drop_iterative();
+        result
     }
 
     /// Get FIRST set of a sequence of symbols
@@ -255,12 +481,34 @@ impl FirstFollowSets {
         first_of_sequence_static(symbols, &self.first, &self.nullable)
     }
 
+    /// FIRST of a suffix followed by a lookahead, without cloning the suffix.
+    pub(crate) fn first_with_lookahead(
+        &self,
+        suffix: &[Symbol],
+        lookahead: SymbolId,
+    ) -> Result<FixedBitSet, GLRError> {
+        let end = Symbol::Terminal(lookahead);
+        first_of_sequence_static(suffix.iter().chain([&end]), &self.first, &self.nullable)
+    }
+
+    /// FIRST of `suffix`, and whether all of it can be empty.
+    pub(crate) fn first_and_nullable(
+        &self,
+        suffix: &[Symbol],
+    ) -> Result<(FixedBitSet, bool), GLRError> {
+        let first = first_of_sequence_static(suffix, &self.first, &self.nullable)?;
+        Ok((first, sequence_is_nullable(suffix, &self.nullable)))
+    }
+
     /// Get FIRST set for a symbol
     pub fn first(&self, symbol: SymbolId) -> Option<&FixedBitSet> {
         self.first.get(&symbol)
     }
 
-    /// Get FOLLOW set for a symbol
+    /// Get the FOLLOW set for a symbol. Input bits use public grammar IDs.
+    /// EOF is bit zero unless a token or external declares ID zero. In that
+    /// case EOF is the spare bit at `set.len() - 1`. Keep this index as
+    /// `usize` since it can exceed the range of [`SymbolId`].
     pub fn follow(&self, symbol: SymbolId) -> Option<&FixedBitSet> {
         self.follow.get(&symbol)
     }
@@ -289,11 +537,14 @@ fn symbol_count(grammar: &Grammar) -> usize {
         .max()
         .unwrap_or(0);
 
-    (max_rule_id
+    // Widen before the capacity arithmetic: adding in the u16 domain wraps
+    // (or panics in checked builds) for grammars using SymbolId(u16::MAX)
+    // or u16::MAX - 1, collapsing the bitset capacity.
+    let max_id = max_rule_id
         .max(max_token_id)
         .max(max_external_id)
-        .max(max_rhs_id)
-        + 2) as usize
+        .max(max_rhs_id) as usize;
+    max_id + 2
 }
 
 fn max_symbol_id(symbol: &Symbol) -> u16 {
@@ -308,8 +559,8 @@ fn max_symbol_id(symbol: &Symbol) -> u16 {
     }
 }
 
-fn first_of_sequence_static(
-    symbols: &[Symbol],
+fn first_of_sequence_static<'a>(
+    symbols: impl IntoIterator<Item = &'a Symbol>,
     first: &IndexMap<SymbolId, FixedBitSet>,
     nullable: &FixedBitSet,
 ) -> Result<FixedBitSet, GLRError> {
@@ -317,8 +568,10 @@ fn first_of_sequence_static(
 
     for symbol in symbols {
         match symbol {
-            Symbol::Terminal(id) => {
-                result.insert(id.0 as usize);
+            Symbol::Terminal(id) | Symbol::External(id) => {
+                // Callers can append a lookahead above the grammar's largest
+                // symbol. Grow only this result, preserving the nullable prefix.
+                result.grow_and_insert(usize::from(id.0));
                 break;
             }
             Symbol::Epsilon => {
@@ -332,10 +585,6 @@ fn first_of_sequence_static(
                 if !nullable.contains(id.0 as usize) {
                     break;
                 }
-            }
-            Symbol::External(id) => {
-                result.insert(id.0 as usize);
-                break;
             }
             Symbol::Optional(_)
             | Symbol::Repeat(_)
@@ -426,6 +675,9 @@ fn complex_symbol_error() -> GLRError {
 }
 
 #[cfg(test)]
+mod queue_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -433,8 +685,12 @@ mod tests {
         rules: impl IntoIterator<Item = (SymbolId, &'static str, Vec<Vec<Symbol>>)>,
     ) -> Grammar {
         let mut grammar = Grammar::new("first_follow_test".to_string());
+        let mut start_symbol = None;
 
         for (lhs, name, productions) in rules {
+            if start_symbol.is_none() {
+                start_symbol = Some(lhs);
+            }
             grammar.rule_names.insert(lhs, name.to_string());
             for (index, rhs) in productions.into_iter().enumerate() {
                 grammar.add_rule(Rule {
@@ -446,6 +702,10 @@ mod tests {
                     production_id: ProductionId(index as u16),
                 });
             }
+        }
+
+        if let Some(start) = start_symbol {
+            grammar.set_start_symbol(start);
         }
 
         grammar
@@ -468,6 +728,85 @@ mod tests {
         actual.sort();
         expected.sort();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_first_follow_max_token_id_does_not_overflow_capacity() {
+        // Public-entry witness from #982: SymbolId(u16::MAX) as a token used
+        // to wrap the capacity to 1 and panic inside fixedbitset.
+        let s = SymbolId(1);
+        let max_token = SymbolId(u16::MAX);
+        let mut grammar = grammar_with_rules([(s, "S", vec![vec![Symbol::Terminal(max_token)]])]);
+        add_token(&mut grammar, max_token, "a");
+
+        let sets = FirstFollowSets::compute(&grammar)
+            .expect("high token IDs must compute without overflow");
+        assert!(sets.first(s).unwrap().contains(max_token.0 as usize));
+        assert!(
+            sets.follow(s).unwrap().contains(0),
+            "EOF bit must remain representable and distinct"
+        );
+
+        // Deterministic on recomputation.
+        let again = FirstFollowSets::compute(&grammar).expect("recompute succeeds");
+        assert!(again.first(s).unwrap().contains(max_token.0 as usize));
+    }
+
+    #[test]
+    fn test_first_follow_max_minus_one_token_id_does_not_overflow_capacity() {
+        let s = SymbolId(1);
+        let near_max = SymbolId(u16::MAX - 1);
+        let mut grammar = grammar_with_rules([(s, "S", vec![vec![Symbol::Terminal(near_max)]])]);
+        add_token(&mut grammar, near_max, "a");
+
+        let sets = FirstFollowSets::compute(&grammar)
+            .expect("u16::MAX - 1 must not cross the capacity boundary");
+        assert!(sets.first(s).unwrap().contains(near_max.0 as usize));
+    }
+
+    #[test]
+    fn test_first_follow_max_lhs_and_rhs_only_ids_do_not_overflow_capacity() {
+        let max_lhs = SymbolId(u16::MAX);
+        let low = SymbolId(1);
+        let rhs_only = SymbolId(u16::MAX - 2);
+        let mut grammar = grammar_with_rules([
+            (low, "S", vec![vec![Symbol::NonTerminal(max_lhs)]]),
+            (max_lhs, "MaxRule", vec![vec![Symbol::Terminal(rhs_only)]]),
+        ]);
+        add_token(&mut grammar, rhs_only, "z");
+
+        let sets = FirstFollowSets::compute(&grammar)
+            .expect("high LHS/RHS IDs must compute without overflow");
+        assert!(sets.first(low).unwrap().contains(rhs_only.0 as usize));
+        assert!(sets.first(max_lhs).unwrap().contains(rhs_only.0 as usize));
+        assert!(
+            !sets.first(low).unwrap().contains(low.0 as usize),
+            "high IDs must not alias low IDs through wraparound"
+        );
+
+        // The highest ID is also a valid explicit start. Only its FOLLOW
+        // set should be seeded, even though the low rule was inserted first.
+        grammar.set_start_symbol(max_lhs);
+        let sets = FirstFollowSets::compute_normalized(&mut grammar).unwrap();
+        assert_set_contains_exactly(sets.first(max_lhs).unwrap(), &[rhs_only]);
+        assert_set_contains_exactly(sets.follow(max_lhs).unwrap(), &[SymbolId(0)]);
+        assert_set_contains_exactly(sets.follow(low).unwrap(), &[]);
+    }
+
+    #[test]
+    fn test_first_follow_max_external_id_does_not_overflow_capacity() {
+        let s = SymbolId(1);
+        let max_external = SymbolId(u16::MAX);
+        let mut grammar =
+            grammar_with_rules([(s, "S", vec![vec![Symbol::External(max_external)]])]);
+        grammar.externals.push(ExternalToken {
+            name: "ext".to_string(),
+            symbol_id: max_external,
+        });
+
+        let sets = FirstFollowSets::compute(&grammar)
+            .expect("high external IDs must compute without overflow");
+        assert!(sets.first(s).unwrap().contains(max_external.0 as usize));
     }
 
     #[test]
@@ -553,6 +892,45 @@ mod tests {
 
         assert!(sets.is_nullable(nullable));
         assert_set_contains_exactly(&first, &[b]);
+    }
+
+    #[test]
+    fn test_sequence_lookahead_above_grammar_capacity() {
+        let prefix = SymbolId(1);
+        let token = SymbolId(2);
+        let mut grammar = grammar_with_rules([(
+            prefix,
+            "Prefix",
+            vec![vec![Symbol::Terminal(token)], vec![Symbol::Epsilon]],
+        )]);
+        add_token(&mut grammar, token, "x");
+        let sets = FirstFollowSets::compute(&grammar).unwrap();
+        let high = SymbolId(u16::MAX);
+        for lookahead in [Symbol::External(high), Symbol::Terminal(high)] {
+            let first = sets
+                .first_of_sequence(&[Symbol::NonTerminal(prefix), lookahead])
+                .unwrap();
+            assert_set_contains_exactly(&first, &[token, high]);
+        }
+        assert_set_contains_exactly(sets.first(prefix).unwrap(), &[token]);
+    }
+
+    #[test]
+    fn test_closure_lookahead_above_grammar_capacity() {
+        use crate::{ItemSet, LRItem};
+
+        let child = SymbolId(2);
+        let grammar = grammar_with_rules([
+            (SymbolId(1), "S", vec![vec![Symbol::NonTerminal(child)]]),
+            (child, "Child", vec![vec![Symbol::Epsilon]]),
+        ]);
+        let sets = FirstFollowSets::compute(&grammar).unwrap();
+        let mut items = ItemSet::new(StateId(0));
+        let high = SymbolId(u16::MAX);
+        items.add_item(LRItem::new(RuleId(0), 0, high));
+        items.closure(&grammar, &sets).unwrap();
+        assert_eq!(items.items.len(), 2);
+        assert!(items.items.contains(&LRItem::new(RuleId(1), 0, high)));
     }
 
     #[test]

@@ -5,9 +5,6 @@ name: Microcrate CI
 # See docs/ci/adze-rollout-plan.md (PR 14).
 
 on:
-  pull_request:
-    branches: [main, master]
-    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 concurrency:
@@ -28,7 +25,7 @@ jobs:
       github.event.action != 'labeled' ||
       github.event.label.name == 'full-ci' ||
       github.event.label.name == 'ci:microcrate'
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 3
     outputs:
       run_all: ${{ steps.detect.outputs.run_all }}
@@ -114,10 +111,11 @@ jobs:
 
   # ── Formatting & doc checks (path-routed receipts) ──────────────────
   fmt-check:
+    timeout-minutes: 10
     name: Formatting
     needs: changes
     if: needs.changes.outputs.fmt == 'true'
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     steps:
       - uses: actions/checkout@v6.0.2
       - uses: dtolnay/rust-toolchain@stable
@@ -127,10 +125,11 @@ jobs:
         run: cargo fmt --all -- --check
 
   doc-check:
+    timeout-minutes: 15
     name: Docs Build
     needs: changes
     if: needs.changes.outputs.docs == 'true'
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     steps:
       - uses: actions/checkout@v6.0.2
       - uses: dtolnay/rust-toolchain@stable
@@ -144,10 +143,11 @@ jobs:
 
   # ── WASM build check ────────────────────────────────────────────────
   wasm-check:
+    timeout-minutes: 15
     name: WASM Build (core crates)
     needs: changes
     if: needs.changes.outputs.wasm == 'true'
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     steps:
       - uses: actions/checkout@v6.0.2
       - uses: dtolnay/rust-toolchain@stable
@@ -169,10 +169,11 @@ jobs:
 
   # ── Feature matrix: strict_api / strict_docs ────────────────────────
   strict-features:
+    timeout-minutes: 20
     name: Strict Features (${{ matrix.features }})
     needs: changes
     if: needs.changes.outputs.strict == 'true'
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     strategy:
       fail-fast: false
       matrix:
@@ -230,10 +231,11 @@ jobs:
 
   # ── Crate-group parallel test jobs ──────────────────────────────────
   test-concurrency:
+    timeout-minutes: 20
     name: Test Concurrency Crates
     needs: changes
     if: needs.changes.outputs.concurrency == 'true'
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     steps:
       - uses: actions/checkout@v6.0.2
       - uses: dtolnay/rust-toolchain@stable
@@ -245,10 +247,11 @@ jobs:
           echo "No standalone concurrency microcrates remain; runtime owner modules are covered by ci-supported and runtime tests."
 
   test-governance:
+    timeout-minutes: 20
     name: Test Governance Crates
     needs: changes
     if: needs.changes.outputs.governance == 'true'
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     steps:
       - uses: actions/checkout@v6.0.2
       - uses: dtolnay/rust-toolchain@stable
@@ -262,10 +265,11 @@ jobs:
             -- --test-threads=$RUST_TEST_THREADS
 
   test-bdd:
+    timeout-minutes: 20
     name: Test BDD Crates
     needs: changes
     if: needs.changes.outputs.bdd == 'true'
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     steps:
       - uses: actions/checkout@v6.0.2
       - uses: dtolnay/rust-toolchain@stable
@@ -280,10 +284,11 @@ jobs:
             -- --test-threads=$RUST_TEST_THREADS
 
   test-parser:
+    timeout-minutes: 25
     name: Test Parser Crates
     needs: changes
     if: needs.changes.outputs.parser == 'true'
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     steps:
       - uses: actions/checkout@v6.0.2
       - uses: dtolnay/rust-toolchain@stable
@@ -298,10 +303,11 @@ jobs:
             -- --test-threads=$RUST_TEST_THREADS
 
   test-core:
+    timeout-minutes: 25
     name: Test Core Crates (ir, glr-core, tablegen)
     needs: changes
     if: needs.changes.outputs.core == 'true'
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     steps:
       - uses: actions/checkout@v6.0.2
       - uses: dtolnay/rust-toolchain@stable
@@ -318,10 +324,11 @@ jobs:
         run: cargo test -p adze-common -- --test-threads=$RUST_TEST_THREADS
 
   test-runtime:
+    timeout-minutes: 30
     name: Test Runtime Crates
     needs: changes
     if: needs.changes.outputs.runtime == 'true'
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     steps:
       - uses: actions/checkout@v6.0.2
       - uses: dtolnay/rust-toolchain@stable

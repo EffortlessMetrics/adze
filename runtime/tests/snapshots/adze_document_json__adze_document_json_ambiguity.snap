@@ -11,6 +11,7 @@ expression: "serde_json::to_string_pretty(&snapshot_json).expect(\"ambiguous doc
     "name": "ambiguous_expr"
   },
   "metadata": {
+    "outcome": "complete",
     "error_count": 0,
     "incremental_requested": false,
     "incremental_used": false,
@@ -28,7 +29,7 @@ expression: "serde_json::to_string_pretty(&snapshot_json).expect(\"ambiguous doc
       "alternatives": [
         {
           "index": 0,
-          "root_symbol": 4,
+          "root_symbol": 6,
           "span": {
             "start_byte": 0,
             "end_byte": 9
@@ -36,11 +37,11 @@ expression: "serde_json::to_string_pretty(&snapshot_json).expect(\"ambiguous doc
           "dynamic_precedence": 0,
           "in_error": false,
           "cost": 0,
-          "node_count": 11
+          "node_count": 10
         },
         {
           "index": 1,
-          "root_symbol": 4,
+          "root_symbol": 6,
           "span": {
             "start_byte": 0,
             "end_byte": 9
@@ -48,7 +49,7 @@ expression: "serde_json::to_string_pretty(&snapshot_json).expect(\"ambiguous doc
           "dynamic_precedence": 0,
           "in_error": false,
           "cost": 0,
-          "node_count": 11
+          "node_count": 10
         }
       ]
     }
@@ -62,6 +63,8 @@ expression: "serde_json::to_string_pretty(&snapshot_json).expect(\"ambiguous doc
       "grammar_id": 1,
       "alias_symbol_id": null,
       "has_alias": false,
+      "visible_is_named": true,
+      "grammar_is_named": true,
       "range": {
         "start_byte": 0,
         "end_byte": 9,
@@ -98,6 +101,8 @@ expression: "serde_json::to_string_pretty(&snapshot_json).expect(\"ambiguous doc
             "grammar_id": 3,
             "alias_symbol_id": null,
             "has_alias": false,
+            "visible_is_named": true,
+            "grammar_is_named": true,
             "range": {
               "start_byte": 0,
               "end_byte": 9,
@@ -134,6 +139,8 @@ expression: "serde_json::to_string_pretty(&snapshot_json).expect(\"ambiguous doc
                   "grammar_id": 3,
                   "alias_symbol_id": null,
                   "has_alias": false,
+                  "visible_is_named": true,
+                  "grammar_is_named": true,
                   "range": {
                     "start_byte": 0,
                     "end_byte": 1,
@@ -170,6 +177,8 @@ expression: "serde_json::to_string_pretty(&snapshot_json).expect(\"ambiguous doc
                         "grammar_id": 7,
                         "alias_symbol_id": null,
                         "has_alias": false,
+                        "visible_is_named": true,
+                        "grammar_is_named": true,
                         "range": {
                           "start_byte": 0,
                           "end_byte": 1,
@@ -211,6 +220,8 @@ expression: "serde_json::to_string_pretty(&snapshot_json).expect(\"ambiguous doc
                   "grammar_id": 6,
                   "alias_symbol_id": null,
                   "has_alias": false,
+                  "visible_is_named": false,
+                  "grammar_is_named": false,
                   "range": {
                     "start_byte": 2,
                     "end_byte": 3,
@@ -249,6 +260,8 @@ expression: "serde_json::to_string_pretty(&snapshot_json).expect(\"ambiguous doc
                   "grammar_id": 3,
                   "alias_symbol_id": null,
                   "has_alias": false,
+                  "visible_is_named": true,
+                  "grammar_is_named": true,
                   "range": {
                     "start_byte": 4,
                     "end_byte": 9,
@@ -285,6 +298,8 @@ expression: "serde_json::to_string_pretty(&snapshot_json).expect(\"ambiguous doc
                         "grammar_id": 3,
                         "alias_symbol_id": null,
                         "has_alias": false,
+                        "visible_is_named": true,
+                        "grammar_is_named": true,
                         "range": {
                           "start_byte": 4,
                           "end_byte": 5,
@@ -321,6 +336,8 @@ expression: "serde_json::to_string_pretty(&snapshot_json).expect(\"ambiguous doc
                               "grammar_id": 7,
                               "alias_symbol_id": null,
                               "has_alias": false,
+                              "visible_is_named": true,
+                              "grammar_is_named": true,
                               "range": {
                                 "start_byte": 4,
                                 "end_byte": 5,
@@ -362,6 +379,8 @@ expression: "serde_json::to_string_pretty(&snapshot_json).expect(\"ambiguous doc
                         "grammar_id": 6,
                         "alias_symbol_id": null,
                         "has_alias": false,
+                        "visible_is_named": false,
+                        "grammar_is_named": false,
                         "range": {
                           "start_byte": 6,
                           "end_byte": 7,
@@ -400,6 +419,8 @@ expression: "serde_json::to_string_pretty(&snapshot_json).expect(\"ambiguous doc
                         "grammar_id": 3,
                         "alias_symbol_id": null,
                         "has_alias": false,
+                        "visible_is_named": true,
+                        "grammar_is_named": true,
                         "range": {
                           "start_byte": 8,
                           "end_byte": 9,
@@ -436,6 +457,8 @@ expression: "serde_json::to_string_pretty(&snapshot_json).expect(\"ambiguous doc
                               "grammar_id": 7,
                               "alias_symbol_id": null,
                               "has_alias": false,
+                              "visible_is_named": true,
+                              "grammar_is_named": true,
                               "range": {
                                 "start_byte": 8,
                                 "end_byte": 9,

@@ -13,7 +13,7 @@ use adze::error_recovery::ErrorRecoveryConfig;
 use adze::glr_lexer::GLRLexer;
 use adze::glr_parser::GLRParser;
 use adze::subtree::Subtree;
-use adze_glr_core::{FirstFollowSets, build_lr1_automaton};
+use adze_glr_core::{Action, FirstFollowSets, build_lr1_automaton};
 use adze_ir::builder::GrammarBuilder;
 use adze_ir::{Associativity, Grammar, SymbolId};
 use std::sync::Arc;
@@ -534,6 +534,25 @@ fn expected_symbols_at_start() {
         expected.contains(&number_id),
         "expected symbols should include NUMBER at start, got: {expected:?}"
     );
+    assert_eq!(
+        parser.expected_symbol_names(),
+        ["NUMBER"],
+        "nothing but NUMBER can start a sum"
+    );
+}
+
+#[test]
+fn expected_symbols_leave_out_forks_without_a_usable_action() {
+    let g = simple_sum_grammar();
+    let mut table = build_table(&g);
+    let start = table.initial_state.0 as usize;
+    for cell in &mut table.action_table[start] {
+        if cell.is_empty() {
+            cell.push(Action::Fork(vec![Action::Error, Action::Recover]));
+        }
+    }
+    let parser = GLRParser::new(table, g);
+    assert_eq!(parser.expected_symbol_names(), ["NUMBER"]);
 }
 
 #[test]
@@ -560,6 +579,10 @@ fn expected_symbols_after_partial_input() {
     assert!(
         expected.contains(&plus_id),
         "after NUMBER, expected symbols should include '+', got: {expected:?}"
+    );
+    assert!(
+        !expected.contains(&number_id),
+        "a second NUMBER cannot follow the first, got: {expected:?}"
     );
 }
 
@@ -752,4 +775,56 @@ fn parse_result_no_error_nodes_on_valid_input() {
         !has_error_nodes(&tree),
         "valid parse should have no error nodes"
     );
+}
+
+fn assert_unfinished(parser: &GLRParser) {
+    assert!(parser.finish().is_err(), "unexpected complete tree");
+    assert!(
+        parser.finish_all_alternatives().is_err(),
+        "unexpected complete alternatives"
+    );
+    assert!(
+        parser.finish_ambiguity_summary().is_err(),
+        "unexpected complete summary"
+    );
+}
+
+#[test]
+fn completion_requires_this_parses_eof_after_reset() {
+    let g = arithmetic_grammar();
+    let number = *g.tokens.iter().find(|(_, t)| t.name == "NUMBER").unwrap().0;
+    let mut parser = GLRParser::new(build_table(&g), g);
+    parser.process_token(number, "1", 0);
+    parser.process_eof(1);
+    let root = parser.finish().unwrap().node.symbol_id;
+    assert_ne!(root, number);
+
+    parser.reset();
+    parser.process_token(number, "2", 0);
+    assert_unfinished(&parser);
+    parser.process_eof(1);
+    assert_eq!(parser.finish().unwrap().node.symbol_id, root);
+}
+
+#[test]
+fn completion_requires_eof_even_for_zero_width_tokens() {
+    let g = arithmetic_grammar();
+    let number = *g.tokens.iter().find(|(_, t)| t.name == "NUMBER").unwrap().0;
+    let mut parser = GLRParser::new(build_table(&g), g);
+    parser.process_token(number, "", 0);
+    assert_unfinished(&parser);
+}
+
+#[test]
+fn completion_rejects_a_token_that_overflows_its_byte_range() {
+    let g = arithmetic_grammar();
+    let number = *g.tokens.iter().find(|(_, t)| t.name == "NUMBER").unwrap().0;
+    let mut parser = GLRParser::new(build_table(&g), g);
+    parser.process_token(number, "1", usize::MAX);
+    parser.process_eof(0);
+    assert_unfinished(&parser);
+    parser.reset();
+    parser.process_token(number, "1", 0);
+    parser.process_eof(1);
+    assert_eq!(parser.finish().unwrap().node.byte_range, 0..1);
 }

@@ -5,6 +5,7 @@
 // This module provides tokenization for GLR parsing
 
 use adze_ir::{Grammar, SymbolId, TokenPattern};
+use adze_tablegen::lexer_gen::ascii_shorthand_classes;
 use regex::Regex;
 
 /// Token with position information
@@ -13,7 +14,6 @@ pub struct TokenWithPosition {
     pub symbol_id: SymbolId,
     pub text: String,
     pub byte_offset: usize,
-    #[allow(dead_code)]
     pub byte_length: usize,
 }
 
@@ -80,9 +80,13 @@ impl GLRLexer {
                     TokenMatcher::Literal(s.clone())
                 }
                 TokenPattern::Regex(pattern) => {
+                    // Generated lexers read `\d`, `\w` and `\s` as ASCII too.
+                    // An invalid pattern keeps its text for the error below.
+                    let pattern = ascii_shorthand_classes(pattern)
+                        .unwrap_or(std::borrow::Cow::Borrowed(pattern));
                     // Add ^ anchor if not present to ensure matching at position
                     let anchored_pattern = if pattern.starts_with('^') {
-                        pattern.clone()
+                        pattern.into_owned()
                     } else {
                         format!("^{}", pattern)
                     };
@@ -124,48 +128,55 @@ impl GLRLexer {
 
     /// Get the next token from input
     pub fn next_token(&mut self) -> Option<TokenWithPosition> {
-        'tokenize: loop {
-            // Skip whitespace
-            self.skip_whitespace();
-
-            if self.position >= self.input.len() {
-                return None;
-            }
-
-            let start_pos = self.position;
-
-            // Try each token pattern
-            for (symbol_id, matcher) in &self.token_patterns {
-                if let Some(len) = matcher.matches_at(&self.input, self.position) {
-                    if len == 0 {
-                        // Defensive no-progress guard for any future matcher regressions.
-                        self.position = self.advance_one_char(self.position);
-                        continue 'tokenize;
-                    }
-                    // Ensure we're not splitting a UTF-8 sequence
-                    let end_pos = self.position + len;
-                    if !self.input.is_char_boundary(end_pos) {
-                        continue;
-                    }
-
-                    let text = self.input[self.position..end_pos].to_string();
-                    self.position = end_pos;
-
-                    return Some(TokenWithPosition {
-                        symbol_id: *symbol_id,
-                        text,
-                        byte_offset: start_pos,
-                        byte_length: len,
-                    });
-                }
-            }
-
-            // No token matched - report the first invalid character span and stop lexing.
-            let end_pos = self.advance_one_char(self.position);
-            self.invalid_span.get_or_insert((start_pos, end_pos));
-            self.position = end_pos;
+        if self.at_end_after_whitespace() {
             return None;
         }
+        let start_pos = self.position;
+        let token = self.try_match_token(start_pos);
+        if token.is_none() {
+            self.mark_invalid_and_advance(start_pos);
+        }
+        token
+    }
+
+    fn at_end_after_whitespace(&mut self) -> bool {
+        self.skip_whitespace();
+        self.position >= self.input.len()
+    }
+
+    fn try_match_token(&mut self, start_pos: usize) -> Option<TokenWithPosition> {
+        for (symbol_id, matcher) in &self.token_patterns {
+            let Some(len) = matcher.matches_at(&self.input, self.position) else {
+                continue;
+            };
+            if len == 0 {
+                // A contextual assertion such as \b can match here even if
+                // it did not match the empty string at construction. It
+                // cannot consume this scalar or hide a later real token.
+                continue;
+            }
+            let end_pos = self.position + len;
+            if !self.input.is_char_boundary(end_pos) {
+                continue;
+            }
+
+            let text = self.input[self.position..end_pos].to_string();
+            self.position = end_pos;
+
+            return Some(TokenWithPosition {
+                symbol_id: *symbol_id,
+                text,
+                byte_offset: start_pos,
+                byte_length: len,
+            });
+        }
+        None
+    }
+
+    fn mark_invalid_and_advance(&mut self, start_pos: usize) {
+        let end_pos = self.advance_one_char(self.position);
+        self.invalid_span.get_or_insert((start_pos, end_pos));
+        self.position = end_pos;
     }
 
     /// Skip whitespace characters
@@ -192,13 +203,13 @@ impl GLRLexer {
     }
 
     /// Reset lexer to beginning
-    #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.position = 0;
         self.invalid_span = None;
     }
 
-    /// Get all tokens from input
+    /// Collect tokens up to the first invalid scalar or EOF. Check
+    /// [`Self::invalid_span`] to distinguish those outcomes.
     pub fn tokenize_all(&mut self) -> Vec<TokenWithPosition> {
         let mut tokens = Vec::new();
         while let Some(token) = self.next_token() {
@@ -206,27 +217,55 @@ impl GLRLexer {
         }
         tokens
     }
+
+    pub(crate) fn feed(
+        &mut self,
+        mut accept: impl FnMut(SymbolId, &str, usize),
+    ) -> Result<(), (usize, usize)> {
+        while let Some(token) = self.next_token() {
+            accept(token.symbol_id, &token.text, token.byte_offset);
+        }
+        match self.invalid_span() {
+            Some(span) => Err(span),
+            None => Ok(()),
+        }
+    }
 }
 
-/// Helper to tokenize input and feed to GLR parser
-#[allow(dead_code)]
-pub fn tokenize_and_parse<F>(grammar: &Grammar, input: &str, mut parse_fn: F) -> Result<(), String>
+/// Feed each token to the callback. On an invalid scalar the error includes
+/// its half-open byte range. Earlier callbacks have already run. Only send
+/// EOF to a parser if this function succeeds.
+pub fn tokenize_and_parse<F>(grammar: &Grammar, input: &str, parse_fn: F) -> Result<(), String>
 where
     F: FnMut(SymbolId, &str, usize),
 {
     let mut lexer = GLRLexer::new(grammar, input.to_string())?;
 
-    while let Some(token) = lexer.next_token() {
-        parse_fn(token.symbol_id, &token.text, token.byte_offset);
-    }
-
-    Ok(())
+    lexer
+        .feed(parse_fn)
+        .map_err(|(start, end)| format!("unexpected token while lexing at bytes {start}..{end}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use adze_ir::{Grammar, Token, TokenPattern};
+
+    #[test]
+    fn test_shorthand_classes_are_ascii() {
+        let mut grammar = Grammar::new("digits".to_string());
+        grammar.tokens.insert(
+            SymbolId(1),
+            Token {
+                name: "number".to_string(),
+                pattern: TokenPattern::Regex(r"-?\d+".to_string()),
+                fragile: false,
+            },
+        );
+        let mut lexer = GLRLexer::new(&grammar, "-12٣".to_string()).unwrap();
+        assert_eq!(lexer.next_token().unwrap().text, "-12");
+        assert!(lexer.next_token().is_none());
+    }
 
     #[test]
     fn test_literal_token_matching() {

@@ -1,10 +1,13 @@
-use super::{
-    BuildOptions, BuildResult, compute_build_stats, desugar_pattern_wrappers,
-    open_builder_debug_file,
+use super::c_scanner::{CScanner, ScannerBuild};
+#[cfg(debug_assertions)]
+use super::open_builder_debug_file;
+use super::vector_fields::{PreparedFields, VectorOrigins};
+use super::{BuildOptions, BuildResult, compute_build_stats, desugar_pattern_wrappers};
+use adze_glr_core::{
+    FirstFollowSets, ParseTable, StepPrecedences, build_imported_automaton, build_lr1_automaton,
 };
-use adze_glr_core::{FirstFollowSets, ParseTable, build_lr1_automaton};
 use adze_ir::{Grammar, Symbol, SymbolId};
-use adze_tablegen::{AbiLanguageBuilder, NodeTypesGenerator, TypedCstGenerator};
+use adze_tablegen::{AbiLanguageBuilder, NodeTypesGenerator, ScannerSource, TypedCstGenerator};
 use anyhow::{Context, Result};
 use proc_macro2::TokenStream;
 use std::fs;
@@ -17,68 +20,293 @@ pub(super) struct BuildPipeline {
     grammar: Grammar,
     options: BuildOptions,
     grammar_name: String,
+    vectors: VectorOrigins,
+    /// Precedence of each step, when the grammar declares it.
+    steps: Option<StepPrecedences>,
+    c_scanner: Option<CScanner>,
+    /// Type alias marked `#[adze::external_scanner]`.
+    rust_scanner: Option<String>,
+    // Only debug builds write traces.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    trace_file: bool,
+}
+
+// The table owns its own copy of all retained source expressions. An imported
+// grammar also has the states that Tree-sitter would not tell apart.
+pub(super) struct BuildTable(pub(super) ParseTable, Option<Vec<u16>>);
+
+impl Drop for BuildTable {
+    fn drop(&mut self) {
+        std::mem::take(&mut self.0.grammar).drop_iterative();
+    }
+}
+
+/// A module that has passed the full compiler, including ABI checks and
+/// formatting. Only explicit artifact requests retain a parse table.
+pub(super) struct GeneratedParser {
+    /// Advice for the author. It does not affect the generated files.
+    pub(super) grouping_warning: Option<String>,
+    pub(super) conflict_warning: Option<String>,
+    pub(super) shadowed_warning: Option<String>,
+    result: BuildResult,
+    directory: PathBuf,
+    source: Vec<u8>,
+    artifacts: Option<(BuildPipeline, BuildTable)>,
+    c_scanner: Option<CScanner>,
+}
+
+impl GeneratedParser {
+    pub(super) fn into_node_types_json(self) -> String {
+        self.result.node_types_json
+    }
+
+    pub(super) fn write(self) -> Result<BuildResult> {
+        fs::create_dir_all(&self.directory).with_context(|| {
+            format!("Failed to create grammar directory at {:?}", self.directory)
+        })?;
+        if let Some((pipeline, table)) = self.artifacts {
+            pipeline.write_debug_artifacts(
+                &self.directory,
+                &table.0,
+                &self.result.node_types_json,
+            )?;
+        }
+        fs::write(&self.result.parser_path, self.source).with_context(|| {
+            format!(
+                "Failed to create parser file at {:?}",
+                self.result.parser_path
+            )
+        })?;
+        if let Some(scanner) = &self.c_scanner {
+            scanner.compile(&self.directory)?;
+        }
+        Ok(self.result)
+    }
+}
+
+impl Drop for BuildPipeline {
+    fn drop(&mut self) {
+        std::mem::take(&mut self.grammar).drop_iterative();
+    }
 }
 
 impl BuildPipeline {
-    pub(super) fn new(grammar: Grammar, options: BuildOptions) -> Self {
-        let grammar_name = grammar.name.clone();
-        Self {
+    pub(super) fn new(grammar: Grammar, options: BuildOptions) -> Result<Self> {
+        let mut pipeline = Self {
+            grammar_name: grammar.name.clone(),
             grammar,
             options,
-            grammar_name,
-        }
+            vectors: VectorOrigins::default(),
+            steps: None,
+            c_scanner: None,
+            rust_scanner: None,
+            trace_file: true,
+        };
+        // Imported IR can exceed both the name domain and the native
+        // scanner width. Preserve the builder's typed registry failure
+        // first. Check the current names even if a caller cached a registry
+        // before editing the grammar, but never renumber imported IDs.
+        let registry = pipeline.grammar.try_build_registry()?;
+        pipeline.grammar.symbol_registry.get_or_insert(registry);
+        adze_tablegen::lexer_gen::prepare_native_lexer(&mut pipeline.grammar)?;
+        Ok(pipeline)
     }
 
-    pub(super) fn run(mut self) -> Result<BuildResult> {
-        let first_follow = self.prepare_grammar()?;
-        let mut debug_file = open_builder_debug_file(&self.grammar_name);
-        self.write_grammar_debug(&mut debug_file);
+    pub(super) fn from_flat(
+        flat: crate::grammar_js::FlatGrammar,
+        options: BuildOptions,
+    ) -> Result<Self> {
+        let mut pipeline = Self::new(flat.grammar, options)?;
+        pipeline.steps = Some(flat.steps);
+        Ok(pipeline)
+    }
 
-        let parse_table = self.build_parse_table(&first_follow)?;
-        self.write_parse_table_debug(&parse_table, &mut debug_file);
+    pub(super) fn from_json(value: &serde_json::Value, options: BuildOptions) -> Result<Self> {
+        let (grammar, vectors) = super::grammar_from_value(value)?;
+        let mut pipeline = Self::new(grammar, options)?;
+        pipeline.vectors = vectors;
+        pipeline.rust_scanner = value
+            .get(crate::expansion::RUST_SCANNER_KEY)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        Ok(pipeline)
+    }
 
-        let language_code = self.generate_language_code(&parse_table, &first_follow)?;
-        let node_types_json = self.generate_node_types_json()?;
-        let parser_path = self.write_outputs(&parse_table, &language_code, &node_types_json)?;
+    /// Use the grammar's C scanner if one of the directories has it.
+    pub(super) fn with_c_scanner(
+        mut self,
+        directories: &[PathBuf],
+        build: ScannerBuild,
+    ) -> Result<Self> {
+        if !self.grammar.externals.is_empty() && self.rust_scanner.is_none() {
+            self.c_scanner = CScanner::find(directories, &self.grammar_name, build)?;
+        }
+        Ok(self)
+    }
 
-        Ok(BuildResult {
-            grammar_name: self.grammar_name,
+    /// Skip the trace file that `ADZE_DEBUG_FILE` asks for.
+    pub(super) fn without_trace_file(mut self) -> Self {
+        self.trace_file = false;
+        self
+    }
+
+    pub(super) fn run(self) -> Result<BuildResult> {
+        self.generate()?.write()
+    }
+
+    pub(super) fn generate(mut self) -> Result<GeneratedParser> {
+        let mut first_follow = self.prepare_grammar()?;
+        let mut parse_table = self.build_parse_table(&self.grammar, &first_follow)?;
+        // An imported grammar has one token for equal patterns already.
+        if self.steps.is_none() {
+            let mut grammar = std::mem::take(&mut self.grammar);
+            let changed = super::shared_patterns::unite(
+                &mut grammar,
+                &parse_table.0,
+                |grammar, first_follow| self.build_parse_table(grammar, first_follow),
+            );
+            self.grammar = grammar;
+            if changed? {
+                first_follow = FirstFollowSets::compute(&self.grammar)
+                    .with_context(|| "Failed to compute FIRST/FOLLOW sets")?;
+                parse_table = self.build_parse_table(&self.grammar, &first_follow)?;
+            }
+        }
+        #[cfg(debug_assertions)]
+        let mut debug_file = self
+            .trace_file
+            .then(|| open_builder_debug_file(&self.options.out_dir))
+            .flatten();
+        #[cfg(debug_assertions)]
+        if debug_file.is_some() {
+            debug_file_writeln!(debug_file, "Grammar: {}", self.grammar_name);
+            self.write_grammar_debug(&mut debug_file);
+        }
+
+        let table = parse_table;
+        let parse_table = &table.0;
+        if self.options.emit_artifacts {
+            self.check_artifact_depth()?;
+        }
+        // An unmapped terminal is a real generation error in every profile.
+        let unmapped: Vec<_> = self
+            .grammar
+            .tokens
+            .keys()
+            .filter(|token_id| !parse_table.symbol_to_index.contains_key(token_id))
+            .collect();
+        #[cfg(debug_assertions)]
+        {
+            if debug_file.is_some() {
+                self.write_parse_table_debug(parse_table, &unmapped, &mut debug_file);
+            }
+            self.write_state_zero_debug(parse_table);
+        }
+        if !unmapped.is_empty() {
+            eprintln!(
+                "ERROR: {} terminals not mapped in parse table",
+                unmapped.len()
+            );
+        }
+
+        let fields = self.vectors.prepare(&self.grammar, &first_follow)?;
+        let node_types_json = Self::generate_node_types_json(&fields.source)?;
+        let language_code = self.generate_language_code(&table, &first_follow, fields)?;
+        let directory =
+            Path::new(&self.options.out_dir).join(format!("grammar_{}", self.grammar_name));
+        let parser_path = directory.join(super::parser_file_name(&self.grammar_name));
+        let mut source = Vec::new();
+        self.write_parser_header(&mut source)?;
+        self.write_formatted_language_code(&mut source, &language_code)?;
+        let clashes = super::conflicts::find(&self.grammar, parse_table);
+        let (grouping_warning, covered) =
+            super::grouping::undecided(&self.grammar, parse_table, &first_follow).unzip();
+        let conflict_warning =
+            super::conflicts::warning(&self.grammar, &clashes, &covered.unwrap_or_default());
+        let shadowed = super::shadowed::find(&self.grammar, parse_table)?;
+        let shadowed_warning = super::shadowed::warning(&self.grammar, &shadowed);
+        let result = BuildResult {
+            grammar_name: self.grammar_name.clone(),
             parser_path: parser_path.to_string_lossy().to_string(),
             parser_code: language_code.to_string(),
             node_types_json,
-            build_stats: compute_build_stats(&parse_table),
+            build_stats: compute_build_stats(
+                parse_table,
+                super::conflicts::describe(&self.grammar, &clashes),
+                shadowed,
+            ),
+        };
+        Ok(GeneratedParser {
+            grouping_warning,
+            conflict_warning,
+            shadowed_warning,
+            result,
+            directory,
+            source,
+            c_scanner: self.c_scanner.take(),
+            artifacts: self.options.emit_artifacts.then_some((self, table)),
         })
     }
 
     fn prepare_grammar(&mut self) -> Result<FirstFollowSets> {
-        // Ensure the grammar has a symbol registry.
-        let _ = self.grammar.get_or_build_registry();
-
         // Desugar pattern wrappers into unit productions before computing sets
         // so the LR items expose terminal lookaheads.
+        super::declared_inline::validate_source(&self.grammar)?;
         desugar_pattern_wrappers(&mut self.grammar)?;
+        super::declared_inline::lower(&mut self.grammar, &self.vectors)?;
+        // A wrapper can add a rule to an existing bucket, changing the
+        // dense RuleId order. Rebuild before the automaton snapshots it.
+        self.grammar.refresh_production_ids()?;
 
+        ensure_symbols_fit_automaton(&self.grammar)?;
+        adze_ir::field_origin::validate(&self.grammar)
+            .with_context(|| "Invalid retained optional field origin")?;
         FirstFollowSets::compute(&self.grammar)
             .with_context(|| "Failed to compute FIRST/FOLLOW sets")
     }
 
-    fn build_parse_table(&self, first_follow: &FirstFollowSets) -> Result<ParseTable> {
-        match build_lr1_automaton(&self.grammar, first_follow) {
-            Ok(table) => {
-                // Apply standard table normalization:
-                // 1. Normalize EOF to SymbolId(0)
-                // 2. Auto-detect and set appropriate GOTO indexing mode
-                let normalized = table.normalize_eof_to_zero().with_detected_goto_indexing();
+    fn build_parse_table(
+        &self,
+        grammar: &Grammar,
+        first_follow: &FirstFollowSets,
+    ) -> Result<BuildTable> {
+        let table = match &self.steps {
+            Some(steps) => build_imported_automaton(
+                grammar,
+                first_follow,
+                steps,
+                &adze_tablegen::lexer_gen::lexical_interference(grammar),
+            )
+            .map(|(table, primary_states)| (table, Some(primary_states))),
+            None => build_lr1_automaton(grammar, first_follow).map(|table| (table, None)),
+        };
+        match table {
+            Ok((table, primary_states)) => {
+                // The ABI reserves column zero for EOF. A manually authored
+                // grammar may already use public ID zero. In that case keep
+                // the automaton's distinct EOF ID and its original column.
+                let table = if table.symbol_to_index.contains_key(&SymbolId(0)) {
+                    table
+                } else {
+                    table.normalize_eof_to_zero()
+                };
+                // The automaton orders shifts first for deterministic readers.
+                // Keep every action so GLR can still explore reductions.
+                let table = table.with_detected_goto_indexing();
+                // An imported grammar merged its states with the automaton.
+                let normalized = if self.steps.is_some() {
+                    table
+                } else {
+                    adze_tablegen::compress::state_merge::merge_states_to_fit(grammar, table)
+                };
 
                 // Ensure invariants
-                debug_assert_eq!(normalized.eof_symbol, SymbolId(0));
-                debug_assert!(
-                    normalized
-                        .symbol_to_index
-                        .contains_key(&normalized.eof_symbol)
+                debug_assert_eq!(
+                    normalized.symbol_to_index.get(&normalized.eof_symbol),
+                    Some(&0)
                 );
 
-                Ok(normalized)
+                Ok(BuildTable(normalized, primary_states))
             }
             Err(e) => {
                 eprintln!(
@@ -87,10 +315,19 @@ impl BuildPipeline {
                 );
                 eprintln!(
                     "Grammar stats: {} tokens, {} rules, {} externals",
-                    self.grammar.tokens.len(),
-                    self.grammar.rules.len(),
-                    self.grammar.externals.len()
+                    grammar.tokens.len(),
+                    grammar.rules.len(),
+                    grammar.externals.len()
                 );
+                if matches!(
+                    &e,
+                    adze_glr_core::GLRError::ComplexSymbolsNotNormalized { .. }
+                ) {
+                    return Err(e).with_context(|| format!(
+                        "Failed to build LR(1) automaton for '{}'. Normalize composite rules with Grammar::try_normalize and put epsilon in its own alternative",
+                        self.grammar_name
+                    ));
+                }
                 Err(anyhow::anyhow!("Failed to build LR(1) automaton: {}", e))
             }
         }
@@ -98,22 +335,218 @@ impl BuildPipeline {
 
     fn generate_language_code(
         &self,
-        parse_table: &ParseTable,
+        table: &BuildTable,
         first_follow: &FirstFollowSets,
+        fields: PreparedFields<'_>,
     ) -> Result<TokenStream> {
-        let language_code = self.generate_abi_language_code(parse_table, first_follow)?;
+        let parse_table = &table.0;
+        let language_code = self.generate_abi_language_code(table, first_follow)?;
+        // Project the canonical authority while the complete prepared grammar
+        // is available. Native production metadata cannot reconstruct these facts.
+        let mut schema_facts = Vec::new();
+        for (owner, fields) in
+            adze_tablegen::field_schema::field_semantics_for_grammar(&fields.source)
+        {
+            let owner = owner.0;
+            for (name, fact) in fields {
+                let required = fact.required;
+                let multiple = fact.multiple;
+                let targets: Vec<_> = fact
+                    .targets
+                    .iter()
+                    .filter_map(|target| match target {
+                        adze_ir::Symbol::Terminal(id)
+                        | adze_ir::Symbol::NonTerminal(id)
+                        | adze_ir::Symbol::External(id) => Some(id.0),
+                        _ => None,
+                    })
+                    .collect();
+                schema_facts.push(quote::quote! {
+                    ::adze::generated_schema::GeneratedFieldFact {
+                        owner: #owner, name: #name, required: #required,
+                        multiple: #multiple, targets: &[#(#targets),*],
+                    }
+                });
+            }
+        }
+        let leaf_id = |target: &Symbol| -> Option<u16> {
+            match target {
+                Symbol::Terminal(id) | Symbol::NonTerminal(id) | Symbol::External(id) => Some(id.0),
+                _ => None,
+            }
+        };
+        let mut child_facts = Vec::new();
+        for (owner, fact) in
+            adze_tablegen::field_schema::child_semantics_for_grammar(&fields.source)
+        {
+            let owner = owner.0;
+            let required = fact.required;
+            let multiple = fact.multiple;
+            let targets: Vec<_> = fact.targets.iter().filter_map(leaf_id).collect();
+            child_facts.push(quote::quote! {
+                ::adze::generated_schema::GeneratedChildFact {
+                    owner: #owner, required: #required, multiple: #multiple,
+                    targets: &[#(#targets),*],
+                }
+            });
+        }
+        let mut subtype_facts = Vec::new();
+        for (supertype, targets) in
+            adze_tablegen::field_schema::subtype_semantics_for_grammar(&fields.source)
+        {
+            let supertype = supertype.0;
+            let targets: Vec<_> = targets.iter().filter_map(leaf_id).collect();
+            subtype_facts.push(quote::quote! {
+                ::adze::generated_schema::GeneratedSubtypeFact {
+                    supertype: #supertype, targets: &[#(#targets),*],
+                }
+            });
+        }
+        let mut schema_fields: Vec<_> = self.grammar.fields.values().collect();
+        schema_fields.sort();
+        let schema_revision = adze_tablegen::field_schema::FIELD_SCHEMA_REVISION;
+        // A literal can acquire the exact display name and metadata of
+        // a hidden pattern when another declaration interns that literal.
+        // Keep the discriminator in the same column space as ParsedNode.
+        // This private list is read only by ambiguous native bindings.
+        let mut pattern_columns = parse_table
+            .symbol_to_index
+            .iter()
+            .filter_map(|(symbol, &column)| {
+                let token = self.grammar.tokens.get(symbol)?;
+                matches!(&token.pattern, adze_ir::TokenPattern::Regex(_)).then_some(column)
+            })
+            .collect::<Vec<_>>();
+        pattern_columns.sort_unstable();
+        let descriptor_code = quote::quote! {
+            const __ADZE_PATTERN_COLUMNS: &[::core::primitive::usize] = &[#(#pattern_columns),*];
+
+            /// Native language paired with its canonical generated field schema.
+            pub static LANGUAGE_DESCRIPTOR: ::adze::generated_schema::GeneratedLanguageDescriptor =
+                ::adze::generated_schema::GeneratedLanguageDescriptor {
+                    language: &LANGUAGE,
+                    field_schema: ::adze::generated_schema::GeneratedFieldSchemaV1 {
+                        format_version: 1,
+                        schema_revision: #schema_revision,
+                        language: &LANGUAGE,
+                        public_symbols: PUBLIC_SYMBOL_MAP,
+                        field_names: &[#(#schema_fields),*],
+                        facts: &[#(#schema_facts),*],
+                        children: &[#(#child_facts),*],
+                        subtypes: &[#(#subtype_facts),*],
+                    },
+                };
+        };
+        let projection_owners = fields.programs.into_iter().map(|owner| {
+                let id = owner.owner.0;
+                let alternatives = owner.alternatives.into_iter().enumerate().map(|(ordinal, alternative)| {
+                    let rhs: Vec<_> = alternative.rhs.iter().map(|id| id.0).collect();
+                    let fields = alternative.fields.into_iter().map(|field| {
+                        let name = field.name;
+                        let position = field.position;
+                        let vector = fields.vectors.get(&(owner.owner, ordinal, position));
+                        let target = vector.map_or(field.target, |v| v.item).0;
+                        let optional = match field.optional {
+                            Some(optional) => {
+                                let helper = optional.helper.0;
+                                let present = optional.present_alternative;
+                                let empty = optional.empty_alternative;
+                                quote::quote!(::core::option::Option::Some(::adze::generated_schema::GeneratedOptionalCarrier {
+                                    helper: #helper, present_alternative: #present, empty_alternative: #empty,
+                                }))
+                            }
+                            None => quote::quote!(::core::option::Option::None),
+                        };
+                        let repeat = match vector.map(|v| &v.repeat).or(field.repeat.as_ref()) {
+                            Some(repeat) => {
+                                let helper = repeat.helper.0;
+                                let recursive = repeat.recursive_alternative;
+                                let empty = repeat.empty_alternative;
+                                // The prepared slot names the producer-declared
+                                // entry helper; left-recursion elimination can
+                                // split it from the loop the ordinals index. A
+                                // missing slot degrades to entry == helper,
+                                // which validation then refuses.
+                                let entry = vector.map_or_else(
+                                    || rhs.get(position).copied().unwrap_or(helper),
+                                    |v| v.entry.0,
+                                );
+                                quote::quote!(::core::option::Option::Some(::adze::generated_schema::GeneratedRepeatCarrier {
+                                    entry: #entry, helper: #helper, recursive_alternative: #recursive, empty_alternative: #empty,
+                                }))
+                            }
+                            None => quote::quote!(::core::option::Option::None),
+                        };
+                        let transparent = match vector.map(|v| &v.transition).or(field.transparent.as_ref()) {
+                            Some(transparent) => {
+                                let helper = transparent.helper.0;
+                                let inner = transparent.position;
+                                quote::quote!(::core::option::Option::Some(::adze::generated_schema::GeneratedTransparentCarrier {
+                                    helper: #helper, position: #inner,
+                                }))
+                            }
+                            None => quote::quote!(::core::option::Option::None),
+                        };
+                        quote::quote!(::adze::generated_schema::GeneratedFieldOccurrence {
+                            name: #name, position: #position, target: #target,
+                            optional: #optional, repeat: #repeat, transparent: #transparent,
+                        })
+                    });
+                    quote::quote!(::adze::generated_schema::GeneratedOwnerAlternative {
+                        rhs: &[#(#rhs),*], fields: &[#(#fields),*],
+                    })
+                });
+                quote::quote!(::adze::generated_schema::GeneratedOwnerProjection {
+                    owner: #id, alternatives: &[#(#alternatives),*],
+                })
+            });
+        let projection_revision = if fields.vectors.is_empty() {
+            adze_tablegen::field_projection::FIELD_PROJECTION_REVISION
+        } else {
+            adze_tablegen::field_projection::VECTOR_PROJECTION_REVISION
+        };
+        let projection_code = quote::quote! {
+            /// Canonical optional-origin projection, versioned separately from field facts.
+            pub static LANGUAGE_DESCRIPTOR_V2: ::adze::generated_schema::GeneratedLanguageDescriptorV2 =
+                ::adze::generated_schema::GeneratedLanguageDescriptorV2 {
+                    language: &LANGUAGE,
+                    field_schema: LANGUAGE_DESCRIPTOR.field_schema,
+                    field_projection: ::core::option::Option::Some(::adze::generated_schema::GeneratedFieldProjectionV1 {
+                        format_version: 1, projection_revision: #projection_revision, language: &LANGUAGE,
+                        schema_revision: #schema_revision, owners: &[#(#projection_owners),*],
+                    }),
+                };
+        };
+        let analysis_start = parse_table.start_symbol.0;
+        let document_start = self
+            .grammar
+            .document_start_symbol
+            .unwrap_or(parse_table.start_symbol)
+            .0;
+        anyhow::ensure!(
+            self.grammar.rules.contains_key(&SymbolId(document_start)),
+            "document start must name a prepared nonterminal"
+        );
         let parse_document_code = quote::quote! {
+            /// Authoritative native identity, paired with this generated language.
+            pub static START_IDENTITY: ::adze::generated_identity::NativeLanguageIdentityV1 = ::adze::generated_identity::NativeLanguageIdentityV1 {
+                language: &LANGUAGE, version: 1, public_symbols: PUBLIC_SYMBOL_MAP,
+                analysis_start: #analysis_start, document_start: #document_start,
+            };
             /// Parse source into the native Adze document alpha.
             pub fn parse_document(
                 input: &str,
-            ) -> core::result::Result<::adze::document::AdzeDocument, Vec<::adze::errors::ParseError>> {
-                ::adze::__private::parse_document(input, || &LANGUAGE, GRAMMAR_NAME)
+            ) -> ::core::result::Result<::adze::document::AdzeDocument, ::std::vec::Vec<::adze::errors::ParseError>> {
+                ::adze::__private::parse_document_with_descriptor_v2_and_identity(input, &LANGUAGE_DESCRIPTOR_V2, ::core::option::Option::Some(&START_IDENTITY), GRAMMAR_NAME)
+                    .map(|document| ::adze::__private::with_document_parser(document, parse_document))
             }
         };
-        let typed_cst_code = TypedCstGenerator::new(&self.grammar).generate();
+        let typed_cst_code = TypedCstGenerator::new(&fields.source).generate();
 
         Ok(quote::quote! {
             #language_code
+            #descriptor_code
+            #projection_code
             #parse_document_code
             #typed_cst_code
         })
@@ -121,10 +554,39 @@ impl BuildPipeline {
 
     fn generate_abi_language_code(
         &self,
-        parse_table: &ParseTable,
+        table: &BuildTable,
         first_follow: &FirstFollowSets,
     ) -> Result<TokenStream> {
-        if self.options.compress_tables {
+        let parse_table = &table.0;
+        let scanner = match (&self.rust_scanner, &self.c_scanner) {
+            (Some(name), _) => ScannerSource::Rust(name.clone()),
+            (None, Some(_)) => ScannerSource::C,
+            (None, None) => ScannerSource::Registered,
+        };
+        let builder = AbiLanguageBuilder::new(&self.grammar, parse_table).with_scanner(scanner);
+        let builder = match &table.1 {
+            Some(states) => builder.with_primary_states(states),
+            None => builder,
+        };
+        // The intermediate form indexes its entries with u16. The generated
+        // module does not, so a larger grammar is packed from the automaton.
+        let limit = usize::from(u16::MAX);
+        let entries: usize = parse_table
+            .action_table
+            .iter()
+            .flatten()
+            .map(|cell| cell.len())
+            .sum();
+        // Each run of equal targets in a GOTO row takes at most two words.
+        let goto_words: usize = parse_table
+            .goto_table
+            .iter()
+            .flat_map(|row| row.chunk_by(|a, b| a == b))
+            .map(|run| run.len().min(2))
+            .sum();
+        if self.options.compress_tables && (entries > limit || goto_words > limit) {
+            Ok(builder.with_packed_states().try_generate_for_module()?)
+        } else if self.options.compress_tables {
             use adze_tablegen::compress::TableCompressor;
 
             let compressor = TableCompressor::new();
@@ -139,35 +601,55 @@ impl BuildPipeline {
                 .compress(parse_table, &token_indices, start_can_be_empty)
                 .map_err(|e| anyhow::anyhow!("Failed to compress tables: {}", e))?;
 
-            Ok(AbiLanguageBuilder::new(&self.grammar, parse_table)
+            Ok(builder
                 .with_compressed_tables(&compressed_tables)
-                .generate())
+                .try_generate_for_module()?)
         } else {
-            Ok(AbiLanguageBuilder::new(&self.grammar, parse_table).generate())
+            Ok(builder.try_generate_for_module()?)
         }
     }
 
-    fn generate_node_types_json(&self) -> Result<String> {
-        NodeTypesGenerator::new(&self.grammar)
+    fn generate_node_types_json(source: &Grammar) -> Result<String> {
+        NodeTypesGenerator::new(source)
             .generate()
             .map_err(|e| anyhow::anyhow!("Failed to generate NODE_TYPES: {}", e))
     }
 
-    fn write_outputs(
-        &self,
-        parse_table: &ParseTable,
-        language_code: &TokenStream,
-        node_types_json: &str,
-    ) -> Result<PathBuf> {
-        let grammar_dir =
-            Path::new(&self.options.out_dir).join(format!("grammar_{}", self.grammar_name));
-
-        if self.options.emit_artifacts {
-            self.write_debug_artifacts(&grammar_dir, parse_table, node_types_json)?;
+    // Rules are flat after LR admission. A retained origin, however, can
+    // still contain an entire source tree. The default serde_json reader
+    // refuses its 128th nested object or array. Check that boundary before
+    // invoking the recursive writer or opening any output files.
+    fn check_artifact_depth(&self) -> Result<()> {
+        let mut pending = Vec::new();
+        let optional = self.grammar.optional_origins.values().map(|o| &o.present);
+        let repeated = self.grammar.repeat_field_origins.iter().map(|o| o.item());
+        for root in optional.chain(repeated) {
+            // Grammar, origin collection, origin record.
+            pending.push((root, 3usize));
+            while let Some((symbol, depth)) = pending.pop() {
+                let depth = match symbol {
+                    Symbol::Sequence(_) | Symbol::Choice(_) => depth + 2,
+                    Symbol::Epsilon => depth,
+                    _ => depth + 1,
+                };
+                if depth >= 128 {
+                    return Err(crate::ToolError::Other(format!(
+                        "Grammar '{}' exceeds the default JSON reader limit of 127 nested objects and arrays in grammar.ir.json. Simplify the retained field expression or set emit_artifacts to false",
+                        self.grammar_name
+                    )).into());
+                }
+                match symbol {
+                    Symbol::Optional(child) | Symbol::Repeat(child) | Symbol::RepeatOne(child) => {
+                        pending.push((child, depth));
+                    }
+                    Symbol::Sequence(items) | Symbol::Choice(items) => {
+                        pending.extend(items.iter().map(|item| (item, depth)));
+                    }
+                    _ => {}
+                }
+            }
         }
-
-        self.ensure_grammar_dir(&grammar_dir)?;
-        self.write_parser_module(&grammar_dir, language_code)
+        Ok(())
     }
 
     fn write_debug_artifacts(
@@ -176,14 +658,11 @@ impl BuildPipeline {
         parse_table: &ParseTable,
         node_types_json: &str,
     ) -> Result<()> {
-        if grammar_dir.exists() {
-            fs::remove_dir_all(grammar_dir).context("Failed to remove old grammar directory")?;
-        }
-        fs::create_dir_all(grammar_dir).context("Failed to create grammar directory")?;
-
+        // C artifacts and authored scanner files may already live here.
+        // Refresh the Rust-owned files without deleting their neighbours.
         let grammar_ir_path = grammar_dir.join("grammar.ir.json");
-        let mut grammar_ir_file = fs::File::create(&grammar_ir_path)?;
-        grammar_ir_file.write_all(serde_json::to_string_pretty(&self.grammar)?.as_bytes())?;
+        let grammar_ir = serde_json::to_string_pretty(&self.grammar)?;
+        fs::write(&grammar_ir_path, grammar_ir)?;
 
         let node_types_path = grammar_dir.join("NODE_TYPES.json");
         let mut node_types_file = fs::File::create(&node_types_path)?;
@@ -215,12 +694,8 @@ impl BuildPipeline {
             format!("Failed to write .parsetable file to {:?}", parsetable_path)
         })?;
 
-        let mut debug_file = open_builder_debug_file(&self.grammar_name);
-        debug_file_writeln!(
-            debug_file,
-            "Generated .parsetable file: {}",
-            parsetable_path.display()
-        );
+        #[cfg(debug_assertions)]
+        debug_trace!("Generated .parsetable file: {}", parsetable_path.display());
 
         Ok(())
     }
@@ -234,42 +709,8 @@ impl BuildPipeline {
         Ok(())
     }
 
-    fn ensure_grammar_dir(&self, grammar_dir: &Path) -> Result<()> {
-        if !grammar_dir.exists() {
-            fs::create_dir_all(grammar_dir).with_context(|| {
-                format!("Failed to create grammar directory at {:?}", grammar_dir)
-            })?;
-        }
-
-        Ok(())
-    }
-
-    fn write_parser_module(
-        &self,
-        grammar_dir: &Path,
-        language_code: &TokenStream,
-    ) -> Result<PathBuf> {
-        let parser_module_name = format!(
-            "parser_{}.rs",
-            self.grammar_name.to_lowercase().replace('-', "_")
-        );
-        let parser_path = grammar_dir.join(&parser_module_name);
-        let mut parser_file = fs::File::create(&parser_path)
-            .with_context(|| format!("Failed to create parser file at {:?}", parser_path))?;
-
-        self.write_parser_header(&mut parser_file)?;
-        self.write_formatted_language_code(&mut parser_file, language_code)?;
-
-        Ok(parser_path)
-    }
-
-    fn write_parser_header(&self, parser_file: &mut fs::File) -> Result<()> {
-        writeln!(
-            parser_file,
-            "// Auto-generated parser for {}",
-            self.grammar_name
-        )?;
-        writeln!(parser_file, "// Generated by adze pure-Rust builder")?;
+    fn write_parser_header(&self, parser_file: &mut impl Write) -> Result<()> {
+        write!(parser_file, "{}", super::parser_header(&self.grammar_name))?;
         writeln!(parser_file)?;
         writeln!(
             parser_file,
@@ -287,15 +728,15 @@ impl BuildPipeline {
 
     fn write_formatted_language_code(
         &self,
-        parser_file: &mut fs::File,
+        parser_file: &mut impl Write,
         language_code: &TokenStream,
     ) -> Result<()> {
-        use prettyplease::unparse as pretty_unparse;
-        use syn::{File, parse2};
-
-        let file_ast: File =
-            parse2(language_code.clone()).expect("generator must produce a parsable Rust file");
-        let formatted = pretty_unparse(&file_ast);
+        let formatted = super::format::format_module(language_code.clone()).with_context(|| {
+            format!(
+                "failed to parse generated Rust for grammar '{}'",
+                self.grammar_name
+            )
+        })?;
 
         // Always end with a trailing newline (avoids include! edge cases).
         if formatted.ends_with('\n') {
@@ -306,7 +747,10 @@ impl BuildPipeline {
 
         Ok(())
     }
+}
 
+#[cfg(debug_assertions)]
+impl BuildPipeline {
     fn write_grammar_debug(&self, debug_file: &mut Option<fs::File>) {
         debug_file_writeln!(
             debug_file,
@@ -353,7 +797,21 @@ impl BuildPipeline {
                 rules.len()
             );
             for rule in rules {
-                debug_file_writeln!(debug_file, "    {:?} -> {:?}", rule.lhs, rule.rhs);
+                // Derived Debug recurses through raw composite symbols.
+                // Validation below must get the chance to diagnose them.
+                if rule.rhs.iter().all(|s| {
+                    matches!(
+                        s,
+                        Symbol::Terminal(_)
+                            | Symbol::NonTerminal(_)
+                            | Symbol::External(_)
+                            | Symbol::Epsilon
+                    )
+                }) {
+                    debug_file_writeln!(debug_file, "    {:?} -> {:?}", rule.lhs, rule.rhs);
+                } else {
+                    debug_file_writeln!(debug_file, "    {:?} -> <unnormalized rule>", rule.lhs);
+                }
             }
 
             if let Some(name) = self.grammar.rule_names.get(symbol_id) {
@@ -389,7 +847,12 @@ impl BuildPipeline {
         );
     }
 
-    fn write_parse_table_debug(&self, parse_table: &ParseTable, debug_file: &mut Option<fs::File>) {
+    fn write_parse_table_debug(
+        &self,
+        parse_table: &ParseTable,
+        unmapped: &[&SymbolId],
+        debug_file: &mut Option<fs::File>,
+    ) {
         debug_file_writeln!(
             debug_file,
             "Debug: Parse table has {} states, {} symbols",
@@ -413,30 +876,22 @@ impl BuildPipeline {
             parse_table.goto_table.len()
         );
 
-        self.write_terminal_mapping_debug(parse_table, debug_file);
+        self.write_terminal_mapping_debug(unmapped, debug_file);
         self.write_action_table_debug(parse_table, debug_file);
-        self.write_state_zero_debug(parse_table);
     }
 
     fn write_terminal_mapping_debug(
         &self,
-        parse_table: &ParseTable,
+        unmapped_terminals: &[&SymbolId],
         debug_file: &mut Option<fs::File>,
     ) {
-        let unmapped_terminals: Vec<_> = self
-            .grammar
-            .tokens
-            .keys()
-            .filter(|token_id| !parse_table.symbol_to_index.contains_key(token_id))
-            .collect();
-
         if !unmapped_terminals.is_empty() {
             debug_file_writeln!(
                 debug_file,
                 "ERROR: {} terminals not in symbol_to_index:",
                 unmapped_terminals.len()
             );
-            for tid in &unmapped_terminals {
+            for tid in unmapped_terminals {
                 let name = self
                     .grammar
                     .tokens
@@ -445,10 +900,6 @@ impl BuildPipeline {
                     .unwrap_or("<unknown>");
                 debug_file_writeln!(debug_file, "  - Token {:?}: {}", tid, name);
             }
-            eprintln!(
-                "ERROR: {} terminals not mapped in parse table",
-                unmapped_terminals.len()
-            );
         }
     }
 
@@ -511,4 +962,31 @@ impl BuildPipeline {
             debug_trace!("WARNING: State 0 has no token actions - parser cannot accept input!");
         }
     }
+}
+
+/// The automaton appends an EOF symbol and an augmented start symbol.
+const MAX_AUTOMATON_SYMBOL: u16 = u16::MAX - 2;
+
+/// Refuse a grammar whose IDs leave no room for the automaton's own symbols
+/// before any set or table is computed.
+fn ensure_symbols_fit_automaton(grammar: &Grammar) -> Result<()> {
+    let highest = grammar
+        .tokens
+        .keys()
+        .chain(grammar.rules.keys())
+        .chain(grammar.rule_names.keys())
+        .chain(grammar.externals.iter().map(|external| &external.symbol_id))
+        .map(|symbol| symbol.0)
+        .max()
+        .unwrap_or(0);
+    if highest > MAX_AUTOMATON_SYMBOL {
+        return Err(adze_ir::GrammarError::SymbolSpaceExhausted).with_context(|| {
+            format!(
+                "grammar '{}' uses SymbolId {highest}, maximum {MAX_AUTOMATON_SYMBOL} \
+                 for parser generation (EOF and the augmented start need two more)",
+                grammar.name
+            )
+        });
+    }
+    Ok(())
 }

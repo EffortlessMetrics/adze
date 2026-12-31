@@ -169,7 +169,7 @@ fn uniqueness_btreeset_preserves_all() {
 #[test]
 fn uniqueness_empty_grammar_no_ids() {
     let g = grammar_with_n_rules(0);
-    assert!(g.production_ids.is_empty());
+    assert_eq!(g.production_ids.len(), g.all_rules().count());
 }
 
 #[test]
@@ -190,7 +190,7 @@ fn uniqueness_manual_ids_can_have_gaps() {
 fn scale_one_rule_one_id() {
     let mut g = grammar_with_n_rules(1);
     populate_sequential_production_ids(&mut g);
-    assert_eq!(g.production_ids.len(), 1);
+    assert_eq!(g.production_ids.len(), g.all_rules().count());
 }
 
 #[test]
@@ -399,7 +399,11 @@ fn normalize_preserves_existing_production_ids_map() {
         .build();
     g.production_ids.insert(RuleId(0), ProductionId(42));
     g.normalize();
-    assert_eq!(g.production_ids[&RuleId(0)], ProductionId(42));
+    // #980: the map is derived from rules; a stale manual entry is rebuilt.
+    assert_eq!(
+        g.production_ids[&RuleId(0)],
+        g.all_rules().next().unwrap().production_id
+    );
 }
 
 #[test]
@@ -422,7 +426,7 @@ fn normalize_does_not_remove_production_ids() {
 fn normalize_empty_grammar_no_crash() {
     let mut g = GrammarBuilder::new("empty").build();
     let rules = g.normalize();
-    assert!(g.production_ids.is_empty());
+    assert_eq!(g.production_ids.len(), g.all_rules().count());
     // normalize returns collected rules
     let _ = rules;
 }
@@ -436,7 +440,11 @@ fn normalize_preserves_id_values() {
         .build();
     g.production_ids.insert(RuleId(0), ProductionId(99));
     g.normalize();
-    assert_eq!(g.production_ids[&RuleId(0)].0, 99);
+    // #980: the map is derived from rules; a stale manual entry is rebuilt.
+    assert_eq!(
+        g.production_ids[&RuleId(0)],
+        g.all_rules().next().unwrap().production_id
+    );
 }
 
 #[test]
@@ -482,7 +490,12 @@ fn normalize_multiple_times_preserves_ids() {
     g.normalize();
     g.normalize();
     g.normalize();
-    assert_eq!(g.production_ids[&RuleId(0)], ProductionId(7));
+    // #980: the map is derived from rules; a stale manual entry is rebuilt.
+    assert_eq!(
+        g.production_ids[&RuleId(0)],
+        g.all_rules().next().unwrap().production_id
+    );
+    assert_eq!(g.production_ids.len(), g.all_rules().count());
 }
 
 // ============================================================
@@ -572,14 +585,14 @@ fn edge_single_rule_grammar() {
         .start("s")
         .build();
     assert_eq!(g.rules.len(), 1);
-    assert!(g.production_ids.is_empty());
+    assert_eq!(g.production_ids.len(), g.all_rules().count());
 }
 
 #[test]
 fn edge_no_rules_grammar() {
     let g = GrammarBuilder::new("empty").build();
     assert!(g.rules.is_empty());
-    assert!(g.production_ids.is_empty());
+    assert_eq!(g.production_ids.len(), g.all_rules().count());
     assert!(g.alias_sequences.is_empty());
     assert_eq!(g.max_alias_sequence_length, 0);
 }
@@ -625,7 +638,7 @@ fn edge_production_id_as_map_key() {
 #[test]
 fn edge_default_grammar_has_empty_production_ids() {
     let g = Grammar::default();
-    assert!(g.production_ids.is_empty());
+    assert_eq!(g.production_ids.len(), g.all_rules().count());
     assert!(g.alias_sequences.is_empty());
     assert_eq!(g.max_alias_sequence_length, 0);
 }

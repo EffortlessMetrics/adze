@@ -156,6 +156,9 @@ impl<'a> LanguageValidator<'a> {
         // Validate symbol metadata
         self.validate_symbol_metadata(&mut errors);
 
+        // Validate symbol name entries
+        self.validate_symbol_names(&mut errors);
+
         // Validate field names ordering
         self.validate_field_names(&mut errors);
 
@@ -190,6 +193,10 @@ impl<'a> LanguageValidator<'a> {
                 tables: table_state_count as u32,
             });
         }
+    }
+
+    fn symbol_count_matches_tables(&self) -> bool {
+        self.language.symbol_count == self.tables.symbol_count() as u32
     }
 
     fn validate_pointers(&self, errors: &mut Vec<ValidationError>) {
@@ -235,6 +242,18 @@ impl<'a> LanguageValidator<'a> {
             return;
         }
 
+        if self.language.symbol_count == 0 {
+            errors.push(ValidationError::InvalidSymbolMetadata {
+                symbol: 0,
+                reason: "symbol metadata must include EOF symbol".to_string(),
+            });
+            return;
+        }
+
+        if !self.symbol_count_matches_tables() {
+            return;
+        }
+
         // SAFETY: `symbol_metadata` was verified non-null above. The ABI contract
         // guarantees it points to `symbol_count` contiguous `SymbolMetadata` entries.
         // TODO(safety): We trust that `symbol_count` matches the actual allocation
@@ -255,24 +274,56 @@ impl<'a> LanguageValidator<'a> {
         }
     }
 
+    fn validate_symbol_names(&self, errors: &mut Vec<ValidationError>) {
+        if self.language.symbol_count == 0 || self.language.symbol_names.is_null() {
+            return;
+        }
+
+        if !self.symbol_count_matches_tables() {
+            return;
+        }
+
+        // SAFETY: `symbol_names` was verified non-null above. The ABI builder
+        // emits exactly `symbol_count` contiguous `*const c_char` pointers.
+        // This function only checks pointer validity and deliberately does not
+        // decode C strings from potentially corrupt foreign data.
+        unsafe {
+            let symbol_names = std::slice::from_raw_parts(
+                self.language.symbol_names,
+                self.language.symbol_count as usize,
+            );
+
+            if symbol_names.iter().any(|symbol_name| symbol_name.is_null()) {
+                errors.push(ValidationError::NullPointer("symbol_names entry"));
+            }
+        }
+    }
+
     fn validate_field_names(&self, errors: &mut Vec<ValidationError>) {
         if self.language.field_count == 0 || self.language.field_names.is_null() {
             return;
         }
 
-        // SAFETY: `field_names` was verified non-null above. The ABI contract guarantees
-        // it points to `field_count + 1` contiguous `*const c_char` pointers, each
+        // SAFETY: `field_names` was verified non-null above. The ABI builder
+        // emits exactly `field_count` contiguous `*const c_char` pointers, each
         // pointing to a valid null-terminated C string.
         // TODO(safety): We trust that each pointer in the slice is non-null and
         // points to a valid C string; a corrupt entry would cause UB in CStr::from_ptr.
         unsafe {
             let field_names = std::slice::from_raw_parts(
                 self.language.field_names,
-                self.language.field_count as usize + 1, // +1 for empty string at start
+                self.language.field_count as usize,
             );
 
+            for &field_name in field_names {
+                if field_name.is_null() {
+                    errors.push(ValidationError::NullPointer("field_names entry"));
+                    return;
+                }
+            }
+
             // Check lexicographic ordering
-            for i in 2..field_names.len() {
+            for i in 1..field_names.len() {
                 let prev = std::ffi::CStr::from_ptr(field_names[i - 1]);
                 let curr = std::ffi::CStr::from_ptr(field_names[i]);
 
@@ -332,16 +383,30 @@ impl<'a> LanguageValidator<'a> {
         }
     }
 
-    fn validate_table_dimensions(&self, _errors: &mut Vec<ValidationError>) {
-        // Validate based on whether we have small or large tables
-        if !self.language.small_parse_table.is_null() {
-            // Small table validation
-            let _expected_entries =
-                self.language.state_count as usize * self.language.symbol_count as usize;
-            // Additional validation would require accessing the actual table data
-        } else if !self.language.parse_table.is_null() {
-            // Large table validation
-            // Would need to check parse_actions array length matches compressed data
+    /// States below `large_state_count` index `parse_table`. The rest go through
+    /// `small_parse_table_map` into `small_parse_table`. Table lengths are not
+    /// stored in the language, so their contents cannot be checked here.
+    fn validate_table_dimensions(&self, errors: &mut Vec<ValidationError>) {
+        let language = self.language;
+        if language.large_state_count > language.state_count {
+            errors.push(ValidationError::TableDimensionMismatch {
+                expected: language.state_count as usize,
+                actual: language.large_state_count as usize,
+            });
+        }
+        if language.parse_table.is_null() && language.small_parse_table.is_null() {
+            return; // `validate_pointers` reports this.
+        }
+        if language.large_state_count > 0 && language.parse_table.is_null() {
+            errors.push(ValidationError::NullPointer("parse_table"));
+        }
+        if language.large_state_count < language.state_count {
+            if language.small_parse_table.is_null() {
+                errors.push(ValidationError::NullPointer("small_parse_table"));
+            }
+            if language.small_parse_table_map.is_null() {
+                errors.push(ValidationError::NullPointer("small_parse_table_map"));
+            }
         }
     }
 }
@@ -445,13 +510,10 @@ mod tests {
     #[test]
     fn test_field_names_without_productions_allow_null_field_maps() {
         let parse_table = [0u16];
-        let field_name_empty = b"\0";
         let field_name_value = b"value\0";
-        let field_names = [
-            field_name_empty.as_ptr().cast::<std::os::raw::c_char>(),
-            field_name_value.as_ptr().cast::<std::os::raw::c_char>(),
-        ];
-        let symbol_names = [std::ptr::null::<std::os::raw::c_char>()];
+        let field_names = [field_name_value.as_ptr().cast::<std::os::raw::c_char>()];
+        let symbol_name_eof = b"EOF\0";
+        let symbol_names = [symbol_name_eof.as_ptr().cast::<std::os::raw::c_char>()];
         let symbol_metadata = [TSSymbolMetadata {
             visible: false,
             named: false,
@@ -462,6 +524,7 @@ mod tests {
         language.state_count = 1;
         language.field_count = 1;
         language.production_id_count = 0;
+        language.large_state_count = 1;
         language.parse_table = parse_table.as_ptr();
         language.symbol_names = symbol_names.as_ptr();
         language.symbol_metadata = symbol_metadata.as_ptr();
@@ -475,9 +538,121 @@ mod tests {
     }
 
     #[test]
-    fn test_invalid_field_map_field_id_rejected() {
+    fn test_null_field_name_entry_is_rejected_before_cstr_decode() {
+        let parse_table = [0u16];
+        let field_names = [std::ptr::null::<std::os::raw::c_char>()];
+        let symbol_name_eof = b"EOF\0";
+        let symbol_names = [symbol_name_eof.as_ptr().cast::<std::os::raw::c_char>()];
+        let symbol_metadata = [TSSymbolMetadata {
+            visible: false,
+            named: false,
+        }];
+
+        let mut language = create_test_language();
+        language.symbol_count = 1;
+        language.state_count = 1;
+        language.field_count = 1;
+        language.production_id_count = 0;
+        language.large_state_count = 1;
+        language.parse_table = parse_table.as_ptr();
+        language.symbol_names = symbol_names.as_ptr();
+        language.symbol_metadata = symbol_metadata.as_ptr();
+        language.field_names = field_names.as_ptr();
+
+        let tables = CompressedParseTable::new_for_testing(1, 1);
+        let validator = LanguageValidator::new(&language, &tables);
+        let errors = validator.validate().unwrap_err();
+
+        assert!(errors.contains(&ValidationError::NullPointer("field_names entry")));
+    }
+
+    #[test]
+    fn test_field_name_sorting_checks_first_real_pair() {
+        let parse_table = [0u16];
+        let field_name_zebra = b"zebra\0";
+        let field_name_apple = b"apple\0";
+        let field_names = [
+            field_name_zebra.as_ptr().cast::<std::os::raw::c_char>(),
+            field_name_apple.as_ptr().cast::<std::os::raw::c_char>(),
+        ];
+        let symbol_name_eof = b"EOF\0";
+        let symbol_names = [symbol_name_eof.as_ptr().cast::<std::os::raw::c_char>()];
+        let symbol_metadata = [TSSymbolMetadata {
+            visible: false,
+            named: false,
+        }];
+
+        let mut language = create_test_language();
+        language.symbol_count = 1;
+        language.state_count = 1;
+        language.field_count = 2;
+        language.production_id_count = 0;
+        language.large_state_count = 1;
+        language.parse_table = parse_table.as_ptr();
+        language.symbol_names = symbol_names.as_ptr();
+        language.symbol_metadata = symbol_metadata.as_ptr();
+        language.field_names = field_names.as_ptr();
+
+        let tables = CompressedParseTable::new_for_testing(1, 1);
+        let validator = LanguageValidator::new(&language, &tables);
+        let errors = validator.validate().unwrap_err();
+
+        assert!(errors.contains(&ValidationError::FieldNamesNotSorted));
+    }
+
+    #[test]
+    fn test_null_symbol_name_entry_is_rejected() {
         let parse_table = [0u16];
         let symbol_names = [std::ptr::null::<std::os::raw::c_char>()];
+        let symbol_metadata = [TSSymbolMetadata {
+            visible: false,
+            named: false,
+        }];
+
+        let mut language = create_test_language();
+        language.symbol_count = 1;
+        language.state_count = 1;
+        language.large_state_count = 1;
+        language.parse_table = parse_table.as_ptr();
+        language.symbol_names = symbol_names.as_ptr();
+        language.symbol_metadata = symbol_metadata.as_ptr();
+
+        let tables = CompressedParseTable::new_for_testing(1, 1);
+        let validator = LanguageValidator::new(&language, &tables);
+        let errors = validator.validate().unwrap_err();
+
+        assert!(errors.contains(&ValidationError::NullPointer("symbol_names entry")));
+    }
+
+    #[test]
+    fn test_zero_symbol_count_rejects_missing_eof_metadata() {
+        let parse_table = [0u16];
+        let symbol_names: [*const std::os::raw::c_char; 0] = [];
+        let symbol_metadata: [TSSymbolMetadata; 0] = [];
+
+        let mut language = create_test_language();
+        language.symbol_count = 0;
+        language.state_count = 1;
+        language.large_state_count = 1;
+        language.parse_table = parse_table.as_ptr();
+        language.symbol_names = symbol_names.as_ptr();
+        language.symbol_metadata = symbol_metadata.as_ptr();
+
+        let tables = CompressedParseTable::new_for_testing(0, 1);
+        let validator = LanguageValidator::new(&language, &tables);
+        let errors = validator.validate().unwrap_err();
+
+        assert!(errors.contains(&ValidationError::InvalidSymbolMetadata {
+            symbol: 0,
+            reason: "symbol metadata must include EOF symbol".to_string(),
+        }));
+    }
+
+    #[test]
+    fn test_invalid_field_map_field_id_rejected() {
+        let parse_table = [0u16];
+        let symbol_name_eof = b"EOF\0";
+        let symbol_names = [symbol_name_eof.as_ptr().cast::<std::os::raw::c_char>()];
         let symbol_metadata = [TSSymbolMetadata {
             visible: false,
             named: false,
@@ -491,6 +666,7 @@ mod tests {
         language.state_count = 1;
         language.field_count = 1;
         language.production_id_count = 1;
+        language.large_state_count = 1;
         language.parse_table = parse_table.as_ptr();
         language.symbol_names = symbol_names.as_ptr();
         language.symbol_metadata = symbol_metadata.as_ptr();

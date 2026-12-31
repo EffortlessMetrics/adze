@@ -44,14 +44,40 @@ pub trait Lexer {
     /// Get the next byte at the current position
     fn lookahead(&self) -> Option<u8>;
 
+    /// Peek at the byte `n` positions ahead without advancing.
+    ///
+    /// `lookahead_n(0)` is equivalent to `lookahead()`. Returns `None` if the
+    /// position is at or past EOF. This lets scanners recognize multi-byte
+    /// token openers (e.g. Python triple-quotes) without destructively
+    /// advancing and then having no way to rewind on a failed match.
+    fn lookahead_n(&self, n: usize) -> Option<u8>;
+
     /// Advance the lexer by n bytes
     fn advance(&mut self, n: usize);
+
+    /// Advance over a prefix outside the emitted token. The total byte
+    /// count returned in ScanResult still includes this prefix. Callers
+    /// that track token spans start a new token after advancing, even when n is zero.
+    fn skip_bytes(&mut self, n: usize) {
+        self.advance(n);
+    }
 
     /// Mark the end of the current token
     fn mark_end(&mut self);
 
     /// Get the current column position
     fn column(&self) -> usize;
+
+    /// Byte offset from the line start for Adze's byte-oriented C interface.
+    /// Override this when the Rust scanner's column uses a different unit.
+    fn byte_column(&self) -> usize {
+        self.column()
+    }
+
+    /// Whether the next byte begins an explicitly included source range.
+    fn is_at_included_range_start(&self) -> bool {
+        false
+    }
 
     /// Check if at end of file
     fn is_eof(&self) -> bool;

@@ -1,10 +1,45 @@
 // runtime/examples/external_scanner_demo.rs
 use std::panic::{self, AssertUnwindSafe};
 
-use adze::pure_external_scanner::{ExternalScanner, ExternalScannerRegistry, Lexer};
-use adze_python::grammar_python::LANGUAGE as PY_LANGUAGE;
+use adze_python_subset::grammar_python_subset::LANGUAGE as PY_LANGUAGE;
 
-#[derive(Default)]
+// Minimal inline surface for the deleted legacy `pure_external_scanner`
+// module (production scanners live in `adze::scanners` + streaming paths).
+// Kept only so this demo still compiles.
+pub trait ExternalScanner: Send + Sync {
+    fn scan(&mut self, lexer: &mut Lexer, valid_symbols: &[bool]) -> bool;
+
+    fn serialize(&self, _buffer: &mut [u8]) -> usize {
+        0
+    }
+
+    fn deserialize(&mut self, _buffer: &[u8]) {}
+}
+
+pub struct Lexer;
+
+pub struct ExternalScannerRegistry {
+    scanners: Vec<(String, Box<dyn ExternalScanner>)>,
+}
+
+impl Default for ExternalScannerRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExternalScannerRegistry {
+    pub fn new() -> Self {
+        ExternalScannerRegistry {
+            scanners: Vec::new(),
+        }
+    }
+
+    pub fn register(&mut self, name: String, scanner: Box<dyn ExternalScanner>) {
+        self.scanners.push((name, scanner));
+    }
+}
+
 struct PythonStringsScanner;
 
 impl ExternalScanner for PythonStringsScanner {
@@ -36,7 +71,7 @@ fn main() {
     println!("A✓");
 
     println!("B: creating registry");
-    let mut registry = match panic::catch_unwind(|| ExternalScannerRegistry::default()) {
+    let mut registry = match panic::catch_unwind(ExternalScannerRegistry::default) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("PANIC at B (registry::default): {e:?}");
@@ -47,10 +82,7 @@ fn main() {
 
     println!("C: registering scanner as \"python_strings\"");
     let res_c = panic::catch_unwind(AssertUnwindSafe(|| {
-        registry.register(
-            "python_strings".to_string(),
-            Box::new(PythonStringsScanner::default()),
-        );
+        registry.register("python_strings".to_string(), Box::new(PythonStringsScanner));
     }));
     if let Err(e) = res_c {
         eprintln!("PANIC at C (registry::register): {e:?}");

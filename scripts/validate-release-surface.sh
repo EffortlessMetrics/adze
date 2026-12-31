@@ -2,9 +2,12 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 STRICT_PUBLISH_SURFACE="${STRICT_PUBLISH_SURFACE:-0}"
+RELEASE_GRAPH_ARTIFACT="${RELEASE_GRAPH_ARTIFACT:-${ROOT_DIR}/policy/release-graph.toml}"
 RELEASE_CRATE_FILE="${RELEASE_CRATE_FILE:-${SCRIPT_DIR}/release-crates.txt}"
 RELEASE_SURFACE_MODE="${RELEASE_SURFACE_MODE:-fixed}"
+RELEASE_SURFACE_MODE="${RELEASE_SURFACE_MODE,,}"
 PACKAGE_BOUNDARY_RELEASE_GATE="${PACKAGE_BOUNDARY_RELEASE_GATE:-0}"
 
 boundary_gate="${PACKAGE_BOUNDARY_RELEASE_GATE,,}"
@@ -40,13 +43,14 @@ print("Package-boundary release gate passed: no owner-module migration targets r
 PY
 fi
 
-mapfile -t ALLOWED_CRATES < <(RELEASE_SURFACE_MODE="$RELEASE_SURFACE_MODE" \
-  RELEASE_CRATE_FILE="$RELEASE_CRATE_FILE" "${SCRIPT_DIR}/release-surface.sh")
-if [[ ${#ALLOWED_CRATES[@]} -eq 0 ]]; then
+graph="$(RELEASE_SURFACE_MODE="$RELEASE_SURFACE_MODE" \
+  RELEASE_CRATE_FILE="$RELEASE_CRATE_FILE" "${SCRIPT_DIR}/release-surface.sh")"
+mapfile -t ALLOWED_CRATES <<<"$graph"
+if [[ -z "$graph" ]]; then
   echo "::error::Release surface is empty (mode: ${RELEASE_SURFACE_MODE})." >&2
   exit 1
 fi
-METADATA_JSON="$(cargo metadata --no-deps --format-version 1)"
+METADATA_JSON="$(cargo metadata --locked --no-deps --format-version 1)"
 if ! jq -e '.packages | length > 0' <<<"$METADATA_JSON" >/dev/null 2>&1; then
   echo "::error::Unable to load cargo metadata JSON for release-surface validation." >&2
   exit 1
@@ -71,6 +75,15 @@ declare -A SEEN_ALLOWED=()
 
 extra_publishable=()
 
+stances="$(jq -r '
+  .packages[] |
+  .publish as $publish |
+  (if $publish == null then true
+   elif $publish == true then true
+   elif (($publish | type) == "array" and (($publish | index("crates-io")) != null)) then true
+   else false end) as $is_publishable |
+  "\(.name)\t\(.manifest_path)\t\($is_publishable)"' <<<"$METADATA_JSON")"
+stances="${stances//$'\r'/}"
 while IFS=$'\t' read -r crate manifest_path publishable; do
   if [[ "$publishable" == "false" ]]; then
     if [[ "$RELEASE_SURFACE_MODE" == "fixed" && -n "${ALLOWLIST[$crate]+x}" ]]; then
@@ -93,18 +106,21 @@ while IFS=$'\t' read -r crate manifest_path publishable; do
   fi
 
   SEEN_ALLOWED["$crate"]=1
-done < <(jq -r '
-  .packages[] |
-  .publish as $publish |
-  (if $publish == null then true
-   elif $publish == true then true
-   elif (($publish | type) == "array" and (($publish | index("crates.io")) != null)) then true
-   else false end) as $is_publishable |
-  "\(.name)\t\(.manifest_path)\t\($is_publishable)"' <<<"$METADATA_JSON")
+done <<<"$stances"
 
 # Validate allowlist order against workspace dependency graph for normal/build dependencies.
 if [[ "$RELEASE_SURFACE_MODE" == "fixed" ]]; then
+  edges="$(jq -r '
+    def path: gsub("\\\\"; "/");
+    INDEX(.packages[]; .name) as $members |
+    .packages[] as $pkg | $pkg.dependencies[]? |
+    select(.kind != "dev" and (.optional | not) and .path != null) |
+    select($members[.name] != null) |
+    select((.path | path) + "/Cargo.toml" == ($members[.name].manifest_path | path)) |
+    "\($pkg.name)\t\(.name)"' <<<"$METADATA_JSON")"
+  edges="${edges//$'\r'/}"
   while IFS=$'\t' read -r crate dep; do
+    [[ -z "$crate" || -z "$dep" ]] && continue
     [[ -z "${ALLOWLIST[$crate]+x}" ]] && continue
     [[ -z "${ALLOWLIST[$dep]+x}" ]] && continue
     [[ "$crate" == "$dep" ]] && continue
@@ -115,7 +131,7 @@ if [[ "$RELEASE_SURFACE_MODE" == "fixed" ]]; then
       echo "::error::Allowlist order violation: '$dep' must be published before '$crate'" >&2
       has_failure=1
     fi
-  done < <(jq -r '.packages[] as $pkg | $pkg.name as $crate | $pkg.dependencies[]? | select((.kind // ["normal"]) | index("dev") | not) | select((.optional // false) | not) | "\($crate)\t\(.name)"' <<<"$METADATA_JSON")
+  done <<<"$edges"
 fi
 
 for crate in "${ALLOWED_CRATES[@]}"; do
@@ -128,11 +144,11 @@ done
 if [[ "$RELEASE_SURFACE_MODE" == "fixed" && $has_failure == 0 ]] && (( ${#extra_publishable[@]} > 0 )); then
   extra_count="${#extra_publishable[@]}"
   if (( extra_count <= 12 )); then
-    echo "::warning::Extra publishable crates are not in ${RELEASE_CRATE_FILE}: ${extra_publishable[*]}" >&2
+    echo "::warning::Extra publishable crates are not in ${RELEASE_GRAPH_ARTIFACT}: ${extra_publishable[*]}" >&2
   else
     shown=("${extra_publishable[@]:0:12}")
     remaining=$(( extra_count - 12 ))
-    echo "::warning::Extra publishable crates are not in ${RELEASE_CRATE_FILE}: ${shown[*]}" >&2
+    echo "::warning::Extra publishable crates are not in ${RELEASE_GRAPH_ARTIFACT}: ${shown[*]}" >&2
     echo "::warning::... and ${remaining} more publishable crates" >&2
   fi
 fi

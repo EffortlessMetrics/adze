@@ -32,6 +32,11 @@ pub trait ForestView: sealed::Sealed + Send + Sync {
     fn span(&self, id: u32) -> Span;
     /// Children chosen for the best family.
     fn best_children(&self, id: u32) -> &[u32];
+    /// Recovery metadata for a node id (missing terminals, error chunks, cost).
+    fn error_meta(&self, id: u32) -> crate::parse_forest::ErrorMeta {
+        let _ = id;
+        crate::parse_forest::ErrorMeta::default()
+    }
 }
 
 /// Test hooks for Forest (only available in test builds).
@@ -45,14 +50,68 @@ pub struct ForestTestHooks {
 /// Opaque forest handle exported to consumers via trait object.
 pub struct Forest {
     pub(crate) view: Box<dyn ForestView>,
+    // The driver creates one node per reduction. Terminals have no rule.
+    // Constructed forests predate this information and leave the vector empty.
+    pub(crate) reductions: Vec<Option<adze_ir::RuleId>>,
+    // Later derivations of nodes that have more than one, with the rule of
+    // each. Empty for unambiguous and constructed forests.
+    pub(crate) packed: std::collections::HashMap<u32, Vec<(Vec<u32>, adze_ir::RuleId)>>,
+    // None for constructed forests. Generated streaming tables have
+    // identity columns, so their map is empty and needs no allocation.
+    pub(crate) columns: Option<std::collections::BTreeMap<adze_ir::SymbolId, usize>>,
     #[cfg(any(test, feature = "test-api", feature = "test_helpers"))]
     pub(crate) test_hooks: Option<ForestTestHooks>,
 }
 
 impl Forest {
+    /// Resolve a driver symbol to its original table column. For decoded
+    /// tables, a public symbol ID need not be its column number. A
+    /// constructed forest has no driving table.
+    #[doc(hidden)]
+    pub fn symbol_column(&self, symbol: adze_ir::SymbolId) -> Option<usize> {
+        let columns = self.columns.as_ref()?;
+        Some(
+            columns
+                .get(&symbol)
+                .copied()
+                .unwrap_or_else(|| usize::from(symbol.0)),
+        )
+    }
+
+    /// The syntax rule that created this node, in the driving table's
+    /// RuleId space. A terminal, unknown ID or manually constructed forest
+    /// has no recorded reduction. Never infer it from the node shape.
+    #[doc(hidden)]
+    pub fn reduction_rule(&self, id: u32) -> Option<adze_ir::RuleId> {
+        self.reductions.get(id as usize).copied().flatten()
+    }
+
+    /// Whether any node has more than one derivation. Distinct parses can
+    /// also appear as separate roots.
+    #[doc(hidden)]
+    pub fn is_packed(&self) -> bool {
+        !self.packed.is_empty()
+    }
+
+    /// Children and rule of each derivation after the one reported by
+    /// [`ForestView::best_children`] and [`Self::reduction_rule`]. Every
+    /// derivation of a node covers the same span.
+    #[doc(hidden)]
+    pub fn later_derivations(&self, id: u32) -> &[(Vec<u32>, adze_ir::RuleId)] {
+        self.packed.get(&id).map_or(&[], Vec::as_slice)
+    }
+
     /// Returns a read-only view of the parse forest.
     pub fn view(&self) -> &dyn ForestView {
         &*self.view
+    }
+
+    /// Wrap a constructed [`crate::parse_forest::ParseForest`] for adapter/unit tests (#930).
+    ///
+    /// Not part of the supported runtime surface; intended for constructed-forest
+    /// proof and harnesses only.
+    pub fn from_parse_forest_for_test(forest: crate::parse_forest::ParseForest) -> Self {
+        crate::driver::Driver::wrap_forest(forest)
     }
 
     /// Test helper: returns (has_error_chunks, missing_terminals, total_error_cost)

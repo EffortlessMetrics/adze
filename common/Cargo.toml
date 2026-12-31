@@ -1,13 +1,12 @@
 [package]
 name = "adze-common"
-version = "0.8.0-dev"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.95.0"
 authors = ["Steven Zimmerman, CPA"]
 description = "Shared grammar expansion logic for the Adze macro and tool crates"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/effortlessmetrics/adze"
-homepage = "https://github.com/effortlessmetrics/adze"
 documentation = "https://docs.rs/adze-common"
 readme = "README.md"
 publish = true
@@ -25,13 +24,13 @@ path = "src/lib.rs"
 strict_docs = [] # Enable strict documentation requirements
 
 [dependencies]
-adze-common-type-ops-core = { version = "0.1.0", path = "../crates/common-type-ops-core" }
-syn = { version = "2", features = [ "full", "extra-traits" ] }
-quote = "1"
+adze-common-type-ops-core = { version = "0.10.0", path = "../crates/common-type-ops-core" }
+syn = { workspace = true }
+quote = { workspace = true }
 
 [dev-dependencies]
-proptest = "1.4"
-proc-macro2 = "1"
+proptest = { workspace = true }
+proc-macro2 = { workspace = true }
 insta = { workspace = true }
 serde_json = { workspace = true }
 regex = { workspace = true }

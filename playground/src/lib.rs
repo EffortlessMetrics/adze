@@ -1,13 +1,14 @@
 // Interactive grammar playground for adze
 // Provides web-based and CLI interfaces for testing grammars
 
-use adze_glr_core::ParseTable;
 use adze_ir::Grammar;
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 pub mod analyzer;
+pub mod arithmetic;
 pub mod cli;
 pub mod visualizer;
 pub mod web;
@@ -16,18 +17,28 @@ pub mod web;
 #[derive(Debug, Clone)]
 pub struct PlaygroundSession {
     grammar: Grammar,
-    #[allow(dead_code)]
-    parse_table: Option<ParseTable>,
+    backend: Backend,
     test_cases: Vec<TestCase>,
     analysis_cache: HashMap<String, AnalysisResult>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Unavailable,
+    Arithmetic,
+}
+
+pub const MAX_TESTS: usize = 100;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TestCase {
     pub name: String,
     pub input: String,
+    #[serde(alias = "expected")]
     pub expected_tree: Option<String>,
     pub should_pass: bool,
+    #[serde(default)]
     pub tags: Vec<String>,
 }
 
@@ -37,8 +48,56 @@ pub struct ParseResult {
     pub tree: Option<String>,
     pub errors: Vec<ParseError>,
     pub timing: ParseTiming,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection: Option<arithmetic::Inspection>,
     pub visualization: Option<String>,
+    /// True when no parser backend executed at all. An unavailable result
+    /// must never be counted as a passing (or genuinely failing) parse.
+    #[serde(default)]
+    pub unavailable: bool,
 }
+
+impl ParseResult {
+    /// An unavailable parser cannot satisfy a negative test.
+    pub fn satisfies(&self, case: &TestCase) -> bool {
+        self.mismatch(case).is_none()
+    }
+
+    fn mismatch(&self, case: &TestCase) -> Option<&'static str> {
+        if self.unavailable {
+            Some("The parser was unavailable.")
+        } else if self.success != case.should_pass {
+            Some(if self.success {
+                "Expected a failure, but the expression parsed successfully."
+            } else {
+                "Expected a valid expression, but parsing or extraction failed."
+            })
+        } else if case
+            .expected_tree
+            .as_ref()
+            .is_some_and(|expected| self.tree.as_ref() != Some(expected))
+        {
+            Some("The selected tree differs from the expected tree.")
+        } else {
+            None
+        }
+    }
+}
+
+/// Shared test verdict for the command line and local web server.
+#[derive(Debug, Serialize)]
+pub struct TestReport {
+    pub test: TestCase,
+    pub result: ParseResult,
+    pub passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mismatch: Option<&'static str>,
+}
+
+/// Message reported when a parse is requested but no parser backend is
+/// connected to the session.
+pub const BACKEND_UNAVAILABLE_MESSAGE: &str =
+    "playground parser backend unavailable: no generated parser is connected to this session";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParseError {
@@ -49,17 +108,24 @@ pub struct ParseError {
     pub length: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Only measured phases are present. The bundled grammar measures the whole operation.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ParseTiming {
-    pub lexing_ms: f64,
-    pub parsing_ms: f64,
-    pub total_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lexing_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parsing_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalysisResult {
     pub grammar_stats: GrammarStats,
+    /// Parse table cells with more than one action.
     pub conflicts: Vec<Conflict>,
+    /// Always empty. A conflict does not prove that an input is ambiguous,
+    /// and the analyzer does not search for one.
     pub ambiguities: Vec<Ambiguity>,
     pub suggestions: Vec<Suggestion>,
 }
@@ -116,42 +182,51 @@ impl PlaygroundSession {
     pub fn new(grammar: Grammar) -> Self {
         Self {
             grammar,
-            parse_table: None,
+            backend: Backend::Unavailable,
             test_cases: Vec::new(),
             analysis_cache: HashMap::new(),
         }
     }
 
-    /// Initialize the parse table
+    /// A real generated parser. A session constructed from bare IR remains unavailable.
+    pub fn arithmetic() -> Self {
+        Self {
+            backend: Backend::Arithmetic,
+            ..Self::new(Grammar::new(arithmetic::NAME.to_owned()))
+        }
+    }
+
+    /// Generated tables are built into the selected parser.
     pub fn initialize(&mut self) -> Result<()> {
-        // TODO: Implement parse table building when API is stable
-        // For now, we'll use a placeholder implementation
+        ensure!(
+            self.backend == Backend::Arithmetic,
+            BACKEND_UNAVAILABLE_MESSAGE
+        );
         Ok(())
     }
 
-    /// Parse input text
+    /// Parse once, then inspect the syntax and extract the Rust value.
     pub fn parse(&self, input: &str) -> Result<ParseResult> {
-        let start_time = std::time::Instant::now();
-
-        // Placeholder for actual parsing
-        let parse_time = start_time.elapsed();
-
-        Ok(ParseResult {
-            success: true,
-            tree: Some(format!("(program {})", input)),
-            errors: Vec::new(),
-            timing: ParseTiming {
-                lexing_ms: 0.5,
-                parsing_ms: parse_time.as_secs_f64() * 1000.0,
-                total_ms: parse_time.as_secs_f64() * 1000.0,
-            },
-            visualization: None,
-        })
+        match self.backend {
+            Backend::Arithmetic => arithmetic::parse(input),
+            Backend::Unavailable => anyhow::bail!(BACKEND_UNAVAILABLE_MESSAGE),
+        }
     }
 
-    /// Add a test case
+    /// Add a case for an in-process caller without checking session limits.
+    /// Interactive callers should use [Self::try_add_test_case].
     pub fn add_test_case(&mut self, test_case: TestCase) {
         self.test_cases.push(test_case);
+    }
+
+    /// Validate a case before adding it to an interactive session.
+    pub fn try_add_test_case(&mut self, case: TestCase) -> Result<()> {
+        self.test_cases.push(case);
+        if let Err(error) = validate_cases(&self.test_cases) {
+            self.test_cases.pop();
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Run all test cases
@@ -169,20 +244,75 @@ impl PlaygroundSession {
                         offset: 0,
                         length: 0,
                     }],
-                    timing: ParseTiming {
-                        lexing_ms: 0.0,
-                        parsing_ms: 0.0,
-                        total_ms: 0.0,
-                    },
+                    timing: ParseTiming::default(),
+                    inspection: None,
                     visualization: None,
+                    unavailable: true,
                 });
                 (test.clone(), result)
             })
             .collect()
     }
 
+    pub fn test_reports(&self) -> Vec<TestReport> {
+        self.run_tests()
+            .into_iter()
+            .map(|(test, result)| {
+                let mismatch = result.mismatch(&test);
+                TestReport {
+                    passed: mismatch.is_none(),
+                    mismatch,
+                    test,
+                    result,
+                }
+            })
+            .collect()
+    }
+
+    /// Run a non-empty test suite and return failure on any unmet expectation.
+    pub fn check_tests(&self, json: bool) -> Result<()> {
+        let reports = self.test_reports();
+        ensure!(
+            !reports.is_empty(),
+            "No tests to run. Add at least one case."
+        );
+        if json {
+            println!("{}", serde_json::to_string(&reports)?);
+        } else {
+            for TestReport {
+                test,
+                result,
+                passed,
+                mismatch,
+            } in &reports
+            {
+                let status = if result.unavailable {
+                    "UNAVAILABLE"
+                } else if *passed {
+                    "PASS"
+                } else {
+                    "FAIL"
+                };
+                println!("{status}  {}", test.name);
+                if let Some(reason) = mismatch {
+                    println!("  {reason}");
+                    for error in &result.errors {
+                        println!("  {}", error.message);
+                    }
+                }
+            }
+        }
+        let failed = reports.iter().filter(|report| !report.passed).count();
+        ensure!(failed == 0, "{failed} playground test(s) failed.");
+        Ok(())
+    }
+
     /// Analyze the grammar
     pub fn analyze_grammar(&mut self) -> Result<&AnalysisResult> {
+        ensure!(
+            self.backend != Backend::Arithmetic,
+            "Grammar analysis needs IR, which is unavailable for the bundled parser."
+        );
         let cache_key = format!("{:?}", self.grammar);
 
         if !self.analysis_cache.contains_key(&cache_key) {
@@ -190,7 +320,9 @@ impl PlaygroundSession {
             self.analysis_cache.insert(cache_key.clone(), analysis);
         }
 
-        Ok(self.analysis_cache.get(&cache_key).unwrap())
+        self.analysis_cache
+            .get(&cache_key)
+            .context("Missing grammar analysis")
     }
 
     /// Generate visualization
@@ -211,10 +343,47 @@ impl PlaygroundSession {
 
     /// Import session data
     pub fn import(&mut self, data: &str) -> Result<()> {
-        let export: PlaygroundExport = serde_json::from_str(data)?;
-        self.test_cases = export.test_cases;
+        let cases = if data.trim_start().starts_with('[') {
+            serde_json::from_str::<Vec<TestCase>>(data).context("Invalid JSON test array")?
+        } else {
+            let export: PlaygroundExport = serde_json::from_str(data)
+                .context("Expected a JSON test array or an exported session")?;
+            ensure!(
+                export.grammar_name == self.grammar.name,
+                "The saved session uses a different grammar."
+            );
+            export.test_cases
+        };
+        if self.backend == Backend::Arithmetic {
+            validate_cases(&cases)?;
+        }
+        self.test_cases = cases;
         Ok(())
     }
+}
+
+fn validate_cases(cases: &[TestCase]) -> Result<()> {
+    ensure!(
+        cases.len() <= MAX_TESTS,
+        "Keep at most {MAX_TESTS} test cases per session."
+    );
+    let mut names = std::collections::HashSet::new();
+    for case in cases {
+        let name = &case.name;
+        ensure!(
+            !name.is_empty()
+                && name.len() <= 120
+                && name.trim() == name
+                && !name.contains(char::is_control),
+            "Use a single-line test name of 1 to 120 UTF-8 bytes without surrounding whitespace."
+        );
+        ensure!(
+            names.insert(name),
+            "There is already a test named {name:?}."
+        );
+        arithmetic::check_input(&case.input)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -227,7 +396,7 @@ struct PlaygroundExport {
 /// Interactive grammar playground builder
 pub struct PlaygroundBuilder {
     grammar_path: Option<String>,
-    test_file: Option<String>,
+    test_file: Option<PathBuf>,
     output_dir: Option<String>,
     features: Vec<PlaygroundFeature>,
 }
@@ -262,7 +431,7 @@ impl PlaygroundBuilder {
         self
     }
 
-    pub fn tests(mut self, path: impl Into<String>) -> Self {
+    pub fn tests(mut self, path: impl Into<PathBuf>) -> Self {
         self.test_file = Some(path.into());
         self
     }
@@ -277,20 +446,30 @@ impl PlaygroundBuilder {
         self
     }
 
-    pub fn build(self) -> Result<()> {
-        // Load grammar
-        let grammar = self.load_grammar()?;
-        let mut session = PlaygroundSession::new(grammar);
-        session.initialize()?;
-
-        // Load test cases if provided
-        if let Some(ref test_file) = self.test_file {
-            let tests = self.load_tests(test_file)?;
-            for test in tests {
-                session.add_test_case(test);
-            }
+    /// Load a test file into the bundled session, without silently substituting
+    /// a demo grammar for a user-supplied path.
+    pub fn session(&self) -> Result<PlaygroundSession> {
+        ensure!(
+            self.grammar_path.is_none(),
+            "Custom grammars are unavailable in this playground. Use `adze parse <grammar.rs> <input.txt>` for your own grammar."
+        );
+        ensure!(
+            self.output_dir.is_none(),
+            "Automatic output directories are unavailable. Export the session or use `test --format json`."
+        );
+        let mut session = PlaygroundSession::arithmetic();
+        if let Some(path) = &self.test_file {
+            let data = std::fs::read_to_string(path)
+                .with_context(|| format!("Could not read tests from {}", path.display()))?;
+            session
+                .import(&data)
+                .with_context(|| format!("Invalid test file {}", path.display()))?;
         }
+        Ok(session)
+    }
 
+    pub fn build(self) -> Result<()> {
+        let session = self.session()?;
         // Launch features
         for feature in self.features {
             match feature {
@@ -301,36 +480,15 @@ impl PlaygroundBuilder {
                     cli::run_interactive(session.clone())?;
                 }
                 PlaygroundFeature::Visualization => {
-                    // Enable visualization in session
+                    anyhow::bail!("Inspect syntax in the web playground.")
                 }
                 PlaygroundFeature::Analysis => {
-                    let analysis = session.analyze_grammar()?;
-                    println!("Grammar Analysis: {:?}", analysis);
+                    anyhow::bail!("Grammar IR analysis is unavailable for the bundled parser.")
                 }
-                PlaygroundFeature::TestRunner => {
-                    let results = session.run_tests();
-                    for (test, result) in results {
-                        println!(
-                            "{}: {}",
-                            test.name,
-                            if result.success { "PASS" } else { "FAIL" }
-                        );
-                    }
-                }
+                PlaygroundFeature::TestRunner => session.check_tests(false)?,
             }
         }
-
         Ok(())
-    }
-
-    fn load_grammar(&self) -> Result<Grammar> {
-        // Placeholder - would load from file
-        Ok(Grammar::default())
-    }
-
-    fn load_tests(&self, _path: &str) -> Result<Vec<TestCase>> {
-        // Placeholder - would load from file
-        Ok(vec![])
     }
 }
 
@@ -356,6 +514,48 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_without_backend_reports_unavailable_not_success() {
+        let session = PlaygroundSession::new(Grammar::default());
+
+        for input in ["1 + 2", "this is not valid !!!"] {
+            let error = session
+                .parse(input)
+                .expect_err("no backend is connected, so parse must not report success");
+            assert!(
+                error.to_string().contains("backend unavailable"),
+                "error should name the unavailable backend: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_run_tests_marks_unavailable_results_distinctly() {
+        let mut session = PlaygroundSession::new(Grammar::default());
+        session.add_test_case(TestCase {
+            name: "expects-pass".to_string(),
+            input: "1 + 2".to_string(),
+            expected_tree: None,
+            should_pass: true,
+            tags: vec![],
+        });
+        session.add_test_case(TestCase {
+            name: "expects-fail".to_string(),
+            input: "!!!".to_string(),
+            expected_tree: None,
+            should_pass: false,
+            tags: vec![],
+        });
+
+        let results = session.run_tests();
+        assert_eq!(results.len(), 2);
+        for (_, result) in &results {
+            assert!(result.unavailable, "no backend ran for any test case");
+            assert!(!result.success, "unavailable must not look like success");
+            assert!(result.tree.is_none(), "unavailable must not invent a tree");
+        }
+    }
+
+    #[test]
     fn test_test_case_creation() {
         let test_case = TestCase {
             name: "test-case".to_string(),
@@ -378,18 +578,20 @@ mod tests {
             success: true,
             tree: Some("(program)".to_string()),
             errors: vec![],
+            inspection: None,
             timing: ParseTiming {
-                lexing_ms: 0.5,
-                parsing_ms: 1.0,
-                total_ms: 1.5,
+                lexing_ms: Some(0.5),
+                parsing_ms: Some(1.0),
+                total_ms: Some(1.5),
             },
             visualization: None,
+            unavailable: false,
         };
 
         assert!(result.success);
         assert_eq!(result.tree, Some("(program)".to_string()));
         assert!(result.errors.is_empty());
-        assert_eq!(result.timing.total_ms, 1.5);
+        assert_eq!(result.timing.total_ms, Some(1.5));
     }
 
     #[test]
@@ -404,12 +606,14 @@ mod tests {
                 offset: 5,
                 length: 1,
             }],
+            inspection: None,
             timing: ParseTiming {
-                lexing_ms: 0.2,
-                parsing_ms: 0.3,
-                total_ms: 0.5,
+                lexing_ms: Some(0.2),
+                parsing_ms: Some(0.3),
+                total_ms: Some(0.5),
             },
             visualization: None,
+            unavailable: false,
         };
 
         assert!(!result.success);
@@ -462,7 +666,7 @@ mod tests {
             .feature(PlaygroundFeature::Analysis);
 
         assert_eq!(builder.grammar_path, Some("path/to/grammar.rs".to_string()));
-        assert_eq!(builder.test_file, Some("path/to/tests.yaml".to_string()));
+        assert_eq!(builder.test_file, Some(PathBuf::from("path/to/tests.yaml")));
         assert_eq!(builder.output_dir, Some("output/dir".to_string()));
         assert_eq!(builder.features.len(), 2);
     }
@@ -489,14 +693,14 @@ mod tests {
     #[test]
     fn test_parse_timing() {
         let timing = ParseTiming {
-            lexing_ms: 0.5,
-            parsing_ms: 1.5,
-            total_ms: 2.0,
+            lexing_ms: Some(0.5),
+            parsing_ms: Some(1.5),
+            total_ms: Some(2.0),
         };
 
-        assert_eq!(timing.lexing_ms, 0.5);
-        assert_eq!(timing.parsing_ms, 1.5);
-        assert_eq!(timing.total_ms, 2.0);
+        assert_eq!(timing.lexing_ms, Some(0.5));
+        assert_eq!(timing.parsing_ms, Some(1.5));
+        assert_eq!(timing.total_ms, Some(2.0));
     }
 
     #[test]
@@ -604,17 +808,19 @@ mod tests {
                     length: 3,
                 },
             ],
+            inspection: None,
             timing: ParseTiming {
-                lexing_ms: 0.05,
-                parsing_ms: 0.05,
-                total_ms: 0.1,
+                lexing_ms: Some(0.05),
+                parsing_ms: Some(0.05),
+                total_ms: Some(0.1),
             },
             visualization: None,
+            unavailable: false,
         };
 
         assert!(!result.success);
         assert_eq!(result.errors.len(), 3);
-        assert_eq!(result.timing.total_ms, 0.1);
+        assert_eq!(result.timing.total_ms, Some(0.1));
     }
 
     #[test]
@@ -623,12 +829,14 @@ mod tests {
             success: true,
             tree: Some("(program)".to_string()),
             errors: vec![],
+            inspection: None,
             timing: ParseTiming {
-                lexing_ms: 0.5,
-                parsing_ms: 1.0,
-                total_ms: 1.5,
+                lexing_ms: Some(0.5),
+                parsing_ms: Some(1.0),
+                total_ms: Some(1.5),
             },
             visualization: Some("<svg>...</svg>".to_string()),
+            unavailable: false,
         };
 
         assert!(result.success);

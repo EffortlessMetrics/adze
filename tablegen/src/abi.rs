@@ -81,6 +81,17 @@ pub struct TSLanguage {
     pub production_lhs_index: *const u16, // LHS symbols in table index space
     pub production_count: u16,            // Number of productions
     pub eof_symbol: u16,                  // Column index of EOF (usually 0)
+    pub rules: *const TSRule,             // Syntax metadata indexed by RuleId
+    pub rule_count: u16,                  // Length of rules and production_id_map
+}
+
+/// Syntax metadata, indexed by RuleId rather than shared ProductionId.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TSRule {
+    pub lhs: u16,
+    pub rhs_len: u8,
+    pub _pad: u8,
 }
 
 /// External scanner structure
@@ -132,6 +143,9 @@ pub mod symbol_metadata {
     pub const HIDDEN: u8 = 0x04;
     pub const AUXILIARY: u8 = 0x08;
     pub const SUPERTYPE: u8 = 0x10;
+    /// An extra after which an external scanner is not asked again.
+    #[doc(hidden)]
+    pub const SEPARATOR: u8 = 0x20;
 }
 
 /// Create a symbol metadata byte from flags

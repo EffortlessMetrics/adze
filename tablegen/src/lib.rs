@@ -2,7 +2,10 @@
 //!
 //! Generate and compress LR(1) parse tables for Adze grammars.
 
-// Table generation requires unsafe for FFI-compatible Language struct generation
+// Reading a FFI-compatible Language struct requires unsafe. Only the modules
+// that allow it below may use it, and the Miri job in ci.yml runs only their
+// tests. Add a module there when you allow unsafe code in it.
+#![deny(unsafe_code)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(private_interfaces)]
 #![cfg_attr(feature = "strict_api", deny(unreachable_pub))]
@@ -11,8 +14,13 @@
 #![cfg_attr(feature = "strict_docs", deny(missing_docs))]
 #![cfg_attr(not(feature = "strict_docs"), allow(missing_docs))]
 
+mod abi_limits;
+mod alias_abi;
+mod goto_run_codec;
 mod test_helpers;
 mod util;
+
+mod conflict_abi;
 
 #[cfg(test)]
 pub use crate::test_helpers::test::{make_empty_table, make_minimal_table};
@@ -31,17 +39,31 @@ pub mod error;
 pub mod external_scanner;
 /// External scanner code generation (v2, improved).
 pub mod external_scanner_v2;
+/// Producer-owned canonical selected-node field projection programs.
+#[doc(hidden)]
+pub mod field_projection;
+/// Canonical field semantic schema derived from (possibly normalized) grammars.
+#[doc(hidden)]
+pub mod field_schema;
 /// Language builder for generating static parsers
+#[allow(unsafe_code)]
 pub mod generate;
 /// Helper utilities for table generation
+#[doc(hidden)]
 pub mod helpers;
 /// Language code generation from parse tables.
 pub mod language_gen;
 /// Lexer generation utilities
+#[doc(hidden)]
 pub mod lexer_gen;
+/// Lexical metadata propagation into generated ABI artifacts (#924).
+pub(crate) mod lexical_abi;
 /// NODE_TYPES JSON metadata generation.
 pub mod node_types;
-/// Parser template and parse table code generation.
+mod packed;
+/// Unfinished parser that nothing uses; deprecated (#897).
+#[doc(hidden)]
+#[allow(unsafe_code)]
 pub mod parser;
 /// .parsetable binary file format writer
 #[cfg(feature = "serialization")]
@@ -53,6 +75,7 @@ pub mod serializer;
 /// Typed CST wrapper code generation.
 pub mod typed_cst;
 /// Parse table and language struct validation.
+#[allow(unsafe_code)]
 pub mod validation;
 
 /// Error and Result types for table generation.
@@ -64,7 +87,9 @@ pub use helpers::{collect_token_indices, eof_accepts_or_reduces};
 
 // Re-export key types
 /// ABI-compatible language struct builder.
-pub use abi_builder::AbiLanguageBuilder;
+pub use abi_builder::{AbiLanguageBuilder, MAX_ABI_RHS_LENGTH};
+#[doc(hidden)]
+pub use abi_builder::{ScannerSource, c_scanner_log_symbol};
 /// Compressed table types and compressor.
 pub use compress::{
     ActionEntry, CompressedActionEntry, CompressedActionTable, CompressedGotoEntry,
@@ -88,15 +113,13 @@ pub use typed_cst::TypedCstGenerator;
 /// ABI language validator and validation error types.
 pub use validation::{LanguageValidator, ValidationError};
 
-// use indexmap::IndexMap; // Currently unused
-use adze_glr_core::*;
-use adze_ir::*;
+use adze_glr_core::ParseTable;
+use adze_ir::Grammar;
 use proc_macro2::TokenStream;
-use quote::quote;
 
 // Tree-sitter backend selection will be done in the relevant modules
 
-/// Static Language generator that produces Rust code
+/// Generates the Rust module and node types for a language.
 pub struct StaticLanguageGenerator {
     /// Grammar definition
     pub grammar: Grammar,
@@ -124,454 +147,31 @@ impl StaticLanguageGenerator {
         self.start_can_be_empty = value;
     }
 
-    /// Generate static Rust code for the Language
+    /// Generate the Rust module that defines the language.
+    ///
+    /// Include the output in a module of its own, in a crate that depends on
+    /// `adze`. It defines `language()`, `LANGUAGE` and `tree_sitter_<name>()`.
+    /// [`AbiLanguageBuilder`], the generator that adze's own build uses,
+    /// produces it from the tables stored by [`Self::compress_tables`], or
+    /// from `parse_table` if they are absent.
+    ///
+    /// A grammar and table that it refuses produce a `compile_error!` with the
+    /// reason. Call [`AbiLanguageBuilder::try_generate_for_module`] directly
+    /// to handle the error.
     pub fn generate_language_code(&self) -> TokenStream {
-        // Use the new language generator
-        let generator =
-            crate::language_gen::LanguageGenerator::new(&self.grammar, &self.parse_table);
-        generator.generate()
+        language_gen::language_module(
+            &self.grammar,
+            &self.parse_table,
+            self.compressed_tables.as_ref(),
+        )
     }
 
-    /// Generate NODE_TYPES JSON string
+    /// Generate node types with the static API's named-token inventory.
+    /// Fields, children and subtypes use the same schema as [`NodeTypesGenerator`].
     pub fn generate_node_types(&self) -> String {
-        use serde_json::json;
-
-        let mut types = Vec::new();
-
-        // Generate node types for non-terminal rules
-        for (symbol_id, rules) in &self.grammar.rules {
-            let rule_name = self
-                .grammar
-                .rule_names
-                .get(symbol_id)
-                .cloned()
-                .unwrap_or_else(|| format!("rule_{}", symbol_id.0));
-
-            // Skip hidden rules (those starting with underscore)
-            if rule_name.starts_with('_') {
-                continue;
-            }
-
-            let mut node_type = json!({
-                "type": rule_name,
-                "named": true
-            });
-
-            // Collect fields from all rules for this symbol
-            let mut all_fields = serde_json::Map::new();
-            let mut has_children = false;
-
-            for rule in rules {
-                // Add fields if this rule has any
-                for (field_id, _position) in &rule.fields {
-                    if let Some(field_name) = self.grammar.fields.get(field_id) {
-                        all_fields.insert(
-                            field_name.clone(),
-                            json!({
-                                "multiple": false,
-                                "required": true,
-                                "types": []
-                            }),
-                        );
-                    }
-                }
-
-                // Check if rule has children
-                if !rule.rhs.is_empty() {
-                    has_children = true;
-                }
-            }
-
-            // Add fields if any
-            if !all_fields.is_empty() {
-                node_type["fields"] = json!(all_fields);
-            }
-
-            // Add children if any rule has RHS
-            if has_children {
-                let mut children = serde_json::Map::new();
-                children.insert("multiple".to_string(), json!(false));
-                children.insert("required".to_string(), json!(true));
-                // TODO: Add proper child types based on rule.rhs
-                children.insert("types".to_string(), json!([]));
-                node_type["children"] = json!(children);
-            }
-
-            // Check if this is a supertype
-            if self.grammar.supertypes.contains(symbol_id) {
-                node_type["subtypes"] = json!([]);
-            }
-
-            types.push(node_type);
-        }
-
-        // Generate node types for named tokens
-        for (_, token) in &self.grammar.tokens {
-            if !token.name.starts_with('_') && matches!(&token.pattern, TokenPattern::Regex(_)) {
-                types.push(json!({
-                    "type": token.name,
-                    "named": true
-                }));
-            }
-        }
-
-        // Generate node types for external tokens
-        for external in &self.grammar.externals {
-            if !external.name.starts_with('_') {
-                types.push(json!({
-                    "type": external.name,
-                    "named": true
-                }));
-            }
-        }
-
-        serde_json::to_string_pretty(&json!(types)).unwrap_or_else(|_| "[]".to_string())
-    }
-
-    #[allow(dead_code)]
-    fn generate_symbol_names(&self) -> Vec<String> {
-        let mut names = Vec::new();
-
-        // Add terminal symbols
-        for (_, token) in &self.grammar.tokens {
-            names.push(token.name.clone());
-        }
-
-        // Add non-terminal symbols (rules)
-        for (symbol_id, _) in &self.grammar.rules {
-            names.push(format!("rule_{}", symbol_id.0));
-        }
-
-        // Add external symbols
-        for external in &self.grammar.externals {
-            names.push(external.name.clone());
-        }
-
-        names
-    }
-
-    #[allow(dead_code)]
-    fn generate_symbol_metadata(&self) -> Vec<TokenStream> {
-        let mut metadata = Vec::new();
-
-        // Generate metadata for each terminal symbol
-        for (_, token) in &self.grammar.tokens {
-            // Hidden tokens start with underscore
-            let visible = !token.name.starts_with('_');
-            // Anonymous tokens (string literals) are unnamed, regex tokens can be named
-            let named = matches!(&token.pattern, TokenPattern::Regex(_)) && visible;
-            let supertype = false;
-
-            metadata.push(quote! {
-                adze::ffi::TSSymbolMetadata {
-                    visible: #visible,
-                    named: #named,
-                    supertype: #supertype,
-                }
-            });
-        }
-
-        // Add metadata for non-terminals (rules)
-        for (symbol_id, _rule) in &self.grammar.rules {
-            // For now, use generated rule names until we have proper symbol mapping
-            let rule_name = format!("rule_{}", symbol_id.0);
-            // Hidden rules start with underscore
-            let visible = !rule_name.starts_with('_');
-            // Non-terminals are named unless they're hidden
-            let named = visible;
-            // Check if this rule is in the supertypes list
-            let supertype = self.grammar.supertypes.contains(symbol_id);
-
-            metadata.push(quote! {
-                adze::ffi::TSSymbolMetadata {
-                    visible: #visible,
-                    named: #named,
-                    supertype: #supertype,
-                }
-            });
-        }
-
-        // Add metadata for external symbols
-        for external in &self.grammar.externals {
-            // External tokens are typically visible and named
-            let visible = !external.name.starts_with('_');
-            let named = visible;
-            let supertype = false;
-
-            metadata.push(quote! {
-                adze::ffi::TSSymbolMetadata {
-                    visible: #visible,
-                    named: #named,
-                    supertype: #supertype,
-                }
-            });
-        }
-
-        metadata
-    }
-
-    #[allow(dead_code)]
-    fn generate_field_names(&self) -> Vec<String> {
-        // Fields must be in lexicographic order (already validated in Grammar)
-        self.grammar.fields.values().cloned().collect()
-    }
-
-    #[allow(dead_code)]
-    fn generate_uncompressed_tables(&self) -> (TokenStream, TokenStream) {
-        // Generate uncompressed action and goto tables
-        let action_entries = self.generate_action_table_entries();
-        let goto_entries = self.generate_goto_table_entries();
-
-        let action_table = quote! {
-            static ACTION_TABLE: &[&[adze::ffi::TSParseActionEntry]] = &[#(#action_entries),*];
-        };
-
-        let goto_table = quote! {
-            static GOTO_TABLE: &[&[u16]] = &[#(#goto_entries),*];
-        };
-
-        (action_table, goto_table)
-    }
-
-    #[allow(dead_code)]
-    fn generate_compressed_tables(
-        &self,
-        compressed: &CompressedTables,
-    ) -> (TokenStream, TokenStream) {
-        // Generate compressed tables using Tree-sitter's format
-
-        if self.parse_table.state_count < compressed.small_table_threshold {
-            self.generate_small_compressed_tables(compressed)
-        } else {
-            self.generate_large_compressed_tables(compressed)
-        }
-    }
-
-    #[allow(dead_code)]
-    fn generate_small_compressed_tables(
-        &self,
-        compressed: &CompressedTables,
-    ) -> (TokenStream, TokenStream) {
-        // Generate Tree-sitter's small table format
-        // Action table: flat array of u16 values with encoded actions
-        // Goto table: flat array of u16 state IDs
-
-        let action_entries = self.generate_small_action_entries(&compressed.action_table);
-        let goto_entries = self.generate_small_goto_entries(&compressed.goto_table);
-
-        let action_count = compressed.action_table.data.len();
-        let goto_count = self.count_goto_entries(&compressed.goto_table);
-
-        let action_table = quote! {
-            static SMALL_PARSE_TABLE: &[u16; #action_count] = &[#(#action_entries),*];
-            static SMALL_PARSE_TABLE_MAP: &[u16] = &[/* row offsets */];
-        };
-
-        let goto_table = quote! {
-            static GOTO_TABLE: &[u16; #goto_count] = &[#(#goto_entries),*];
-        };
-
-        (action_table, goto_table)
-    }
-
-    #[allow(dead_code)]
-    fn generate_large_compressed_tables(
-        &self,
-        compressed: &CompressedTables,
-    ) -> (TokenStream, TokenStream) {
-        // For large tables, use pointer arrays
-        // This is rarely needed but essential for grammars like C++
-        self.generate_small_compressed_tables(compressed) // Simplified for now
-    }
-
-    #[allow(dead_code)]
-    fn generate_small_action_entries(
-        &self,
-        action_table: &CompressedActionTable,
-    ) -> Vec<TokenStream> {
-        let mut entries = Vec::new();
-        let compressor = TableCompressor::new();
-
-        for entry in &action_table.data {
-            if let Ok(encoded) = compressor.encode_action_small(&entry.action) {
-                let symbol = entry.symbol;
-                entries.push(quote! { #symbol }); // Symbol index
-                entries.push(quote! { #encoded }); // Encoded action
-            }
-        }
-
-        entries
-    }
-
-    #[allow(dead_code)]
-    fn generate_small_goto_entries(&self, goto_table: &CompressedGotoTable) -> Vec<TokenStream> {
-        let mut entries = Vec::new();
-
-        for entry in &goto_table.data {
-            match entry {
-                CompressedGotoEntry::Single(state) => {
-                    entries.push(quote! { #state });
-                }
-                CompressedGotoEntry::RunLength { state, count } => {
-                    // Expand run-length encoded entries
-                    for _ in 0..*count {
-                        entries.push(quote! { #state });
-                    }
-                }
-            }
-        }
-
-        entries
-    }
-
-    #[allow(dead_code)]
-    fn count_goto_entries(&self, goto_table: &CompressedGotoTable) -> usize {
-        goto_table
-            .data
-            .iter()
-            .map(|entry| match entry {
-                CompressedGotoEntry::Single(_) => 1,
-                CompressedGotoEntry::RunLength { count, .. } => *count as usize,
-            })
-            .sum()
-    }
-
-    #[allow(dead_code)]
-    fn generate_action_table_entries(&self) -> Vec<TokenStream> {
-        let mut entries = Vec::new();
-
-        for state_actions in &self.parse_table.action_table {
-            let actions: Vec<TokenStream> = state_actions
-                .iter()
-                .flat_map(|action_cell| {
-                    // For each action cell, generate entries for all actions
-                    action_cell.iter().map(|action| {
-                        match action {
-                            Action::Shift(state) => {
-                                let state_id = state.0;
-                                quote! {
-                                    adze::ffi::TSParseActionEntry {
-                                        type_: adze::ffi::TSParseActionType::Shift,
-                                        state: #state_id,
-                                        symbol: 0,
-                                        child_count: 0,
-                                        dynamic_precedence: 0,
-                                        fragile: false,
-                                    }
-                                }
-                            }
-                            Action::Reduce(rule) => {
-                                let rule_id = rule.0;
-                                quote! {
-                                    adze::ffi::TSParseActionEntry {
-                                        type_: adze::ffi::TSParseActionType::Reduce,
-                                        state: 0,
-                                        symbol: #rule_id,
-                                        child_count: 0, // Will be filled with actual child count
-                                        dynamic_precedence: 0,
-                                        fragile: false,
-                                    }
-                                }
-                            }
-                            Action::Accept => {
-                                quote! {
-                                    adze::ffi::TSParseActionEntry {
-                                        type_: adze::ffi::TSParseActionType::Accept,
-                                        state: 0,
-                                        symbol: 0,
-                                        child_count: 0,
-                                        dynamic_precedence: 0,
-                                        fragile: false,
-                                    }
-                                }
-                            }
-                            Action::Error => {
-                                quote! {
-                                    adze::ffi::TSParseActionEntry {
-                                        type_: adze::ffi::TSParseActionType::Error,
-                                        state: 0,
-                                        symbol: 0,
-                                        child_count: 0,
-                                        dynamic_precedence: 0,
-                                        fragile: false,
-                                    }
-                                }
-                            }
-                            Action::Recover => {
-                                // Treat Recover as Error for FFI compatibility
-                                quote! {
-                                    adze::ffi::TSParseActionEntry {
-                                        type_: adze::ffi::TSParseActionType::Error,
-                                        state: 0,
-                                        symbol: 0,
-                                        child_count: 0,
-                                        dynamic_precedence: 0,
-                                        fragile: false,
-                                    }
-                                }
-                            }
-                            Action::Fork(actions) => {
-                                // For GLR fork points, we'll need to handle multiple actions
-                                // For now, just take the first action
-                                if let Some(Action::Shift(state)) = actions.first() {
-                                    let state_id = state.0;
-                                    quote! {
-                                        adze::ffi::TSParseActionEntry {
-                                            type_: adze::ffi::TSParseActionType::Shift,
-                                            state: #state_id,
-                                            symbol: 0,
-                                            child_count: 0,
-                                            dynamic_precedence: 0,
-                                            fragile: false,
-                                        }
-                                    }
-                                } else {
-                                    quote! {
-                                        adze::ffi::TSParseActionEntry {
-                                            type_: adze::ffi::TSParseActionType::Error,
-                                            state: 0,
-                                            symbol: 0,
-                                            child_count: 0,
-                                            dynamic_precedence: 0,
-                                            fragile: false,
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {
-                                // Unknown action type // Expected: V for Recover
-                                quote! {
-                                    adze::ffi::TSParseActionEntry {
-                                        type_: adze::ffi::TSParseActionType::Error,
-                                        state: 0,
-                                        symbol: 0,
-                                        child_count: 0,
-                                        dynamic_precedence: 0,
-                                        fragile: false,
-                                    }
-                                }
-                            }
-                        }
-                    })
-                })
-                .collect();
-
-            entries.push(quote! { &[#(#actions),*] });
-        }
-
-        entries
-    }
-
-    #[allow(dead_code)]
-    fn generate_goto_table_entries(&self) -> Vec<TokenStream> {
-        let mut entries = Vec::new();
-
-        for state_gotos in &self.parse_table.goto_table {
-            let gotos: Vec<u16> = state_gotos.iter().map(|state| state.0).collect();
-            entries.push(quote! { &[#(#gotos),*] });
-        }
-
-        entries
+        NodeTypesGenerator::new(&self.grammar)
+            .generate_static()
+            .unwrap_or_else(|_| "[]".to_string())
     }
 
     /// Apply table compression
@@ -597,266 +197,13 @@ impl StaticLanguageGenerator {
     }
 }
 
-// TableCompressor moved to compress.rs
-
-// Remove the TableCompressor impl - it's now in compress.rs
-/*
-impl TableCompressor {
-    pub fn compress(&self, parse_table: &ParseTable) -> Result<CompressedTables> {
-        // Determine if we should use small table optimization
-        let use_small_table = parse_table.state_count < self.small_table_threshold;
-
-        if use_small_table {
-            self.compress_small_table(parse_table)
-        } else {
-            self.compress_large_table(parse_table)
-        }
-    }
-
-    /// Compress using Tree-sitter's "small table" optimization
-    /// This is the most common case and what Tree-sitter uses for most grammars
-    fn compress_small_table(&self, parse_table: &ParseTable) -> Result<CompressedTables> {
-        // Tree-sitter's small table format:
-        // 1. Action table: 2D array flattened with row displacement
-        // 2. Each entry is a u16 encoding action type + data
-        // 3. Default reductions stored separately
-
-        let compressed_action_table = self.compress_action_table_small(&parse_table.action_table, &parse_table.symbol_to_index)?;
-        let compressed_goto_table = self.compress_goto_table_small(&parse_table.goto_table)?;
-
-        Ok(CompressedTables {
-            action_table: compressed_action_table,
-            goto_table: compressed_goto_table,
-            small_table_threshold: self.small_table_threshold,
-        })
-    }
-
-    /// Compress using large table optimization (for very large grammars)
-    fn compress_large_table(&self, parse_table: &ParseTable) -> Result<CompressedTables> {
-        // For large tables, Tree-sitter uses pointer indirection
-        // This is rarely used but necessary for grammars like C++
-
-        let compressed_action_table = self.compress_action_table_large(&parse_table.action_table, &parse_table.symbol_to_index)?;
-        let compressed_goto_table = self.compress_goto_table_large(&parse_table.goto_table)?;
-
-        Ok(CompressedTables {
-            action_table: compressed_action_table,
-            goto_table: compressed_goto_table,
-            small_table_threshold: self.small_table_threshold,
-        })
-    }
-
-    /// Compress action table using Tree-sitter's small table format
-    fn compress_action_table_small(&self, action_table: &[Vec<Vec<Action>>], symbol_to_index: &HashMap<SymbolId, usize>) -> Result<CompressedActionTable> {
-        // Tree-sitter's encoding for small tables:
-        // - Actions are encoded as u16 values
-        // - Shift: 0x0000 | state_id
-        // - Reduce: 0x8000 | (rule_id << 1) | has_precedence
-        // - Accept: 0xFFFF
-        // - Error: 0xFFFE
-
-        let mut entries = Vec::new();
-        let mut row_offsets = Vec::new();
-        let mut default_reductions = Vec::new();
-
-        // Create inverse mapping from index to symbol ID
-        let mut index_to_symbol = HashMap::new();
-        for (&symbol_id, &index) in symbol_to_index {
-            index_to_symbol.insert(index, symbol_id);
-        }
-
-        for (_state_id, action_cells) in action_table.iter().enumerate() {
-            // Find the most common action overall
-            let mut action_counts: HashMap<&Action, usize> = HashMap::new();
-            let mut has_shift = false;
-            let mut has_accept = false;
-
-            for action_cell in action_cells {
-                // For GLR, take the first action in each cell for compression
-                // (GLR conflict resolution happens at runtime, not in the compressed table)
-                if let Some(action) = action_cell.first() {
-                    *action_counts.entry(action).or_insert(0) += 1;
-                    match action {
-                        Action::Shift(_) => has_shift = true,
-                        Action::Accept => has_accept = true,
-                        _ => {}
-                    }
-                }
-            }
-
-            // Tree-sitter uses the most common action as default, but only reduces if no shifts/accepts
-            let most_common = action_counts
-                .iter()
-                .max_by_key(|(_, count)| *count)
-                .map(|(action, _)| (*action).clone())
-                .unwrap_or(Action::Error);
-
-            let default_action = match &most_common {
-                Action::Reduce(_) if !has_shift && !has_accept => most_common,
-                Action::Error => Action::Error,
-                _ => Action::Error, // Default to Error for other cases
-            };
-
-            default_reductions.push(default_action.clone());
-
-            // Encode non-default actions
-            row_offsets.push(entries.len() as u16);
-
-            for (index, action_cell) in action_cells.iter().enumerate() {
-                // For GLR, take the first action in each cell for compression
-                if let Some(action) = action_cell.first() {
-                    // Skip if this is the default action
-                    if action == &default_action {
-                        continue;
-                    }
-
-                    // Get the actual symbol ID from the index
-                    let symbol_id = index_to_symbol.get(&index)
-                        .map(|id| id.0)
-                        .unwrap_or(index as u16);
-
-                    let _encoded = self.encode_action_small(action)?;
-                    entries.push(CompressedActionEntry {
-                        symbol: symbol_id,
-                        action: action.clone(),
-                    });
-                }
-            }
-        }
-
-        // Add sentinel for last row
-        row_offsets.push(entries.len() as u16);
-
-        Ok(CompressedActionTable {
-            data: entries,
-            row_offsets,
-            default_actions: default_reductions,
-        })
-    }
-
-    /// Compress action table using large table format
-    fn compress_action_table_large(&self, action_table: &[Vec<Vec<Action>>], symbol_to_index: &HashMap<SymbolId, usize>) -> Result<CompressedActionTable> {
-        // For large tables, use pointer indirection
-        // This is a simplified version - real Tree-sitter uses more sophisticated compression
-        self.compress_action_table_small(action_table, symbol_to_index)
-    }
-
-    /// Encode an action as a u16 for small table format
-    fn encode_action_small(&self, action: &Action) -> Result<u16> {
-        match action {
-            Action::Shift(state) => {
-                if state.0 >= 0x8000 {
-                    return Err(TableGenError::Compression(
-                        format!("Shift state {} too large for small table encoding", state.0)
-                    ));
-                }
-                Ok(state.0)
-            }
-            Action::Reduce(rule) => {
-                if rule.0 >= 0x4000 {
-                    return Err(TableGenError::Compression(
-                        format!("Reduce rule {} too large for small table encoding", rule.0)
-                    ));
-                }
-                // Reduce actions are encoded with high bit set
-                // bit 15: 1 (indicates reduce)
-                // bits 14-0: rule_id (1-based)
-                // Tree-sitter uses 1-based production IDs
-                Ok(0x8000 | (rule.0 + 1))
-            }
-            Action::Accept => Ok(0xFFFF),
-            Action::Error => Ok(0xFFFE),
-            Action::Recover => Ok(0xFFFD), // Use a distinct value for Recover
-            Action::Fork(_) => {
-                // GLR fork points need special handling
-                // For now, treat as error
-                Ok(0xFFFE)
-            }
-        }
-    }
-
-    /// Compress goto table using Tree-sitter's small table format
-    fn compress_goto_table_small(&self, goto_table: &[Vec<StateId>]) -> Result<CompressedGotoTable> {
-        // Tree-sitter uses simple array compression for goto table
-        // Each row is stored contiguously with row offsets
-
-        let mut data = Vec::new();
-        let mut row_offsets = Vec::new();
-
-        for row in goto_table {
-            row_offsets.push(data.len() as u16);
-
-            // For goto table, we can use run-length encoding for sparse rows
-            // Tree-sitter uses a simpler approach: just store state IDs
-            let mut last_state = None;
-            let mut run_length = 0;
-
-            for &state in row {
-                if Some(state) == last_state {
-                    run_length += 1;
-                } else {
-                    if run_length > 0 {
-                        // SAFETY: run_length > 0 implies last_state was set
-                        let prev = last_state.expect("run_length > 0 implies last_state is set");
-                        // Emit previous run
-                        if run_length > 2 {
-                            data.push(CompressedGotoEntry::RunLength {
-                                state: prev.0,
-                                count: run_length,
-                            });
-                        } else {
-                            // For short runs, individual entries are more efficient
-                            for _ in 0..run_length {
-                                data.push(CompressedGotoEntry::Single(prev.0));
-                            }
-                        }
-                    }
-                    last_state = Some(state);
-                    run_length = 1;
-                }
-            }
-
-            // Emit final run
-            if run_length > 0 {
-                let prev = last_state.expect("run_length > 0 implies last_state is set");
-                if run_length > 2 {
-                    data.push(CompressedGotoEntry::RunLength {
-                        state: prev.0,
-                        count: run_length,
-                    });
-                } else {
-                    for _ in 0..run_length {
-                        data.push(CompressedGotoEntry::Single(prev.0));
-                    }
-                }
-            }
-        }
-
-        // Add sentinel
-        row_offsets.push(data.len() as u16);
-
-        Ok(CompressedGotoTable {
-            data,
-            row_offsets,
-        })
-    }
-
-    /// Compress goto table using large table format
-    fn compress_goto_table_large(&self, goto_table: &[Vec<StateId>]) -> Result<CompressedGotoTable> {
-        // For large tables, use the same compression for now
-        // Real Tree-sitter would use more sophisticated techniques
-        self.compress_goto_table_small(goto_table)
-    }
-}
-*/
-
-// CompressedTables and related types are now defined in compress.rs
-
 // TableGenError is now defined in error.rs and re-exported above
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use adze_glr_core::{Action, FirstFollowSets, build_lr1_automaton};
+    use adze_ir::{ProductionId, Rule, RuleId, StateId, Symbol, SymbolId, Token, TokenPattern};
 
     #[cfg(not(debug_assertions))]
     macro_rules! debug_trace {
@@ -938,55 +285,6 @@ mod tests {
     }
 
     #[test]
-    fn test_symbol_names_generation() {
-        let mut grammar = Grammar::new("test".to_string());
-
-        // Add a token
-        let token = Token {
-            name: "NUMBER".to_string(),
-            pattern: TokenPattern::Regex(r"\d+".to_string()),
-            fragile: false,
-        };
-        grammar.tokens.insert(SymbolId(0), token);
-
-        // Add a rule
-        let rule = Rule {
-            lhs: SymbolId(1),
-            rhs: vec![Symbol::Terminal(SymbolId(0))],
-            precedence: None,
-            associativity: None,
-            fields: vec![],
-            production_id: ProductionId(0),
-        };
-        grammar.add_rule(rule);
-
-        let parse_table = crate::empty_table!(states: 1, terms: 0, nonterms: 0);
-
-        let generator = StaticLanguageGenerator::new(grammar, parse_table);
-        let symbol_names = generator.generate_symbol_names();
-
-        assert_eq!(symbol_names.len(), 2);
-        assert!(symbol_names.contains(&"NUMBER".to_string()));
-        assert!(symbol_names.contains(&"rule_1".to_string()));
-    }
-
-    #[test]
-    fn test_field_names_generation() {
-        let mut grammar = Grammar::new("test".to_string());
-
-        // Add fields in lexicographic order
-        grammar.fields.insert(FieldId(0), "left".to_string());
-        grammar.fields.insert(FieldId(1), "right".to_string());
-
-        let parse_table = crate::empty_table!(states: 1, terms: 0, nonterms: 0);
-
-        let generator = StaticLanguageGenerator::new(grammar, parse_table);
-        let field_names = generator.generate_field_names();
-
-        assert_eq!(field_names, vec!["left", "right"]);
-    }
-
-    #[test]
     fn test_node_types_generation() {
         let grammar = Grammar::new("test".to_string());
         let parse_table = crate::empty_table!(states: 1, terms: 0, nonterms: 0);
@@ -996,6 +294,53 @@ mod tests {
 
         // Should be valid JSON
         assert!(serde_json::from_str::<serde_json::Value>(&node_types).is_ok());
+    }
+
+    #[test]
+    fn test_node_types_anonymous_only_rule_has_no_children_key() {
+        // `nt_a -> "a"` has only an anonymous child: it must emit no
+        // `children` key, never `children` with an empty `types` list.
+        let mut grammar = Grammar::new("anon".to_string());
+        grammar.tokens.insert(
+            SymbolId(1),
+            Token {
+                name: "a".to_string(),
+                pattern: TokenPattern::String("a".to_string()),
+                fragile: false,
+            },
+        );
+        grammar.rules.insert(
+            SymbolId(7),
+            vec![Rule {
+                lhs: SymbolId(7),
+                rhs: vec![Symbol::Terminal(SymbolId(1))],
+                precedence: None,
+                associativity: None,
+                fields: vec![],
+                production_id: ProductionId(0),
+            }],
+        );
+        grammar.rule_names.insert(SymbolId(7), "nt_a".to_string());
+        grammar.rules.insert(
+            SymbolId(6),
+            vec![Rule {
+                lhs: SymbolId(6),
+                rhs: vec![Symbol::NonTerminal(SymbolId(7))],
+                precedence: None,
+                associativity: None,
+                fields: vec![],
+                production_id: ProductionId(1),
+            }],
+        );
+        grammar.rule_names.insert(SymbolId(6), "root".to_string());
+        let parse_table = crate::empty_table!(states: 1, terms: 0, nonterms: 0);
+        let generator = StaticLanguageGenerator::new(grammar, parse_table);
+        let parsed: Vec<serde_json::Value> =
+            serde_json::from_str(&generator.generate_node_types()).unwrap();
+        let nt_a = parsed.iter().find(|n| n["type"] == "nt_a").unwrap();
+        assert!(nt_a.get("children").is_none(), "got {nt_a}");
+        let root = parsed.iter().find(|n| n["type"] == "root").unwrap();
+        assert_eq!(root["children"]["types"][0]["type"], "nt_a");
     }
 
     #[test]

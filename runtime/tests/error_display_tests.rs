@@ -67,6 +67,30 @@ fn parse_error_source_span_is_one_indexed() {
 }
 
 #[test]
+fn source_position_only_starts_a_new_line_after_lf() {
+    use adze::errors::SourcePosition;
+
+    // Byte sources can contain invalid UTF-8. Preserve byte columns even
+    // at a CRLF midpoint and when the caller asks for a point past EOF.
+    let source = b"x\r\xff\r\ny\r";
+    for (offset, byte, line, column) in [
+        (0, 0, 1, 1),
+        (2, 2, 1, 3),
+        (3, 3, 1, 4),
+        (4, 4, 1, 5),
+        (5, 5, 2, 1),
+        (7, 7, 2, 3),
+        (usize::MAX, 7, 2, 3),
+    ] {
+        assert_eq!(
+            SourcePosition::from_byte_offset(source, offset),
+            SourcePosition { byte, line, column },
+            "offset {offset}"
+        );
+    }
+}
+
+#[test]
 fn parse_error_display_with_source_includes_line_column_and_excerpt() {
     let source = "let x\n  @bad";
     let err = ParseError {
@@ -116,6 +140,119 @@ fn parse_error_display_with_source_marks_zero_width_spans() {
         display.contains("   ^"),
         "Display should mark the insertion point: {display}"
     );
+}
+
+#[cfg(feature = "pure-rust")]
+fn check_source_excerpt(source: &str, span: std::ops::Range<usize>, expected: &str) {
+    use adze::document::{ParseDiagnostic, PointRange};
+
+    let error = ParseError {
+        reason: ParseErrorReason::UnexpectedToken("@".into()),
+        start: span.start,
+        end: span.end,
+        expected: vec![],
+    };
+    let points = PointRange::from_byte_range(source, span.clone());
+    let diagnostic = ParseDiagnostic {
+        message: source.get(span.clone()).unwrap_or_default().into(),
+        start_byte: span.start,
+        end_byte: span.end,
+        point_range: points,
+        found: None,
+        expected: vec![],
+        related_nodes: vec![],
+    };
+    let position = error.source_span(source.as_bytes()).start;
+    assert_eq!(
+        (position.line, position.column),
+        (
+            points.start.row as usize + 1,
+            points.start.column as usize + 1
+        ),
+        "typed and document positions for {source:?}, span {span:?}"
+    );
+    let typed = error.display_with_source(source).to_string();
+    assert!(
+        typed.contains(&format!("at {position} (bytes {span:?})")),
+        "{typed}"
+    );
+    let document = diagnostic.display_with_source(source).to_string();
+    assert!(
+        document.contains(&format!(
+            "at {}:{} (bytes {span:?})",
+            points.start.row + 1,
+            points.start.column + 1
+        )),
+        "{document}"
+    );
+    for rendered in [typed, document] {
+        assert!(
+            !rendered.contains(['\r', '\u{1b}', '\u{202e}', '\u{2067}']),
+            "{rendered:?}"
+        );
+        assert_eq!(
+            rendered.split_once('\n').map(|(_, context)| context),
+            Some(expected),
+            "source {source:?}, span {span:?}, rendered {rendered:?}"
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "pure-rust")]
+fn source_excerpt_uses_terminal_cells_and_keeps_byte_positions() {
+    for (source, span, expected) in [
+        ("日日日?", 9..10, "日日日?\n      ^"),
+        ("é🤔!", 2..6, "é🤔!\n ^^"),
+        ("a\u{301}?", 3..4, "a\u{301}?\n ^"),
+        ("a\u{301}?", 0..3, "a\u{301}?\n^"),
+        ("a\u{301}?", 1..3, "a\u{301}?\n^"),
+        ("👩‍💻?", 11..12, "👩‍💻?\n  ^"),
+        ("λ日", 5..5, "λ日\n   ^"),
+        ("日\tλ\t?", 7..8, "日      λ       ?\n                ^"),
+        ("a\tb", 1..2, "a       b\n ^^^^^^^"),
+    ] {
+        check_source_excerpt(source, span, expected);
+    }
+}
+
+#[test]
+#[cfg(feature = "pure-rust")]
+fn source_excerpt_handles_line_breaks_and_imprecise_offsets() {
+    for (source, span, expected) in [
+        ("first\r\nλ日!\nnext", 9..16, "λ日!\n ^^^"),
+        ("a\r\nb", 2..2, "a\n ^"),
+        ("a\n", 2..2, "\n^"),
+        ("a日?", 2..3, "a日?\n ^^"),
+        ("a日?", std::ops::Range { start: 4, end: 0 }, "a日?\n   ^"),
+        ("a日?", 100..200, "a日?\n    ^"),
+    ] {
+        check_source_excerpt(source, span, expected);
+    }
+}
+
+#[test]
+#[cfg(feature = "pure-rust")]
+fn source_excerpt_keeps_a_lone_carriage_return_visible_on_the_same_line() {
+    for (source, span, expected) in [
+        ("1+\r🍋", 3..7, "1+\\r🍋\n    ^^"),
+        ("x\r?", 1..2, "x\\r?\n ^^"),
+        ("x\r", 2..2, "x\\r\n   ^"),
+        ("x\r\t?", 3..4, "x\\r     ?\n        ^"),
+        ("λ\r!\r\nnext", 0..8, "λ\\r!\n^^^^"),
+        ("a\r\nb\r\r\nc", 5..6, "b\\r\n   ^"),
+        ("a\r\nb\r\r\nc", 6..6, "b\\r\n   ^"),
+    ] {
+        check_source_excerpt(source, span, expected);
+    }
+}
+
+#[test]
+#[cfg(feature = "pure-rust")]
+fn source_excerpt_shows_control_characters_safely() {
+    check_source_excerpt("x\u{1b}?", 2..3, "x\\u{1b}?\n       ^");
+    check_source_excerpt("x\u{202e}?", 1..4, "x\\u{202e}?\n ^^^^^^^^");
+    check_source_excerpt("x\u{2067}?", 4..5, "x\\u{2067}?\n         ^");
 }
 
 #[test]
@@ -1294,6 +1431,25 @@ fn reporting_parse_with_errors_preserves_expected_tokens_after_bad_input() {
 }
 
 #[test]
+fn reporting_known_but_misplaced_token_lists_only_valid_tokens() {
+    let mut parser = make_dummy_parser();
+    let num = adze_ir::SymbolId(1);
+
+    let errors = parser
+        .parse_with_errors(vec![(num, "1".to_string()), (num, "2".to_string())])
+        .expect_err("a second number should fail to parse");
+
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].unexpected_token.as_deref(), Some("2"));
+    assert_eq!((errors[0].line, errors[0].column), (1, 2));
+    assert!(
+        !errors[0].expected.iter().any(|token| token == "num"),
+        "the rejected token must not be listed as expected: {:?}",
+        errors[0].expected
+    );
+}
+
+#[test]
 fn reporting_parse_with_errors_includes_source_excerpt_after_bad_input() {
     let mut parser = make_dummy_parser();
 
@@ -1429,6 +1585,7 @@ fn make_dummy_parser() -> adze::glr_parser::GLRParser {
         associativity: None,
         fields: vec![],
     });
+    g.set_start_symbol(start);
 
     let ff = FirstFollowSets::compute(&g).unwrap();
     let table = build_lr1_automaton(&g, &ff).unwrap();
@@ -1510,6 +1667,101 @@ fn parse_error_display_uses_structured_expected_when_reason_has_no_expected() {
         display.contains("expected one of: number, string"),
         "Display should render structured expected tokens when reason has none: {display}"
     );
+}
+
+#[test]
+fn parse_error_expected_names_are_unambiguous_in_both_displays() {
+    for (reason, names, summary) in [
+        (
+            ParseErrorReason::UnexpectedToken("=; expected one of: ), ,".into()),
+            vec![")", ","],
+            r#"unexpected token "=", expected one of: ")", ",""#,
+        ),
+        (
+            ParseErrorReason::UnexpectedToken("=".into()),
+            vec![")", ","],
+            r#"unexpected token "=", expected one of: ")", ",""#,
+        ),
+        (
+            ParseErrorReason::UnexpectedToken("end of input; expected one of: a,b, c".into()),
+            vec!["a,b", "c"],
+            r#"unexpected end of input, expected one of: "a,b", "c""#,
+        ),
+        (
+            ParseErrorReason::UnexpectedEof,
+            vec!["", " ", "\n", "\0", "😀"],
+            r#"unexpected end of input, expected one of: "", " ", "\n", "\0", "😀""#,
+        ),
+        (
+            ParseErrorReason::UnexpectedToken(
+                "α; expected one of: ,; expected one of: x, y".into(),
+            ),
+            vec!["x", "y"],
+            r#"unexpected token "α; expected one of: ,", expected one of: x, y"#,
+        ),
+        (
+            ParseErrorReason::UnexpectedToken("=".into()),
+            vec!["number", "string"],
+            r#"unexpected token "=", expected one of: number, string"#,
+        ),
+        (
+            ParseErrorReason::UnexpectedToken(r#"-; expected one of: "*", "+", end"#.into()),
+            vec![r#""*""#, r#""+""#, "end"],
+            r#"unexpected token "-", expected one of: "*", "+", end"#,
+        ),
+        (
+            ParseErrorReason::UnexpectedToken("~".into()),
+            vec![r#""*""#, r#""+""#, r#""-""#, "end"],
+            r#"unexpected token "~", expected one of: "*", "+", "-", end"#,
+        ),
+    ] {
+        let err = ParseError {
+            reason,
+            start: 0,
+            end: 1,
+            expected: names.iter().map(ToString::to_string).collect(),
+        };
+        assert_eq!(err.to_string(), format!("{summary} at bytes 0..1"));
+        let rendered = err.display_with_source("=").to_string();
+        assert!(
+            rendered.starts_with(&format!("{summary} at ")),
+            "{rendered}"
+        );
+        assert_eq!(err.expected, names);
+    }
+}
+
+#[cfg(feature = "pure-rust")]
+#[test]
+fn document_quotes_only_the_exact_ambiguous_lr_message() {
+    use adze::document::{ParseDiagnostic, PointRange};
+
+    let raw = "=; expected one of: ), ,";
+    let mut diagnostic = ParseDiagnostic {
+        start_byte: 0,
+        end_byte: 1,
+        point_range: PointRange::from_byte_range("=", 0..1),
+        found: Some("=".to_owned()),
+        expected: vec![")".to_owned(), ",".to_owned()],
+        related_nodes: Vec::new(),
+        message: raw.to_owned(),
+    };
+    assert_eq!(
+        diagnostic.to_string(),
+        r#"unexpected token "=", expected one of: ")", "," at 1:1 (bytes 0..1)"#
+    );
+    assert_eq!(diagnostic.message, raw);
+    for message in [
+        format!("{raw} in a call"),
+        raw.replace('=', "@"),
+        raw.replace(')', "]"),
+    ] {
+        diagnostic.message = message.clone();
+        assert_eq!(
+            diagnostic.to_string(),
+            format!("{message} at 1:1 (bytes 0..1)")
+        );
+    }
 }
 
 #[test]

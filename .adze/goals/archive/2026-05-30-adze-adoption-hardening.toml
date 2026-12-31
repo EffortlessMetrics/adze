@@ -1,0 +1,161 @@
+id = "adze-adoption-hardening"
+title = "Adze Adoption Hardening"
+status = "complete"
+owner = "runtime/product"
+created = "2026-05-29"
+archived = "2026-05-30"
+
+objective = """
+Make the already-proven GLR toolkit easier to adopt, easier to understand,
+and safer to promote by refreshing starter-project UX, downstream fixtures,
+API choice guidance, GLR ambiguity, diagnostics/recovery, query,
+Tree-sitter-compatible selected-tree guidance, benchmark receipts, and
+release-boundary discipline. Keep all work in adze-swarm and keep public adze
+reserved for explicit promotion or release work.
+"""
+
+handoff = """
+This is a non-release adze-swarm lane selected from the paused forge standby
+state tracked by EffortlessMetrics/adze-swarm#549. Release, publish, signing,
+Cargo-token, public promotion PR, and real crates.io install receipt work remain
+blocked on explicit authorization tracked by EffortlessMetrics/adze-swarm#325.
+"""
+
+end_state = [
+  "adze-swarm remains the development, proof, CI, and release-candidate factory.",
+  "public adze remains the public release, intake, promotion, tag, publish, signing, Cargo-token, and crates.io receipt surface.",
+  "First-use starter and downstream workflows are easy to inspect and backed by focused proof commands.",
+  "API choice guidance keeps grammar::parse as the beginner path and grammar::parse_document / AdzeDocument as the tooling path.",
+  "GLR ambiguity, diagnostics/recovery, query, and Tree-sitter-compatible selected-tree guidance name their supported subsets and known gaps.",
+  "Benchmark and performance guidance records receipts without stable speed, memory, parity, or release-blocking claims.",
+  "Support-tier rows, README/book wording, examples, proof commands, and known limitations remain aligned before any public claim broadens.",
+  "No release tag, crate publish, signing, Cargo-token, or crates.io install receipt work is authorized by this lane.",
+  "No cargo-install, Tree-sitter parity, query parity, incremental performance, GLR generality, or benchmark performance claim is broadened without a real receipt.",
+  "AdzeDocument remains the canonical parse product; public views remain projections over that document.",
+]
+
+[[work_item]]
+id = "adoption-hardening-source-of-truth"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0006-user-experience-hardening.md"
+spec = "ADZE-SPEC-0011"
+adr = "ADZE-ADR-0001"
+plan = "plans/adze-adoption-hardening/implementation-plan.md"
+issues = [325, 549]
+prs = [562]
+commands = [
+  "cargo run -q -p xtask -- check-active-goal --mode blocking",
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "git diff --check",
+  "gh pr list --repo EffortlessMetrics/adze-swarm --state open --json number,title,url",
+  "gh pr list --repo EffortlessMetrics/adze --state open --json number,title,url",
+]
+
+[[work_item]]
+id = "starter-project-downstream-fixture"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0006-user-experience-hardening.md"
+spec = "ADZE-SPEC-0012"
+adr = ""
+plan = "plans/adze-adoption-hardening/implementation-plan.md"
+prs = [563]
+commands = [
+  "cargo test -p adze-cli test_init -- --nocapture",
+  "cargo test --manifest-path testing/downstream-starter/Cargo.toml",
+  "cargo run --manifest-path testing/downstream-starter/Cargo.toml --example parse",
+]
+
+[[work_item]]
+id = "api-choice-guide"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0006-user-experience-hardening.md"
+spec = "ADZE-SPEC-0012"
+adr = "ADZE-ADR-0001"
+plan = "plans/adze-adoption-hardening/implementation-plan.md"
+prs = [564]
+commands = [
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "cargo test --manifest-path testing/downstream-starter/Cargo.toml",
+  "cargo run --manifest-path testing/downstream-starter/Cargo.toml --example parse -- \"1 + 2 * 3\"",
+  "git diff --check",
+]
+
+[[work_item]]
+id = "glr-ambiguity-walkthrough"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0004-toolkit-excellence.md"
+spec = "ADZE-SPEC-0012"
+adr = "ADZE-ADR-0003"
+plan = "plans/adze-adoption-hardening/implementation-plan.md"
+prs = [567]
+commands = [
+  "cargo run -p adze --features \"pure-rust,glr\" --example glr_ambiguity",
+  "cargo test -p adze --features \"pure-rust,glr,ts-compat\" cookbook -- --nocapture",
+]
+
+[[work_item]]
+id = "diagnostics-recovery-walkthrough"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0006-user-experience-hardening.md"
+spec = "ADZE-SPEC-0012"
+adr = "ADZE-ADR-0001"
+plan = "plans/adze-adoption-hardening/implementation-plan.md"
+prs = [568]
+commands = [
+  "cargo run -p adze --features \"pure-rust,glr,serialization\" --example diagnostics_recovery",
+  "cargo test -p adze --features \"pure-rust,glr,serialization,ts-compat\" --test recovery_matrix -- --nocapture",
+]
+
+[[work_item]]
+id = "query-cookbook"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0008-query-tooling-expansion.md"
+spec = "ADZE-SPEC-0013"
+adr = "ADZE-ADR-0001"
+plan = "plans/adze-adoption-hardening/implementation-plan.md"
+prs = [569]
+commands = [
+  "cargo run -p adze --features query --example query_highlighting",
+  "cargo test -p adze --features query --lib query -- --nocapture",
+]
+
+[[work_item]]
+id = "ts-compat-selected-tree-guide"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0004-toolkit-excellence.md"
+spec = "ADZE-SPEC-0012"
+adr = "ADZE-ADR-0001"
+plan = "plans/adze-adoption-hardening/implementation-plan.md"
+prs = [572]
+commands = [
+  "cargo test -p adze --features \"pure-rust,glr,ts-compat\" --test ts_compat_selected_tree -- --nocapture",
+  "cargo test -p adze --features \"pure-rust,ts-compat,query\" --test ts_compat_imported_shape_smoke -- --nocapture",
+]
+
+[[work_item]]
+id = "benchmark-receipt-guide"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0006-user-experience-hardening.md"
+spec = "ADZE-SPEC-0014"
+adr = ""
+plan = "plans/adze-adoption-hardening/implementation-plan.md"
+prs = [573]
+commands = [
+  "cargo run -q -p xtask -- perf-receipt --profile product-smoke",
+  "git diff --check",
+]
+
+[[work_item]]
+id = "public-release-boundary-checklist"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0017-release-candidate-bundle.md"
+spec = "ADZE-SPEC-0011"
+adr = "ADZE-ADR-0001"
+plan = "plans/adze-adoption-hardening/implementation-plan.md"
+issues = [325]
+prs = [574]
+commands = [
+  "cargo run -q -p xtask -- check-active-goal --mode blocking",
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "git diff --check",
+]

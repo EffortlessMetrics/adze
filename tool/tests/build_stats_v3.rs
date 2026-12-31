@@ -423,6 +423,8 @@ fn debug_format_contains_struct_name() {
         state_count: 1,
         symbol_count: 2,
         conflict_cells: 0,
+        conflicts: Vec::new(),
+        shadowed_literals: Vec::new(),
     };
     let dbg = format!("{s:?}");
     assert!(dbg.contains("BuildStats"));
@@ -434,6 +436,8 @@ fn debug_format_contains_state_count_field() {
         state_count: 42,
         symbol_count: 10,
         conflict_cells: 0,
+        conflicts: Vec::new(),
+        shadowed_literals: Vec::new(),
     };
     let dbg = format!("{s:?}");
     assert!(dbg.contains("state_count"));
@@ -445,6 +449,8 @@ fn debug_format_contains_symbol_count_field() {
         state_count: 1,
         symbol_count: 99,
         conflict_cells: 0,
+        conflicts: Vec::new(),
+        shadowed_literals: Vec::new(),
     };
     let dbg = format!("{s:?}");
     assert!(dbg.contains("symbol_count"));
@@ -456,6 +462,8 @@ fn debug_format_contains_conflict_cells_field() {
         state_count: 1,
         symbol_count: 2,
         conflict_cells: 7,
+        conflicts: Vec::new(),
+        shadowed_literals: Vec::new(),
     };
     let dbg = format!("{s:?}");
     assert!(dbg.contains("conflict_cells"));
@@ -467,6 +475,8 @@ fn debug_format_shows_values() {
         state_count: 123,
         symbol_count: 456,
         conflict_cells: 789,
+        conflicts: Vec::new(),
+        shadowed_literals: Vec::new(),
     };
     let dbg = format!("{s:?}");
     assert!(dbg.contains("123"));
@@ -480,6 +490,8 @@ fn debug_format_zero_stats_is_not_empty() {
         state_count: 0,
         symbol_count: 0,
         conflict_cells: 0,
+        conflicts: Vec::new(),
+        shadowed_literals: Vec::new(),
     };
     let dbg = format!("{s:?}");
     assert!(!dbg.is_empty());
@@ -491,11 +503,15 @@ fn manual_clone_produces_equal_fields() {
         state_count: 10,
         symbol_count: 20,
         conflict_cells: 3,
+        conflicts: Vec::new(),
+        shadowed_literals: Vec::new(),
     };
     let copy = BuildStats {
         state_count: s.state_count,
         symbol_count: s.symbol_count,
         conflict_cells: s.conflict_cells,
+        conflicts: Vec::new(),
+        shadowed_literals: Vec::new(),
     };
     assert_eq!(s.state_count, copy.state_count);
     assert_eq!(s.symbol_count, copy.symbol_count);

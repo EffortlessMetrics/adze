@@ -1,74 +1,150 @@
-# Which API Should I Use?
+# Which API should I use?
 
-> **Doc status:** Product guide for the Toolkit Excellence campaign. Support
-> status remains authoritative in
-> [`SUPPORT_TIERS.md`](../status/SUPPORT_TIERS.md).
+- **I need a Rust value.** Call `grammar::parse(source)`. For example, a
+  calculator needs an expression, and a configuration loader needs settings.
+- **I need syntax, source ranges or diagnostics.** Call
+  `grammar::parse_document(source)`. For example, an editor can keep useful
+  parts of an incomplete expression and highlight the error.
+- **I need both.** Start with the document. After checking its outcome,
+  call `document.ast::<Expr>()` to extract the selected value from the
+  same parse. Replace `Expr` with your grammar's root type.
 
-Adze has one native parse truth and several views over it:
+New to Adze? [Build your first parser](../tutorials/quickstart-10-minutes.md)
+creates a project. The snippets below use the
+[arithmetic grammar](../../samples/downstream-demo/src/lib.rs)
+in the checkout. If you generated `calc`, change `downstream_demo` to `calc`
+in the imports.
 
-```text
-grammar::parse(source)
-  -> typed Rust value
+## Try both paths
 
-grammar::parse_document(source)
-  -> AdzeDocument
-    -> diagnostics
-    -> generic syntax tree
-    -> typed CST wrappers
-    -> typed AST projection
-    -> Tree-sitter-shaped selected tree
-    -> query matching
-    -> JSON / CLI / WASM projections
-    -> ambiguity summaries
+From the checkout root, run the same expression through the
+[example application](../../samples/downstream-demo/src/main.rs).
+Quote the expression so the shell passes it as one argument.
+
+```sh
+cargo run --locked -p downstream-demo --quiet -- "4 + 5 * 6"
+cargo run --locked -p downstream-demo --quiet -- --document "4 + 5 * 6"
 ```
 
-Most users should start with generated `grammar::parse(source)`. Move to
-`grammar::parse_document(source)` when you need tooling facts, diagnostics,
-ranges, fields, Tree-sitter-shaped traversal, JSON, or GLR ambiguity summaries.
+Both commands print the same final value. The second also shows what the
+parser recognized before conversion to Rust types. The preview escapes
+line breaks and control characters. Byte ranges refer to the original input.
 
-## Quick Choice Table
+```text
+input: 4 + 5 * 6
+syntax: complete
+root: source_file (bytes 0..9)
+diagnostics: 0
+typed AST: Add(Number(4), (), Mul(Number(5), (), Number(6)))
+```
 
-| Need | Use | Why | Claim boundary |
-| --- | --- | --- | --- |
-| Typed Rust value | `grammar::parse(source)` | This is the stable generated parser front door. | Stable for the supported typed-extraction and pure-Rust parser rows in support tiers. |
-| Parse errors while building a typed parser | `grammar::parse(source)` error values | Generated parser errors carry spans and expected-token information for the documented matrix. | Structured parse errors are Stabilizing, not a blanket parser-recovery claim. |
-| Diagnostics, ranges, metadata, or tooling facts | `grammar::parse_document(source)` | Returns the native `AdzeDocument` parse product. | `AdzeDocument` is proof-backed but still Experimental. |
-| Generic syntax-tree traversal | `document.tree()` and document node APIs | Walks the selected document tree without Tree-sitter adapter assumptions. | Native document APIs are still promoted by support-tier rows, not by this guide. |
-| Typed CST traversal | Generated `syntax::*` wrappers over document node IDs | Gives Rust-native syntax wrappers while staying document-backed. | Typed CST is not Stable yet; use current generated-wrapper proof and known gaps. |
-| Typed AST from a tooling parse | Document typed-AST projection or generated document helpers | Keeps typed extraction and tooling facts tied to the same parse. | Projection support follows the document and typed-extraction support tiers. |
-| Tree-sitter-style tree traversal | `adze::ts_compat::Tree::from_document(...)` or `adze::ts_compat::Parser` | Adapts document facts into the selected-tree compatibility subset. | Not full Tree-sitter runtime, query, node-types, or imported-corpus parity. |
-| Query matching | `adze::query` with the documented subset | Matches the selected tree and language metadata. | Source-aware predicates need source text; unsupported query features remain known gaps. |
-| GLR ambiguity information | `document.ambiguities()` | Uses native ambiguity summaries while selected-tree projections expose one chosen tree. | Raw forest exposure and typed extraction from alternatives are not stable product claims. |
-| JSON output | Document JSON projection or CLI `document-json` / `tree-json` / `diagnostics-json` modes | Provides schema-versioned transport for tooling experiments. | JSON schemas and CLI output remain tiered separately from the typed parser front door. |
-| CLI scaffolding and smoke use | `adze init`, `adze check`, `adze parse` | Good for getting started and for examples. | CLI surfaces are useful but not the Stable parser API unless support tiers say so. |
-| Incremental/editor lifecycle | Document lifecycle and fallback metadata | Lets tools integrate with explicit fallback behavior. | Incremental reuse and changed-range precision are Experimental. |
+The `--document` switch belongs to this sample. The [Adze CLI](../../cli/README.md)
+has its own commands. These commands build from local source. See
+[CLI installation status](../../cli/README.md#common-commands) before
+relying on `cargo install adze-cli`.
 
-## Recommended Path
+## Read a typed value
 
-1. Build the grammar around generated Rust types and `grammar::parse(source)`.
-2. Add `grammar::parse_document(source)` when the application needs diagnostics,
-   source ranges, syntax facts, or projections.
-3. Add Tree-sitter compatibility only when existing tooling expects a
-   Tree-sitter-shaped selected tree.
-4. Add queries only after checking the documented supported subset.
-5. Treat performance, JSON, WASM, and incremental behavior as receipt-backed
-   surfaces instead of assuming stable broad claims.
+This test checks the result of the application-facing call. In an
+application, handle the error list, for example by displaying each
+`error.display_with_source(source)`.
 
-## What To Avoid By Default
+```rust
+use downstream_demo::grammar::{self, Expr};
 
-- Do not start from low-level parser constructors unless you are working on
-  generated-code, runtime, tablegen, or compatibility internals.
-- Do not treat Tree-sitter compatibility as full Tree-sitter parity.
-- Do not treat query compatibility as full Tree-sitter query parity.
-- Do not build stable product claims on raw GLR forest internals.
-- Do not quote performance numbers without benchmark receipts.
+let value = grammar::parse("4 + 5").expect("valid expression");
+assert_eq!(
+    value,
+    Expr::Add(Box::new(Expr::Number(4)), (), Box::new(Expr::Number(5)))
+);
+```
 
-## Related References
+## Inspect a document
 
-- [Quickstart: First Parser In 10 Minutes](../tutorials/quickstart-10-minutes.md)
-- [API Reference](./api.md)
-- [Parser Cookbook](./parser-cookbook.md)
-- [Tree-sitter Compatibility](./tree-sitter-compatibility.md)
-- [Query Compatibility](./query-compatibility.md)
-- [Product Acceptance Matrix](../product/ACCEPTANCE_MATRIX.md)
-- [Support Tiers](../status/SUPPORT_TIERS.md)
+A tool can read the source and walk the syntax tree without converting
+the tokens to application types. Ranges use byte offsets and exclude
+the end position.
+
+```rust
+use adze::document::ParseOutcome;
+use downstream_demo::grammar::{self, Expr};
+
+let document = grammar::parse_document("4 + 5").expect("document");
+assert_eq!(document.outcome(), ParseOutcome::Complete);
+assert!(document.diagnostics().is_empty());
+
+let root = document.tree().root();
+assert_eq!(root.kind_name(), Some("source_file"));
+assert_eq!(root.byte_range(), 0..5);
+assert_eq!(document.source_slice(root.byte_range()), Some("4 + 5"));
+
+let value = document.ast::<Expr>().expect("operands fit in i32");
+assert_eq!(
+    value,
+    Expr::Add(Box::new(Expr::Number(4)), (), Box::new(Expr::Number(5)))
+);
+```
+
+## Understand a rejected expression
+
+Returning a document means the tool can inspect it. Check
+`document.outcome()` before deciding what to do with it. Even complete
+syntax can fail typed conversion.
+
+```sh
+cargo run --locked -p downstream-demo --quiet -- --document "2 * 2147483648"
+```
+
+The number is well formed, so the sample reports `complete` and zero syntax
+diagnostics. It then prints a conversion error at bytes `4..14` on stderr
+and exits with code 1. Change the last digit to `7` to get a typed value.
+
+Try these inputs in place of the quoted expression. The sample prints
+document facts on stdout and errors on stderr. It returns a value only for
+a complete document with successful extraction.
+
+| Expression | Syntax | What to inspect |
+| --- | --- | --- |
+| `2 * 2147483647` | `complete` | The second operand fits in `i32`. |
+| `2 * 2147483648` | `complete` | Typed extraction reports `ConversionFailed`. |
+| `1 + 2 3` | `recovered` | A partial tree is available. The extra `3` starts at byte 6. |
+| `1 +` | `recovered` | The missing operand has an empty range at `3..3`. |
+
+Use the [diagnostic guide](diagnostics-and-recovery.md) for source excerpts
+and the [cookbook](parser-cookbook.md#clean-versus-recovered-documents)
+for handling partial trees.
+
+## Quick choice table
+
+| Need | Use | Support boundary |
+| --- | --- | --- |
+| Typed value | `grammar::parse(source)` | Stable for supported pure Rust grammars and extraction shapes |
+| Structured errors | `error.byte_span()` and `error.display_with_source(source)` | Stabilizing |
+| Native tree, source and diagnostics | `grammar::parse_document(source)`, `document.tree()`, `document.diagnostics()` | Stabilizing |
+| Typed syntax nodes | Generated `grammar::syntax` wrappers on the document | Experimental |
+| Tree-sitter traversal | [`Tree::from_document`](tree-sitter-compatibility.md#how-to-use-the-adapter) with the matching language and `ts-compat` | Stabilizing selected-tree subset |
+| Named matches and ranges | [`compile_query_for_document` and `matches_document`](query-compatibility.md#start-with-a-generated-parser) with `query` | Stabilizing subset on the selected tree |
+| Retained alternatives | [`document.ambiguities()`](../tutorials/glr-quickstart.md#ambiguity-walkthrough) with `glr` | Summaries for supported ambiguous parses. Raw forests are internal. |
+| Document JSON | [`document.to_json_value()`](parser-cookbook.md#document-json-projection) with `serialization` | Experimental schema |
+| Edit and reparse | [Incremental parsing](../how-to/incremental-parsing.md) | Experimental. Check fallback metadata. |
+
+For the complete boundaries, including CLI, WASM and performance,
+see [support tiers](../status/SUPPORT_TIERS.md) and the
+[API reference](api.md).
+
+## Check the examples
+
+The commands below exercise the starter, the sample application and its
+library in this checkout. Running the sample without an argument keeps
+the original `1 + 2 * 3` precedence check.
+
+```sh
+cargo test --locked -p adze-cli --test cli_test test_init_default_cwd_generates_buildable_project -- --exact
+cargo test --locked -p adze-cli --test cli_test test_init_generates_buildable_project -- --exact
+cargo test --locked -p downstream-demo
+cargo run --locked -p downstream-demo --quiet
+```
+
+See the [parser cookbook](parser-cookbook.md) for more grammar shapes and
+the [product acceptance matrix](../product/ACCEPTANCE_MATRIX.md) for the
+evidence behind each feature.

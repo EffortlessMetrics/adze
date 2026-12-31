@@ -10,16 +10,16 @@ expression: grammar_json(&grammar)
         "lhs": 7,
         "rhs": [
           {
-            "NonTerminal": 6
+            "External": 6
           },
           {
-            "NonTerminal": 4
+            "External": 4
           },
           {
             "NonTerminal": 8
           },
           {
-            "NonTerminal": 5
+            "External": 5
           }
         ],
         "precedence": null,
@@ -87,12 +87,23 @@ expression: grammar_json(&grammar)
   "supertypes": [],
   "inline_rules": [],
   "alias_sequences": {},
-  "production_ids": {},
+  "production_ids": {
+    "0": 0,
+    "1": 1
+  },
   "max_alias_sequence_length": 0,
   "rule_names": {
     "3": "pass",
     "7": "suite",
     "8": "statement"
   },
-  "symbol_registry": null
+  "symbol_registry": null,
+  "word_token": null,
+  "lexical_metadata": {},
+  "start_symbol": 7,
+  "document_start_symbol": null,
+  "wrapper_token_relations": {},
+  "optional_origins": {},
+  "optional_field_origins": [],
+  "repeat_field_origins": []
 }

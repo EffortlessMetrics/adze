@@ -1,0 +1,69 @@
+id = "product-proof-required-gate-burn-in"
+title = "Product Proof Required-Gate Burn-In"
+status = "complete"
+owner = "droid-factory"
+created = "2026-05-21"
+
+objective = """
+Burn in and deliberately promote the always-present Product Proof Result
+context before branch protection requires it.
+"""
+
+end_state = [
+  "adze-swarm remains the operating repo for non-release product proof work.",
+  "public adze remains release/public-intake/publish surface unless explicitly promoted or release-authorized.",
+  "release/publish/signing/Cargo-token work remains blocked on issue #325 until explicitly authorized.",
+  "Product Proof Result burn-in criteria were met before required-check promotion.",
+  "Product Proof Result is required only through an explicit policy PR that updates branch protection and policy docs together.",
+  "Rust Small Result remains a required merge gate alongside Product Proof Result.",
+]
+
+[[work_item]]
+id = "burn-in-source-of-truth"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0011-product-proof-required-gate-burn-in.md"
+spec = "ADZE-SPEC-0011"
+plan = "plans/product-proof-required-gate/implementation-plan.md"
+prs = [386]
+commands = [
+  "cargo run -q -p xtask -- check-active-goal --mode blocking",
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "git diff --check",
+]
+
+[[work_item]]
+id = "collect-product-proof-result-receipts"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0011-product-proof-required-gate-burn-in.md"
+spec = "ADZE-SPEC-0011"
+plan = "plans/product-proof-required-gate/implementation-plan.md"
+blocked_by = ["burn-in-source-of-truth"]
+prs = [387, 388, 389, 390]
+receipts = [
+  "adze-swarm#386: Product Proof Result success; ci-product stable canaries selected and success; Rust Small Result success",
+  "adze-swarm#387: Product Proof Result success; ci-product stable canaries selected and success; Rust Small Result success",
+  "adze-swarm#388: Product Proof Result success; ci-product stable canaries skipped with no Stable product surface changed; Rust Small Result success",
+  "adze-swarm#389: Product Proof Result success; ci-product stable canaries skipped with no Stable product surface changed; Rust Small Result success",
+  "adze-swarm#390: Product Proof Result success; ci-product stable canaries skipped with no Stable product surface changed; Rust Small Result success",
+]
+commands = [
+  "gh pr view <number> --repo EffortlessMetrics/adze-swarm --json statusCheckRollup",
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "git diff --check",
+]
+
+[[work_item]]
+id = "promote-product-proof-result-policy"
+status = "complete"
+proposal = "docs/proposals/ADZE-PROP-0011-product-proof-required-gate-burn-in.md"
+spec = "ADZE-SPEC-0011"
+plan = "plans/product-proof-required-gate/implementation-plan.md"
+blocked_by = ["collect-product-proof-result-receipts"]
+prs = [392]
+commands = [
+  "cargo test -p adze-cli product_proof_workflow_routes_stable_claim_surfaces -- --exact --nocapture",
+  "cargo run -q -p xtask -- check-ci-lane-whitelist --mode blocking-strict",
+  "cargo run -q -p xtask -- check-doc-artifacts --mode blocking",
+  "cargo run -q -p xtask -- check-active-goal --mode blocking",
+  "git diff --check",
+]

@@ -1,0 +1,1147 @@
+//! Parse the same source with the imported parser and with Tree-sitter.
+#![cfg(test)]
+
+use adze::document::{AdzeDocument, AdzeNode};
+use adze::query::compile_query_for_document;
+use adze::ts_compat::{Language, Tree};
+use std::sync::Arc;
+use tree_sitter_language::LanguageFn;
+
+macro_rules! imported {
+    ($module:ident, $path:literal) => {
+        #[allow(warnings, clippy::all)]
+        mod $module {
+            include!(concat!(env!("OUT_DIR"), $path));
+        }
+    };
+}
+
+imported!(comments, "/grammar_comments/parser_comments.rs");
+imported!(features, "/grammar_features/parser_features.rs");
+imported!(tokens, "/grammar_tokens/parser_tokens.rs");
+imported!(helpers, "/grammar_helpers/parser_helpers.rs");
+imported!(json, "/grammar_json/parser_json.rs");
+imported!(joined, "/grammar_joined/parser_joined.rs");
+imported!(keywords, "/grammar_keywords/parser_keywords.rs");
+imported!(marks, "/grammar_marks/parser_marks.rs");
+imported!(overlap, "/grammar_overlap/parser_overlap.rs");
+imported!(readings, "/grammar_readings/parser_readings.rs");
+imported!(renamed, "/grammar_renamed/parser_renamed.rs");
+imported!(scanned, "/grammar_scanned/parser_scanned.rs");
+imported!(stacks, "/grammar_stacks/parser_stacks.rs");
+imported!(spaces, "/grammar_spaces/parser_spaces.rs");
+imported!(trivia, "/grammar_trivia/parser_trivia.rs");
+imported!(wrapped, "/grammar_wrapped/parser_wrapped.rs");
+imported!(
+    forked_comments,
+    "/grammar_forked_comments/parser_forked_comments.rs"
+);
+#[cfg(feature = "go")]
+imported!(go, "/grammar_go/parser_go.rs");
+
+unsafe extern "C" {
+    fn tree_sitter_comments() -> *const ();
+    fn tree_sitter_features() -> *const ();
+    fn tree_sitter_keywords() -> *const ();
+    fn tree_sitter_helpers() -> *const ();
+    fn tree_sitter_marks() -> *const ();
+    fn tree_sitter_overlap() -> *const ();
+    fn tree_sitter_readings() -> *const ();
+    fn tree_sitter_renamed() -> *const ();
+    fn tree_sitter_forked_comments() -> *const ();
+    fn tree_sitter_scanned() -> *const ();
+    fn tree_sitter_spaces() -> *const ();
+    fn tree_sitter_stacks() -> *const ();
+    fn tree_sitter_tokens() -> *const ();
+    fn tree_sitter_trivia() -> *const ();
+    fn tree_sitter_wrapped() -> *const ();
+}
+
+const FEATURES: LanguageFn = unsafe { LanguageFn::from_raw(tree_sitter_features) };
+const HELPERS: LanguageFn = unsafe { LanguageFn::from_raw(tree_sitter_helpers) };
+const TOKENS: LanguageFn = unsafe { LanguageFn::from_raw(tree_sitter_tokens) };
+
+fn describe(
+    depth: usize,
+    field: Option<&str>,
+    kind: &str,
+    named: bool,
+    range: std::ops::Range<usize>,
+) -> String {
+    let field = field.map(|name| format!("{name}: ")).unwrap_or_default();
+    let quote = if named { "" } else { "'" };
+    format!(
+        "{}{field}{quote}{kind}{quote} {range:?}",
+        "  ".repeat(depth)
+    )
+}
+
+fn reference(language: LanguageFn, source: &str) -> Vec<String> {
+    fn walk(cursor: &mut tree_sitter::TreeCursor<'_>, depth: usize, out: &mut Vec<String>) {
+        let node = cursor.node();
+        out.push(describe(
+            depth,
+            cursor.field_name(),
+            node.kind(),
+            node.is_named(),
+            node.byte_range(),
+        ));
+        if cursor.goto_first_child() {
+            loop {
+                walk(cursor, depth + 1, out);
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+            cursor.goto_parent();
+        }
+    }
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&language.into()).unwrap();
+    let tree = parser.parse(source, None).unwrap();
+    assert!(
+        !tree.root_node().has_error(),
+        "{source:?} is not valid input"
+    );
+    let mut out = Vec::new();
+    walk(&mut tree.walk(), 0, &mut out);
+    out
+}
+
+fn imported(document: &AdzeDocument) -> Vec<String> {
+    fn walk(node: AdzeNode<'_>, depth: usize, field: Option<&str>, out: &mut Vec<String>) {
+        // An extra between the parts of a hidden node is not part of its field.
+        let field = node.field_name().or(field.filter(|_| !node.is_extra()));
+        let shown = depth == 0 || node.is_visible();
+        if shown {
+            out.push(describe(
+                depth,
+                field,
+                node.kind_name().unwrap(),
+                node.is_named(),
+                node.byte_range(),
+            ));
+        }
+        for index in 0..node.child_count() {
+            // A hidden node passes its field to the nodes it contains.
+            let (depth, field) = if shown {
+                (depth + 1, None)
+            } else {
+                (depth, field)
+            };
+            let child = node.child(index).unwrap();
+            walk(child, depth, field.filter(|_| !child.is_extra()), out);
+        }
+    }
+    assert!(
+        document.diagnostics().is_empty(),
+        "{:?}",
+        document.diagnostics()
+    );
+    let mut out = Vec::new();
+    walk(document.tree().root(), 0, None, &mut out);
+    out
+}
+
+/// The named nodes of the Tree-sitter-shaped view. Hidden tokens stay in it as
+/// anonymous children, so those are left out on both sides.
+fn compatible_named(root: adze::ts_compat::Node<'_>) -> Vec<String> {
+    fn walk(node: adze::ts_compat::Node<'_>, depth: usize, out: &mut Vec<String>) {
+        if depth == 0 || node.is_named() {
+            let (field, range) = (node.field_name(), node.byte_range());
+            out.push(describe(depth, field, node.kind(), true, range));
+        }
+        for index in 0..node.child_count() {
+            walk(node.child(index).unwrap(), depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, 0, &mut out);
+    out
+}
+
+fn reference_named(language: LanguageFn, source: &str) -> Vec<String> {
+    let mut lines = reference(language, source);
+    lines.retain(|line| !line.contains("' "));
+    lines
+}
+
+macro_rules! same {
+    ($module:ident, $language:expr, $($source:expr),+ $(,)?) => {
+        $({
+            let source: &str = $source;
+            let expected = reference($language, source);
+            let document = $module::parse_document(source).unwrap();
+            assert_eq!(imported(&document), expected, "{source:?}");
+            let compatible = Language::from_generated(
+                $module::GRAMMAR_NAME,
+                &$module::LANGUAGE_DESCRIPTOR_V2,
+                &$module::START_IDENTITY,
+            )
+            .unwrap();
+            let tree = Tree::from_document(Arc::new(compatible), &document);
+            assert_eq!(
+                compatible_named(tree.root_node()),
+                reference_named($language, source),
+                "{source:?}"
+            );
+        })+
+    };
+}
+
+/// Captured ranges with the capture's name, in match order.
+fn captures(document: &AdzeDocument, pattern: &str) -> Vec<Vec<(u32, std::ops::Range<usize>)>> {
+    let query = compile_query_for_document(pattern, document).unwrap();
+    let matches = query.matches_document(document).unwrap();
+    let range = |id| document.tree().node(id).unwrap().byte_range();
+    let mut found: Vec<Vec<_>> = matches
+        .into_iter()
+        .map(|hit| {
+            hit.captures
+                .iter()
+                .map(|c| (c.index, range(c.node_id)))
+                .collect()
+        })
+        .collect();
+    found.sort_by_key(|hit| format!("{hit:?}"));
+    found
+}
+
+fn reference_captures(
+    language: LanguageFn,
+    source: &str,
+    pattern: &str,
+) -> Vec<Vec<(u32, std::ops::Range<usize>)>> {
+    use tree_sitter::StreamingIterator;
+
+    let language: tree_sitter::Language = language.into();
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&language).unwrap();
+    let tree = parser.parse(source, None).unwrap();
+    let query = tree_sitter::Query::new(&language, pattern).unwrap();
+    let mut cursor = tree_sitter::QueryCursor::new();
+    let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
+    let mut found = Vec::new();
+    while let Some(hit) = matches.next() {
+        let captures = hit.captures.iter();
+        let mut captures: Vec<_> = captures.map(|c| (c.index, c.node.byte_range())).collect();
+        // Adze orders the captures of a match by their number.
+        captures.sort_by_key(|(index, _)| *index);
+        found.push(captures);
+    }
+    found.sort_by_key(|hit| format!("{hit:?}"));
+    found
+}
+
+/// Every element after the first sits below a helper rule in the document.
+#[test]
+fn queries_see_through_helper_rules() {
+    let source = r#"{"a": 1, "b": [1, "x", 2, null, 3], "c": {"d": []}}"#;
+    let document = json::parse_document(source).unwrap();
+    let patterns = [
+        "(array (number) @n)",
+        "(array . (number) @n)",
+        "(array (number) @n .)",
+        "(array (number) @a (number) @b)",
+        "(array (string) @a . (number) @b)",
+        "(object (pair) @p)",
+        "(object (pair key: (string) @k value: (array)))",
+        "(object (pair)+ @p)",
+        "(pair value: (object (pair key: (string (string_content) @k))))",
+        "(document (object) @o)",
+        "(string) @s",
+    ];
+    same_captures(&document, tree_sitter_json::LANGUAGE, source, &patterns);
+}
+
+/// Compare a query with Tree-sitter's own query engine.
+fn same_captures(document: &AdzeDocument, language: LanguageFn, source: &str, patterns: &[&str]) {
+    for pattern in patterns {
+        let expected = reference_captures(language, source, pattern);
+        assert_eq!(captures(document, pattern), expected, "{pattern}");
+        assert!(!expected.is_empty(), "{pattern} matches nothing");
+    }
+}
+
+#[test]
+fn wildcards_alternatives_and_tokens_match_as_in_tree_sitter() {
+    let source = r#"{"a": 1, "b": [1, "x", 2, null, [3], true], "c": {"d": []}}"#;
+    let document = json::parse_document(source).unwrap();
+    let patterns = [
+        tree_sitter_json::HIGHLIGHTS_QUERY,
+        // Wildcards.
+        "(_) @n",
+        "_ @n",
+        "(array (_) @n)",
+        "(array _ @n)",
+        "(_ (number) @n)",
+        "(pair value: (_) @v)",
+        "(pair value: _ @v)",
+        "(array . (_) @n)",
+        "(array _ @n .)",
+        "(array (number) @a . (_) @b)",
+        "(array _ @a . (number) @b)",
+        "(array (_)+ @n)",
+        "(array _? @a (null) @b)",
+        "(array (_)* @n (true) @t)",
+        "(array (null)? (_)+ @n)",
+        "(array (null)* (_)+ @n)",
+        // Alternatives.
+        "[(null) (true)] @k",
+        "[(null) @a (true) @b]",
+        "(array [(number) (string)] @n)",
+        "(array [(number) @a (string) @b] @n)",
+        "(array . [(number) (string)] @n)",
+        "(array [(number) (string)] @n .)",
+        "(array [(number) @a (_) @b])",
+        "(array [(number) (string) \",\"]+ @n)",
+        "(array [(number) (null)] @a . \",\" @b)",
+        "(pair value: [(number) (array)] @v)",
+        "(pair [key: (_) @k value: (number) @v])",
+        "(array [(array (number) @inner) (string)] @n)",
+        "[(array [(null) (true)] @k) (pair (number) @n)]",
+        // One branch can never occur in an array.
+        "(array [(number) (pair)] @n)",
+        // Quoted tokens.
+        "\":\" @colon",
+        "[\"[\" \"]\"] @bracket",
+        "(pair \":\" @c value: (number) @v)",
+        "(array \",\"+ @c)",
+        "(array (string) @s . \",\" @c . (_) @n)",
+        // Conditions, wherever they stand.
+        "(pair key: (string) @k (#eq? @k \"\\\"b\\\"\"))",
+        "([(null) (true)] @k (#eq? @k \"true\"))",
+        "(\"[\" @open (#not-eq? @open \"]\"))",
+        "((string) @s (#match? @s \"[b-d]\"))",
+        "((string) @s (#not-match? @s \"b|x\"))",
+        "((number) @n (#match? @n \"^[12]\"))",
+        // A condition holds for every node under its name.
+        "((array (_) @n (_) @n) (#not-eq? @n \"1\"))",
+        "((array (_) @n (_) @n) (#not-match? @n \"^[12]$\"))",
+    ];
+    same_captures(&document, tree_sitter_json::LANGUAGE, source, &patterns);
+    // Tree-sitter refuses these too.
+    for pattern in [
+        "(pair typo: [\":\"])",
+        "(array [(string) typo: \",\"])",
+        "(array key: [\",\"])",
+        "[(array (pair) @p) (array (number) @n)]",
+    ] {
+        assert!(
+            compile_query_for_document(pattern, &document).is_err(),
+            "{pattern}"
+        );
+        let reference = tree_sitter::Query::new(&tree_sitter_json::LANGUAGE.into(), pattern);
+        assert!(reference.is_err(), "{pattern}");
+    }
+}
+
+/// A query sees the name that an alias gives to a node.
+#[test]
+fn queries_see_aliases() {
+    let source = "a.b, c = 1\n";
+    let document = features::parse_document(source).unwrap();
+    let patterns = [
+        "(target) @t",
+        "(assignment (target) @t)",
+        "(assignment . left: (_) @t)",
+        "[(target) (number)] @t",
+    ];
+    same_captures(&document, FEATURES, source, &patterns);
+    // The first target shows the children of a selector. Tree-sitter's engine
+    // refuses these patterns although its tree has the same children.
+    for (pattern, range) in [
+        ("(target name: (field_name) @n)", 2..3),
+        ("(target operand: (_) @o)", 0..1),
+        ("(target (identifier) @o)", 0..1),
+    ] {
+        assert_eq!(captures(&document, pattern), [[(0, range)]], "{pattern}");
+    }
+    for typo in ["(target typo: (_) @n)", "(_ typo: (_) @n)"] {
+        assert!(
+            compile_query_for_document(typo, &document).is_err(),
+            "{typo}"
+        );
+    }
+    // Both targets have the field. Tree-sitter's engine stops at the first,
+    // because no later child of the assignment itself has it.
+    let left = "(assignment left: (target) @t)";
+    assert_eq!(captures(&document, left), [[(0, 0..3)], [(0, 5..6)]]);
+    assert_eq!(reference_captures(FEATURES, source, left), [[(0, 0..3)]]);
+    // An anonymous token that an alias renames.
+    let source = "f(@on, @off)\n";
+    let document = features::parse_document(source).unwrap();
+    same_captures(
+        &document,
+        FEATURES,
+        source,
+        &["\"switch\" @s", "(switch) @s"],
+    );
+    // Tree-sitter knows no token of the old name and refuses this query.
+    let hidden = captures(&document, "\"on\" @s");
+    assert!(hidden.is_empty(), "{hidden:?}");
+}
+
+/// A list with one element has no helper rule of its own in the document.
+#[test]
+fn a_field_beside_a_list_without_a_field_is_found() {
+    for source in ["open=(;", "open=((;", "open=(((;"] {
+        let document = helpers::parse_document(source).unwrap();
+        let patterns = [
+            "(open mark: \"=\" @m)",
+            "(open mark: _ @m \"(\" @p)",
+            "(open mark: _ @m . \"(\" @p)",
+            "(open mark: _ \"(\"+ @p . \";\" @e)",
+        ];
+        same!(helpers, HELPERS, source);
+        same_captures(&document, HELPERS, source, &patterns);
+    }
+    for source in ["both A ! 1x %", "both A !! 1x %"] {
+        let document = helpers::parse_document(source).unwrap();
+        let patterns = [
+            "(both left: (word) @l)",
+            "(both right: (number) @r)",
+            "(both left: (word) @l right: (number) @r)",
+            // Naming a field keeps the other parts of its hidden rule.
+            "(both left: (word) @l \"!\" @m)",
+            "(both left: (word) @l (number) @n)",
+            "(both \"!\" @m . right: (number) @r . \"%\" @e)",
+        ];
+        same!(helpers, HELPERS, source);
+        same_captures(&document, HELPERS, source, &patterns);
+    }
+}
+
+#[test]
+fn a_field_sees_the_alias_of_a_supertype() {
+    for source in ["as A;", "as (A);"] {
+        let document = helpers::parse_document(source).unwrap();
+        same!(helpers, HELPERS, source);
+        let patterns = ["(cast type: (type) @t)", "(cast type: (_) @t . \";\" @e)"];
+        same_captures(&document, HELPERS, source, &patterns);
+    }
+    let source = "as (A); as B;";
+    let document = helpers::parse_document(source).unwrap();
+    let pattern = "(cast type: (type (word) @w))";
+    same_captures(&document, HELPERS, source, &[pattern]);
+}
+
+/// Which name the first word gets does not change where the field is.
+#[test]
+fn a_field_is_found_when_forms_differ_only_in_an_alias() {
+    let language = unsafe { LanguageFn::from_raw(tree_sitter_renamed) };
+    let source = "a = b; c = d;";
+    let document = renamed::parse_document(source).unwrap();
+    let patterns = [
+        "(pair value: (word) @v)",
+        "(pair \"=\" @e . value: (_) @v . \";\")",
+    ];
+    same_captures(&document, language, source, &patterns);
+}
+
+#[test]
+fn a_query_can_name_a_comment_inside_a_node() {
+    let source = "[1, /* a */ /* b */ 2, 3 /* c */]\n// end\n";
+    let document = json::parse_document(source).unwrap();
+    let patterns = [
+        "(_ (comment) @c)",
+        "(array (comment) @c)",
+        "(array (comment)+ @c)",
+        "(array (comment)+ @c . (number) @n)",
+        "(array (number) @n . (comment) @c)",
+        "(array (comment) @c (number) @n)",
+        "(array [(comment) (number)] @c)",
+        "(document (comment) @c .)",
+    ];
+    same_captures(&document, tree_sitter_json::LANGUAGE, source, &patterns);
+    // A comment has no field and nothing inside it.
+    for pattern in ["(pair value: (comment) @c)", "(comment (comment) @c)"] {
+        let refused = compile_query_for_document(pattern, &document);
+        assert!(refused.is_err(), "{pattern}");
+    }
+}
+
+/// The text of a pattern without a rule of its own is not a node.
+#[test]
+fn queries_do_not_see_hidden_tokens() {
+    for source in ["raw 1,.", "raw ,1,2,,.", "raw 12 34 ,."] {
+        let document = helpers::parse_document(source).unwrap();
+        same!(helpers, HELPERS, source);
+        let patterns = [
+            "_ @n",
+            "(raw _ @n)",
+            "(raw . \"raw\" . \",\" @c)",
+            "(raw \",\"+ @c . \".\" @e)",
+        ];
+        same_captures(&document, HELPERS, source, &patterns);
+    }
+}
+
+#[test]
+fn json_documents() {
+    let language = tree_sitter_json::LANGUAGE;
+    same!(
+        json,
+        language,
+        "",
+        "null",
+        "[]",
+        r#"{"a": [1, -2.5e10, 1E-3, 0.5], "b": {"c": true, "d": false}}"#,
+        r#"["", "plain", "\"\\\/\b\n\u00e9", "é 漢字 // not a comment"]"#,
+        "// first\n[1, /* two */ 2]\n// last\n",
+    );
+    let many = format!("[{}]", vec![r#"{"key": [1, 2, {}]}"#; 500].join(",\n"));
+    same!(json, language, &many);
+    for bad in ["[1,]", "{\"a\" 1}", "[01]", "\"open", "nul"] {
+        let document = json::parse_document(bad).unwrap();
+        assert!(!document.diagnostics().is_empty(), "{bad:?} must fail");
+    }
+}
+
+/// A rule can require a token that is skipped everywhere else.
+#[test]
+fn an_extra_can_also_be_required() {
+    let language = unsafe { LanguageFn::from_raw(tree_sitter_trivia) };
+    same!(
+        trivia,
+        language,
+        "( )",
+        " (   )\n( )",
+        "(\n)a(\t)",
+        "a ~ b ^^ c~d",
+        "!# note\n",
+        "! # note\n# extra\na # last",
+        "( ) # one\n!#two\n#three\n( #four\n )",
+    );
+    for bad in ["()", "!", "! a # late", "^"] {
+        let document = trivia::parse_document(bad).unwrap();
+        assert!(!document.diagnostics().is_empty(), "{bad:?} must fail");
+    }
+}
+
+#[test]
+fn literals_of_hidden_rules_and_underscores_are_shown() {
+    let language = unsafe { LanguageFn::from_raw(tree_sitter_trivia) };
+    same!(trivia, language, "_ * a _", "*");
+}
+
+#[test]
+fn an_operator_is_no_keyword() {
+    let language = unsafe { LanguageFn::from_raw(tree_sitter_trivia) };
+    same!(trivia, language, "[=a end", "[ = a end b=c");
+    for bad in ["[=a ends", "[=a =end"] {
+        let document = trivia::parse_document(bad).unwrap();
+        assert!(!document.diagnostics().is_empty(), "{bad:?} must fail");
+    }
+}
+
+/// Text of low precedence may begin with a space. What follows the space can
+/// still take it.
+#[test]
+fn a_literal_line_break_takes_the_empty_lines_after_it() {
+    let language = unsafe { LanguageFn::from_raw(tree_sitter_spaces) };
+    same!(
+        spaces,
+        language,
+        "#a\nb",
+        "#a\n\n\nb\n\n",
+        "#a \n \n\n b",
+        "#a\r\n\r\n#b\n\t\n",
+        "#a\\\n\n\n\\\n\nb",
+    );
+}
+
+#[test]
+fn a_space_belongs_to_the_token_behind_it() {
+    let language = unsafe { LanguageFn::from_raw(tree_sitter_spaces) };
+    same!(
+        spaces,
+        language,
+        r#""a b" " a " "a $b c $d""#,
+        r#"" $a" "  $a" "$a $b" "$a 	
+ $b""#,
+        r#""" " " "$a " "$a  b""#,
+        "\"$a\n $b\" \"\n\" \"\\\n$a\" \"$a \\\n \"",
+    );
+}
+
+/// The driver sees each comment when a scanner could follow it.
+#[test]
+fn comments_stay_beside_an_external_scanner() {
+    let language = unsafe { LanguageFn::from_raw(tree_sitter_scanned) };
+    same!(
+        scanned,
+        language,
+        "<Some text>",
+        "# one\na: # two\nb ( # three\n ) # four",
+        "a # one\n( <X> # two\n # three\n <Y # text> ) # four\n",
+        "< # before\n Text ># after",
+        "<X>px px: <Y> px ( <Z># note\n ) <X># note\npx:",
+        "a: # one\n b # two\n<X>px px: px: # three\n px ( )",
+        "a= !b=?",
+        // A comment never takes the alias that another form has at its place.
+        "@ # note\n a",
+        "@<X> # note\n a",
+    );
+    for bad in ["<lower>", "< >", "a <X>"] {
+        let document = scanned::parse_document(bad).unwrap();
+        assert!(!document.diagnostics().is_empty(), "{bad:?} must fail");
+    }
+}
+
+/// A scanner token is only for the readings whose scan gave it (#928).
+#[test]
+fn a_scanner_token_does_not_decide_for_other_readings() {
+    let language = unsafe { LanguageFn::from_raw(tree_sitter_readings) };
+    same!(
+        readings,
+        language,
+        // The scanner ends a line that another reading goes past.
+        "a<b\n",
+        "a<b # note\n",
+        "a<b>\n c\n",
+        "a -b\nc - d;",
+        // It reads a sign after a space, or raw text, beside other tokens.
+        "a: b -c;",
+        "a: b-c;",
+        "a: b >c;",
+        "a: b in c\n",
+        "a: b c d;",
+        // This `|` has to follow the line end directly, and it does so also
+        // where another reading skips the line end.
+        "a\n|b;",
+        "a<b\n|c;",
+        "a<b >c\n|d\ne;",
+        // Keywords and nested `>>` work as they do without a scanner.
+        "default: a;",
+        "defaults: a -b\n",
+        "a: default\n",
+        "a >> b\n",
+        "a<b<c>> d\na<b<c>> d;",
+    );
+    for bad in [
+        "default<a> b\n",
+        "a<b<c>>\n d",
+        "a - \n",
+        "a<b\n |c;",
+        "a |b;",
+    ] {
+        let document = readings::parse_document(bad).unwrap();
+        assert!(!document.diagnostics().is_empty(), "{bad:?} must fail");
+    }
+}
+
+/// Each stack reads its own token, also when both have the same text.
+#[test]
+fn stacks_can_read_one_text_as_different_tokens() {
+    let language = unsafe { LanguageFn::from_raw(tree_sitter_stacks) };
+    same!(
+        stacks,
+        language,
+        "[ a ];",
+        "[ a -b c ];",
+        "[a -b c -d e];",
+        "[ a b < c ];",
+        "[ a -b c ] < d ];",
+        "a ] [ b;",
+        "a -b c; [ a -b c ]; a -b ];",
+        "3 x x x -;",
+        "3 x x x x x x -;",
+        "% ~ ~ ~ -;",
+        "% ~ ~ ~ ~ -;",
+        "% ~ ~ = ~ ~ ~ -;",
+        "% ~ ~ ~ : ~ -;",
+    );
+    for bad in [
+        "3 x x -;",
+        "% ~ ~ -;",
+        "[ a -b ];",
+        "[ a b ];",
+        "[ a -b c ] ];",
+    ] {
+        let document = stacks::parse_document(bad).unwrap();
+        assert!(!document.diagnostics().is_empty(), "{bad:?} must fail");
+    }
+}
+
+/// The search for Tree-sitter's order takes each empty token once. It read the
+/// mark for ever before, until it had used up the memory for the whole input.
+#[test]
+fn ties_follow_tree_sitter_beside_repeated_empty_tokens() {
+    let language = unsafe { LanguageFn::from_raw(tree_sitter_marks) };
+    same!(
+        marks,
+        language,
+        "a + b + c;",
+        "$a + b + c;",
+        "a + $b + c + d;",
+        "a + b + $c + d;",
+        "a; $b + c + d + e;",
+    );
+}
+
+/// Tree-sitter's lexer steps over a byte order mark at the start of the text.
+#[test]
+fn a_byte_order_mark_is_not_part_of_the_text() {
+    let readings = unsafe { LanguageFn::from_raw(tree_sitter_readings) };
+    let marks = unsafe { LanguageFn::from_raw(tree_sitter_marks) };
+    same!(
+        json,
+        tree_sitter_json::LANGUAGE,
+        "\u{feff}{\"a\": [1]}",
+        "\u{feff}\"\u{feff}\"",
+        "\u{feff}",
+    );
+    same!(readings, readings, "\u{feff}a b;", "\u{feff}a\n");
+    same!(marks, marks, "\u{feff}$a + b + c;", "\u{feff}");
+    for bad in ["\u{feff}\u{feff}{}", " \u{feff}{}", "{}\u{feff}"] {
+        let document = json::parse_document(bad).unwrap();
+        assert!(!document.diagnostics().is_empty(), "{bad:?} must fail");
+    }
+}
+
+/// Comments keep their place whoever reads them, also after an empty token.
+#[test]
+fn comments_around_scanner_tokens_stay_in_the_tree() {
+    let language = unsafe { LanguageFn::from_raw(tree_sitter_readings) };
+    same!(
+        readings,
+        language,
+        "/* only */",
+        "/**/ a: /b;",
+        "a: /;",
+        "/* first */ a /* two */;",
+        "a<b /* one */> c;/* last */\n",
+        "a - /* two *//* three */ b\n",
+        "@a /* one */ b;",
+        "@a # one\n # two\n b /* three */;",
+        "@a # one\n;",
+        // Two readings go on past comments of both kinds.
+        "a<b /* one */ # two\n",
+        "a /* one */ -b /* two */ # three\n",
+        "# one\n@a;/* two */@b c;",
+    );
+    for bad in ["a /* open", "/*/", "a /b;"] {
+        let document = readings::parse_document(bad).unwrap();
+        assert!(!document.diagnostics().is_empty(), "{bad:?} must fail");
+    }
+}
+
+/// The lexer or the scanner finds the first token of a comment, and the rest
+/// is parsed on its own. Both engines keep the parts of the comment.
+#[test]
+fn comments_can_have_parts() {
+    macro_rules! both {
+        ($($source:expr),+ $(,)?) => {
+            let plain = unsafe { LanguageFn::from_raw(tree_sitter_comments) };
+            let forked = unsafe { LanguageFn::from_raw(tree_sitter_forked_comments) };
+            same!(comments, plain, $($source),+);
+            same!(forked_comments, forked, $($source),+);
+        };
+    }
+    both!(
+        "# one\na: # two\nb ( # three\n ) # four",
+        "#!tag\na: #!tag and text\nb: #\nc: #",
+        "#!tag no # comment /* here */ [[ either ]]\na:",
+        "/* one */a/**/: b ( /* two * / # */ c ) /* three */",
+        "[[ one ]]a: b[==[ two ]] ]=] ]==]( [=[]=] c ) [[]]",
+        "[[ one ]] /* two */ # three\n [=[ four\n]=]\n\na:",
+        "a/* [[ */: b[[ /* ]]: c #x [[ /*\n: d ( )",
+    );
+    let many = "a [=[ x ]=] ( b /* y */ c #!d e\n ) ".repeat(200);
+    both!(&many);
+    same!(
+        comments,
+        unsafe { LanguageFn::from_raw(tree_sitter_comments) },
+        "a # one\n = /* two */ [[ three ]] b [[ four ]] c:",
+    );
+    same!(
+        forked_comments,
+        unsafe { LanguageFn::from_raw(tree_sitter_forked_comments) },
+        "a # one\n : /* two */ [[ three ]] b [[ four ]] c:",
+        "a: # one\n b /* two */ : [[ three ]] c [[ four ]] ( )",
+    );
+    for bad in [
+        "/* open",
+        "a: [[ open",
+        "a: [=[ open ]]",
+        "a # late",
+        "/ a:",
+    ] {
+        for document in [
+            comments::parse_document(bad).unwrap(),
+            forked_comments::parse_document(bad).unwrap(),
+        ] {
+            assert!(!document.diagnostics().is_empty(), "{bad:?} must fail");
+        }
+    }
+}
+
+/// A comment with parts goes into the tree as one node, so an edit inside it
+/// must parse it again.
+#[test]
+fn an_edit_changes_a_comment_with_parts() {
+    let old = "a: #!b c\nd/* e */: [=[ f ]=] g ( h ) # i";
+    let typed = [" ", "=", "]=]", "*/", "/*", "\n", "#", "!"];
+    edit_everywhere(&comments::LANGUAGE, old, &typed, |_| {});
+}
+
+/// A scanner that declined the space in front of a token is not asked again
+/// behind that space, but it is after a comment.
+#[test]
+fn a_scanner_sees_the_space_in_front_of_a_token() {
+    macro_rules! both {
+        ($($source:expr),+ $(,)?) => {
+            let plain = unsafe { LanguageFn::from_raw(tree_sitter_comments) };
+            let forked = unsafe { LanguageFn::from_raw(tree_sitter_forked_comments) };
+            same!(comments, plain, $($source),+);
+            same!(forked_comments, forked, $($source),+);
+        };
+    }
+    both!(
+        r#""a""b" "c" "" "d""#,
+        "\"a\"/* note */\"b\"\n",
+        "\"a\" [[ note ]]\"b\"[=[ note ]=] \"c\"  ",
+        "a: \"b\" # note\n\"c\"\"d\" e:",
+    );
+}
+
+/// The lexer finds the first token of a comment, and the scanner reads the
+/// rest. What the scanner remembers of it applies behind the comment.
+#[test]
+fn a_comment_can_change_the_state_of_the_scanner() {
+    macro_rules! both {
+        ($($source:expr),+ $(,)?) => {
+            let plain = unsafe { LanguageFn::from_raw(tree_sitter_comments) };
+            let forked = unsafe { LanguageFn::from_raw(tree_sitter_forked_comments) };
+            same!(comments, plain, $($source),+);
+            same!(forked_comments, forked, $($source),+);
+        };
+    }
+    both!(
+        r#""a""b"%-"c""d"%+"e""f""#,
+        r#""a"%-%+"b" a: %- "c""d" b ( %+ c ) "e""f""#,
+        "%-\"a\"\"b\" [=[ %+ ]=]\"c\"\"d\"\n%+# no %-\n\"e\"\"f\"%-",
+    );
+}
+
+/// The word token does not beat a pattern that comes before it, so neither
+/// does a keyword.
+#[test]
+fn a_pattern_before_the_word_token_beats_keywords() {
+    let language = unsafe { LanguageFn::from_raw(tree_sitter_comments) };
+    same!(
+        comments,
+        language,
+        "f ( true on once false truest )",
+        "on: true:"
+    );
+}
+
+/// Text that is empty still has its node.
+#[test]
+fn an_empty_token_keeps_its_node() {
+    let language = unsafe { LanguageFn::from_raw(tree_sitter_comments) };
+    same!(comments, language, r#""""#, r#""" "a b" "  " a: """#);
+}
+
+/// Insert each of `typed` everywhere in `old` and delete each character of it.
+/// Reusing the old tree must give the same result as a new parse, which
+/// `check` receives.
+fn edit_everywhere(
+    language: &'static adze::pure_parser::TSLanguage,
+    old: &str,
+    typed: &[&str],
+    check: impl Fn(&[String]),
+) {
+    use adze::pure_incremental::Tree;
+    use adze::pure_parser::{ParsedNode, Parser};
+
+    fn show(node: &ParsedNode, out: &mut Vec<String>, depth: usize) {
+        let (start, end) = (node.start_byte(), node.end_byte());
+        let field = node.field_name().unwrap_or("-");
+        out.push(format!(
+            "{:depth$}{} {field} {start}..{end}",
+            "",
+            node.kind()
+        ));
+        for child in node.children() {
+            show(child, out, depth + 1);
+        }
+    }
+    let mut parser = Parser::new();
+    parser.set_language(language).unwrap();
+    let first = parser.parse_string_with_tree(old, None).root.unwrap();
+    let mut edits = Vec::new();
+    for at in 0..=old.len() {
+        for typed in typed {
+            edits.push(format!("{}{typed}{}", &old[..at], &old[at..]));
+        }
+        if at < old.len() {
+            edits.push(format!("{}{}", &old[..at], &old[at + 1..]));
+        }
+    }
+    for new in edits {
+        let tree = Tree::new(first.clone(), language, old.as_bytes());
+        let [edited, fresh] = [
+            parser.parse_string_with_tree(&new, Some(&tree)),
+            parser.parse_string(&new),
+        ]
+        .map(|result| {
+            let mut lines = vec![format!("{} errors", result.errors.len())];
+            if let Some(root) = &result.root {
+                show(root, &mut lines, 0);
+            }
+            lines
+        });
+        assert_eq!(edited, fresh, "{new:?}");
+        check(&fresh);
+    }
+}
+
+/// Neither an alias nor a field of a hidden rule may replace what its only
+/// child has. Reusing a node must not lose that rule either.
+#[test]
+fn a_hidden_rule_keeps_its_own_alias_and_field() {
+    let old = "one = a (b c) d; two = e: x; three = f;";
+    let language = unsafe { LanguageFn::from_raw(tree_sitter_wrapped) };
+    same!(wrapped, language, old, "a = b : c;");
+    edit_everywhere(&wrapped::LANGUAGE, old, &["x", " ", "(z) "], |fresh| {
+        if fresh[0] == "0 errors" {
+            let keys = fresh.iter().filter(|l| l.trim_start().starts_with("_key "));
+            assert_eq!(keys.count(), 3, "{fresh:?}");
+            let count = |field| fresh.iter().filter(|l| l.contains(field)).count();
+            assert_eq!(count(" note "), count(" text "), "{fresh:?}");
+        }
+    });
+}
+
+/// Whitespace in front decides an immediate token, so a node behind an edited
+/// space may no longer be what its text says.
+#[test]
+fn an_edit_separates_and_joins_immediate_tokens() {
+    for old in [
+        "f(x) (y) 10px 10 px g",
+        "#define f(x) (x)\na (b) c(d)\n",
+        r#"f "a $b ${c}" (d)"#,
+    ] {
+        edit_everywhere(&tokens::LANGUAGE, old, &[" ", "(", "\\\n", "x"], |_| {});
+    }
+}
+
+#[test]
+fn operators_follow_every_kind_of_precedence() {
+    same!(
+        features,
+        FEATURES,
+        "1 + 2 * 3 - 4 / 5 % 6",
+        "-a.b * c",
+        "-f(x)",
+        "!a.b(c).d == e < f",
+        "a.b.c(d, e)(f)",
+    );
+}
+
+#[test]
+fn statements_end_at_newlines() {
+    same!(
+        features,
+        FEATURES,
+        "let a = 1\nlet b, c: []T = a\n\n\n  a = b;b += 0x1F",
+        "\n// note\nlet a = 1 // trailing\n/* before */ a.b, c %= 1_000\n",
+        "a.b, /* between */ c %= 1_000\n",
+        "if a == b { return } else if c { return c\n } else { let d; }\n",
+    );
+}
+
+#[test]
+fn keywords_win_only_on_whole_words() {
+    same!(
+        features,
+        FEATURES,
+        "letter",
+        "let lets = truest",
+        "true",
+        "returned\nreturn",
+        "éa = b"
+    );
+}
+
+#[test]
+fn ambiguous_input_uses_dynamic_precedence() {
+    same!(
+        features,
+        FEATURES,
+        "T(x)",
+        "f(T(x), g(y, z))",
+        "[]T(x)",
+        "new T{a: 1, b: new U{}}"
+    );
+}
+
+#[test]
+fn string_parts_are_immediate() {
+    same!(
+        features,
+        FEATURES,
+        r#""""#,
+        r#""a \n \x4f // b" + "c""#,
+        r#"f("  spaced  ")"#,
+        r#"" // text" "#,
+    );
+}
+
+#[test]
+fn aliases_keep_their_kind_and_whether_it_is_named() {
+    same!(
+        features, FEATURES, "@on", "@off", "@return", "@else", "true"
+    );
+    same!(features, FEATURES, "#1 true\n", "#1 true true\r\n\n\r\n");
+}
+
+#[test]
+fn blank_characters_belong_to_the_newline_before_them_only() {
+    same!(
+        features,
+        FEATURES,
+        "a\n\n\nb",
+        "a\n  \n b\n",
+        "a \n\t\nb\n\n",
+        "a ~ + ~b\n~\n"
+    );
+}
+
+#[test]
+fn the_first_of_two_equal_patterns_wins() {
+    same!(
+        tokens,
+        TOKENS,
+        "#include a",
+        "# include a",
+        "#includes;",
+        "#other;"
+    );
+}
+
+/// A pattern that matches only words is a keyword, as a literal is.
+#[test]
+fn overlapping_keywords_follow_the_declared_preference() {
+    let upstream = unsafe { LanguageFn::from_raw(tree_sitter_overlap) };
+    same!(
+        overlap,
+        upstream,
+        "run x a; run xx b;",
+        "pair ina; pair ixa; pair ix a; pair in 1;",
+        "within in a; within in 1;",
+        "pick o; pick oo; pick o1; pick a; call o; call in;",
+    );
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&upstream.into()).unwrap();
+    for source in ["run xa;", "run xxa;", "within ina;"] {
+        let tree = parser.parse(source, None).unwrap();
+        assert!(tree.root_node().has_error(), "{source:?}");
+        let document = overlap::parse_document(source).unwrap();
+        assert!(!document.diagnostics().is_empty(), "{source:?}");
+    }
+}
+
+#[test]
+fn a_keyword_pattern_does_not_match_the_start_of_a_word() {
+    let upstream = unsafe { LanguageFn::from_raw(tree_sitter_keywords) };
+    same!(
+        keywords,
+        upstream,
+        "select a; SELECT inner iN selected;",
+        "Select in IN IN;",
+        "count no a; count noo b; count nob; count x1 b;",
+        "mark all b; mark al all;",
+    );
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&upstream.into()).unwrap();
+    for source in [
+        "selecta;",
+        "select x INSERT;",
+        "select x iny;",
+        "mark allb;",
+    ] {
+        let tree = parser.parse(source, None).unwrap();
+        assert!(tree.root_node().has_error(), "{source:?}");
+        let document = keywords::parse_document(source).unwrap();
+        assert!(!document.diagnostics().is_empty(), "{source:?}");
+    }
+}
+
+#[test]
+fn immediate_tokens_allow_no_whitespace_in_front() {
+    same!(
+        tokens,
+        TOKENS,
+        "f(x)",
+        "f (x)",
+        "f()",
+        "f\\\n(x)",
+        "10px 10 px 10% 10\npx",
+        r#"" a b" "$ $" "${x}$" "$ {""#,
+        "#define f(x) (x)\n",
+        "#define f (x)\n",
+        "#define f\n",
+        "#define f()\n f (x)",
+    );
+}
+
+/// One mistake must not change whether a later token has whitespace in front.
+#[test]
+fn a_mistake_does_not_join_or_separate_immediate_tokens() {
+    use adze::pure_parser::{ParsedNode, Parser};
+
+    fn items(node: &ParsedNode, out: &mut Vec<String>) {
+        if ["call", "apply", "group"].contains(&node.kind()) {
+            out.push(node.kind().to_owned());
+        }
+        for child in node.children() {
+            items(child, out);
+        }
+    }
+    let mut parser = Parser::new();
+    parser.set_language(&joined::LANGUAGE).unwrap();
+    for (source, error, expected) in [
+        ("a ! (b);", 2, "apply group"),
+        ("a) (b);", 1, "apply group"),
+        // The space is before the mistake, not before the parenthesis.
+        ("a !(b);", 2, "call"),
+        ("a; ! (b); f(x);", 3, "group call"),
+        ("f(! x); g(y);", 2, "call call"),
+        ("f(x x) ; g (y);", 4, "call apply group"),
+        // One error covers both signs and the space between them.
+        ("f ! ! (x); g(y);", 2, "apply group call"),
+        ("= = f (x); g(y);", 0, "apply group call"),
+        ("f(x; g (y); h(z);", 3, "call apply group call"),
+        ("f ( ( x); g(y); h (z);", 4, "apply group call apply group"),
+    ] {
+        let result = parser.parse_string(source);
+        let errors: Vec<_> = result.errors.iter().map(|error| error.position).collect();
+        assert_eq!(errors, [error], "{source:?}");
+        let mut found = Vec::new();
+        items(result.root.as_ref().unwrap(), &mut found);
+        assert_eq!(found.join(" "), expected, "{source:?}");
+    }
+}
+
+#[test]
+fn low_precedence_text_yields_to_other_tokens_and_separators() {
+    same!(
+        tokens,
+        TOKENS,
+        "#define a 1 + (2)\n",
+        "#define a \\\n  first \\\n  second\n",
+        "#define a \\\r\n  b\r\n",
+        "#define a #include\n",
+        "#define a a\n#include b",
+    );
+}
+
+#[cfg(feature = "go")]
+#[test]
+fn go_source() {
+    same!(go, tree_sitter_go::LANGUAGE, include_str!("sample.go"));
+}

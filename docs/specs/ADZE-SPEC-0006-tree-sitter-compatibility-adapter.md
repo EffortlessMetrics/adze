@@ -62,6 +62,19 @@ Compatibility node identity maps to native visible and grammar identity:
 Any unsupported upstream Tree-sitter behavior must be documented in the
 compatibility spec, reference docs, support tiers, or known gaps.
 
+## Normative Requirements
+
+```toml cargo-allow-requirements
+schema_version = "1.0"
+
+[[requirement]]
+id = "selected-tree-adapter"
+generation = 1
+status = "accepted"
+statement = "The compatibility adapter exposes the selected document tree. It uses document edges for fields, distinguishes visible names from grammar names and preserves source ranges without exposing a separate tree for each ambiguity alternative."
+claim_class = "runtime_behavior"
+```
+
 ## Non-Goals
 
 - No full Tree-sitter query parity yet.
@@ -82,14 +95,22 @@ compatibility spec, reference docs, support tiers, or known gaps.
 ## Acceptance Examples
 
 ```rust
-let doc = grammar::parse_document("1 + 2").document();
-let ts = doc.as_tree_sitter();
-assert_eq!(ts.root_node().kind(), doc.root().kind());
+let doc = grammar::parse_document("1 + 2")?;
+let ts = adze::ts_compat::Tree::from_document(language.clone(), &doc);
+let root = doc.tree().root();
+assert_eq!(
+    ts.root_node().kind(),
+    root.kind().map(|kind| kind.name()).unwrap_or("<unknown>")
+);
 ```
 
 ```rust
+let root = doc.tree().root();
 let left = ts.root_node().child_by_field_name("left").unwrap();
-assert_eq!(left.start_byte(), doc.root().child_by_field_name("left").unwrap().start_byte());
+assert_eq!(
+    left.start_byte(),
+    root.child_by_field_name("left").unwrap().start_byte()
+);
 ```
 
 ## Test Mapping
