@@ -1,0 +1,77 @@
+# One-time release run. Lives only on claude/release-0.10.0 and is never merged.
+# It publishes the commit that is already on main, not this branch.
+name: Release 0.10.0
+
+on:
+  push:
+    branches: [claude/release-0.10.0]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-0.10.0
+  cancel-in-progress: false
+
+env:
+  COMMIT: 36f4f30a7c5413719cd46fcfdd63c8d92efccbb9
+  VERSION: 0.10.0
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check that a crates.io token is saved
+        env:
+          TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [[ -z "$TOKEN" ]]; then
+            echo "::error::The secret CARGO_REGISTRY_TOKEN is not available to this repository."
+            exit 1
+          fi
+          echo "CARGO_REGISTRY_TOKEN is set."
+
+      - uses: actions/checkout@v6.0.2
+        with:
+          ref: ${{ env.COMMIT }}
+          fetch-depth: 0
+
+      - name: Check the commit and the release plan
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          test "$(git ls-remote --exit-code origin refs/heads/main | cut -f1)" = "$COMMIT"
+          test -z "$(git status --porcelain)"
+          STRICT_PUBLISH_SURFACE=1 ./scripts/release.sh --dry-run "$VERSION"
+          ./scripts/dry-run-publish.sh
+          test -z "$(git status --porcelain)"
+
+      # Three crates are new. This one has no Adze dependencies, so upload it
+      # first: a token that may not create crates then fails before any upload.
+      - name: Publish the first new crate
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          crate=adze-common-type-ops-core
+          code="$(curl -sS -o /tmp/index -w '%{http_code}' "https://index.crates.io/ad/ze/$crate")"
+          if [[ "$code" == 200 ]] && jq -e --arg v "$VERSION" 'select(.vers == $v)' /tmp/index >/dev/null; then
+            echo "$crate $VERSION is already published."
+          elif [[ "$code" == 200 || "$code" == 404 ]]; then
+            cargo publish --locked --registry crates-io -p "$crate"
+            sleep 75
+          else
+            echo "::error::Could not read the crates.io index ($code)."
+            exit 1
+          fi
+
+      # Skips what this commit already uploaded, then creates and pushes the tag.
+      - name: Publish the other crates and push the tag
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          STRICT_PUBLISH_SURFACE=1 ./scripts/release.sh "$VERSION"
